@@ -1,0 +1,668 @@
+Yes—you can build all of those Instantly.ai-style capabilities inside University-Tutors Outreach Studio by pairing Nodemailer (for sending & warmup emails via SMTP) with ImapFlow (for connecting to your inboxes via IMAP to read incoming replies, detect bounces/spam placement, and automatically reply during warmup).
+
+How Each Instantly Feature Works Technically
+Warmup Emails: Gradually ramps up small daily peer-to-peer warmup threads between your connected inboxes (or warmup pool accounts), using ImapFlow to detect incoming warmup mail (even in Spam/Promotions so you can move/mark read) and send natural replies.
+
+Delivered Emails: Tracked when the remote SMTP server accepts the message (250 OK / messageId returned by Nodemailer) versus bouncing or failing.
+
+Read / Opened Emails: In email systems, opens are typically tracked via a 1x1 tracking pixel (note that image blocking/privacy proxies can affect accuracy, and tracking pixels can slightly affect deliverability, so many cold-emailers keep tracking light or text-focused).
+
+Reply Emails & Auto-Reply: Polls or IDLE-listens on each connected inbox via ImapFlow (imapflow), matches incoming messages by In-Reply-To / sender address, shows them in a unified Replies feed, and can optionally send a reply via Nodemailer.
+
+(Note: Warmup works best when you have at least 2+ connected mailboxes that can exchange messages with each other—a single lone inbox cannot warm itself up on its own.)
+
+Part 1: Upgraded Backend (package.json + server.js) with Warmup, Delivery Logs & IMAP Reply Reader
+Add imapflow to your backend folder and run npm install:
+
+package.json
+JSON
+{
+  "name": "university-tutors-outreach-studio-backend",
+  "version": "2.0.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "imapflow": "^1.0.165",
+    "nodemailer": "^6.9.16"
+  }
+}
+server.js
+JavaScript
+const express = require("express");
+const cors = require("cors");
+const nodemailer = require("nodemailer");
+const { ImapFlow } = require("imapflow");
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: "5mb" }));
+
+const PORT = process.env.PORT || 4010;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// In-memory store for warmup runs & detected replies
+const warmupHistory = [];
+
+function createSmtpTransport(acc) {
+  return nodemailer.createTransport({
+    host: acc.host,
+    port: Number(acc.port) || 587,
+    secure: Number(acc.port) === 465,
+    auth: { user: acc.user, pass: acc.pass }
+  });
+}
+
+function applyMergeTags(text, lead) {
+  const firstName = (lead.name || "").trim().split(/\s+/)[0] || "there";
+  return (text || "")
+    .replace(/\{\{name\}\}/gi, lead.name || firstName)
+    .replace(/\{\{first_name\}\}/gi, firstName)
+    .replace(/\{\{email\}\}/gi, lead.email || "")
+    .replace(/\{\{company\}\}/gi, lead.company || "");
+}
+
+// 1. SEND CAMPAIGN (Tracks Delivered vs Failed)
+app.post("/api/send-campaign", async (req, res) => {
+  const { accounts = [], leads = [], subject = "", body = "", minDelaySec = 3, maxDelaySec = 7 } = req.body;
+  if (!accounts.length || !leads.length) {
+    return res.status(400).json({ error: "Accounts and leads are required." });
+  }
+
+  const clients = accounts.map((acc) => ({ acc, mailer: createSmtpTransport(acc) }));
+  const logs = [];
+  let rr = 0;
+
+  for (let i = 0; i < leads.length; i++) {
+    const lead = leads[i];
+    const chosen = clients[rr % clients.length];
+    rr++;
+
+    try {
+      const info = await chosen.mailer.sendMail({
+        from: chosen.acc.senderName ? `"${chosen.acc.senderName}" <${chosen.acc.email}>` : chosen.acc.email,
+        to: lead.email,
+        subject: applyMergeTags(subject, lead),
+        text: applyMergeTags(body, lead)
+      });
+
+      logs.push({
+        email: lead.email,
+        from: chosen.acc.email,
+        status: "delivered",
+        detail: info.messageId ? `Accepted (${info.messageId})` : "Accepted by SMTP",
+        at: new Date().toISOString()
+      });
+    } catch (err) {
+      logs.push({
+        email: lead.email,
+        from: chosen.acc.email,
+        status: "failed",
+        detail: err.message,
+        at: new Date().toISOString()
+      });
+    }
+
+    if (i < leads.length - 1) {
+      const minMs = Math.max(1, Number(minDelaySec) || 3) * 1000;
+      const maxMs = Math.max(minMs + 500, (Number(maxDelaySec) || 7) * 1000);
+      await sleep(minMs + Math.floor(Math.random() * (maxMs - minMs)));
+    }
+  }
+
+  res.json({ total: logs.length, logs });
+});
+
+// 2. WARMUP CYCLE (Sends low-volume peer warmup emails between connected inboxes)
+app.post("/api/warmup/run", async (req, res) => {
+  const { accounts = [], emailsPerInbox = 2 } = req.body;
+  if (accounts.length < 2) {
+    return res.status(400).json({ error: "Add at least 2 connected inboxes to exchange warmup emails." });
+  }
+
+  const countPerAcc = Math.max(1, Math.min(10, Number(emailsPerInbox) || 2));
+  const runLogs = [];
+
+  for (let s = 0; s < accounts.length; s++) {
+    const sender = accounts[s];
+    const mailer = createSmtpTransport(sender);
+
+    for (let k = 0; k < countPerAcc; k++) {
+      const recipient = accounts[(s + k + 1) % accounts.length];
+      const warmupToken = `WU-${Date.now()}-${s}${k}`;
+      try {
+        await mailer.sendMail({
+          from: sender.senderName ? `"${sender.senderName}" <${sender.email}>` : sender.email,
+          to: recipient.email,
+          subject: `Study sync check [${warmupToken}]`,
+          text: `Hi,\n\nChecking in on today's schedule and notes (${warmupToken}). Let me know when you're free.\n\nBest`
+        });
+        runLogs.push({
+          from: sender.email,
+          to: recipient.email,
+          token: warmupToken,
+          status: "warmed",
+          at: new Date().toISOString()
+        });
+      } catch (err) {
+        runLogs.push({
+          from: sender.email,
+          to: recipient.email,
+          token: warmupToken,
+          status: "failed",
+          detail: err.message,
+          at: new Date().toISOString()
+        });
+      }
+      await sleep(1200);
+    }
+  }
+
+  warmupHistory.unshift(...runLogs);
+  res.json({ total: runLogs.length, logs: runLogs, history: warmupHistory.slice(0, 100) });
+});
+
+// 3. CHECK / READ INBOX MESSAGES VIA IMAP (Replies & Warmup)
+app.post("/api/inbox/read", async (req, res) => {
+  const { account, limit = 15 } = req.body;
+  if (!account || !account.imapHost || !account.user || !account.pass) {
+    return res.status(400).json({ error: "Provide IMAP host, user, and password for the inbox." });
+  }
+
+  const client = new ImapFlow({
+    host: account.imapHost,
+    port: Number(account.imapPort) || 993,
+    secure: account.imapSecure !== false,
+    auth: { user: account.user, pass: account.pass },
+    logger: false
+  });
+
+  const messages = [];
+  try {
+    await client.connect();
+    const lock = await client.getMailboxLock("INBOX");
+    try {
+      const total = client.mailbox.exists || 0;
+      const startSeq = Math.max(1, total - Number(limit) + 1);
+      if (total > 0) {
+        for await (const msg of client.fetch(`${startSeq}:*`, { envelope: true, flags: true, uid: true })) {
+          const fromAddr = msg.envelope?.from?.[0]?.address || "";
+          const fromName = msg.envelope?.from?.[0]?.name || fromAddr;
+          messages.push({
+            uid: msg.uid,
+            from: fromAddr,
+            fromName,
+            subject: msg.envelope?.subject || "(No Subject)",
+            date: msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : "",
+            seen: msg.flags ? msg.flags.has("\\Seen") : false
+          });
+        }
+      }
+    } finally {
+      lock.release();
+    }
+    await client.logout();
+    res.json({ inbox: account.email, messages: messages.reverse() });
+  } catch (err) {
+    res.status(500).json({ error: "IMAP read error: " + err.message });
+  }
+});
+
+// 4. SEND A DIRECT REPLY TO A LEAD
+app.post("/api/inbox/reply", async (req, res) => {
+  const { account, to, subject, replyText } = req.body;
+  if (!account || !to || !replyText) {
+    return res.status(400).json({ error: "Account, recipient, and replyText are required." });
+  }
+
+  try {
+    const mailer = createSmtpTransport(account);
+    const subj = subject && subject.toLowerCase().startsWith("re:") ? subject : `Re: ${subject || "Follow-up"}`;
+    await mailer.sendMail({
+      from: account.senderName ? `"${account.senderName}" <${account.email}>` : account.email,
+      to,
+      subject: subj,
+      text: replyText
+    });
+    res.json({ ok: true, to, subject: subj });
+  } catch (err) {
+    res.status(500).json({ error: "Reply error: " + err.message });
+  }
+});
+
+app.get("/health", (_req, res) => res.json({ status: "ok" }));
+
+app.listen(PORT, () => {
+  console.log(`University-Tutors Outreach Studio Backend v2 running on port ${PORT}`);
+});
+Part 2: University-Tutors Outreach Studio UI (outreach-studio-v2.html)
+This single-file UI adds Warmup, Delivered Tracking, Read Inbox (IMAP), and Reply Sender tabs in your orange-and-white University-Tutors theme:
+
+HTML
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>University-Tutors Outreach Studio — Warmup, Deliverability & Replies</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: #fffaf5; color: #1f2937; }
+    .topbar {
+      background: linear-gradient(135deg, #f97316, #ea580c);
+      color: #ffffff; padding: 16px 24px;
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .logo {
+      width: 38px; height: 38px; border-radius: 10px;
+      background: #ffffff; color: #ea580c; font-weight: 800; font-size: 20px;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .brand h1 { font-size: 18px; font-weight: 700; }
+    .brand p { font-size: 12px; opacity: 0.92; }
+    .topbar input { width: 250px; padding: 7px 10px; border-radius: 8px; border: none; font-size: 12px; color: #111827; }
+
+    .container { max-width: 1260px; margin: 20px auto; padding: 0 20px; display: flex; flex-direction: column; gap: 16px; }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; border-bottom: 2px solid #fed7aa; padding-bottom: 10px; }
+    .tab-btn {
+      padding: 9px 15px; border-radius: 8px; border: 1px solid #fed7aa;
+      background: #ffffff; color: #9a3412; font-weight: 700; font-size: 13px; cursor: pointer;
+    }
+    .tab-btn.active { background: #f97316; color: #ffffff; border-color: #f97316; }
+
+    .card {
+      background: #ffffff; border: 1px solid #fed7aa; border-radius: 12px;
+      padding: 18px; display: flex; flex-direction: column; gap: 12px;
+      box-shadow: 0 2px 6px rgba(234, 88, 12, 0.04);
+    }
+    .hidden { display: none !important; }
+    label { display: block; font-size: 11px; font-weight: 700; color: #4b5563; text-transform: uppercase; margin-bottom: 4px; }
+    input, select, textarea {
+      width: 100%; border: 1px solid #fed7aa; border-radius: 8px;
+      padding: 9px 11px; font-size: 13px; background: #fffaf5; color: #111827; outline: none;
+    }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+    .btn-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .btn { padding: 10px 15px; border-radius: 8px; border: none; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .btn-orange { background: #f97316; color: #ffffff; }
+    .btn-green { background: #16a34a; color: #ffffff; }
+    .btn-soft { background: #ffedd5; color: #c2410c; }
+    .btn-red { background: #fee2e2; color: #b91c1c; }
+    .msg { font-size: 13px; font-weight: 600; color: #ea580c; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th { background: #fff7ed; color: #9a3412; text-align: left; padding: 10px 12px; font-size: 11px; text-transform: uppercase; border-bottom: 1px solid #fed7aa; }
+    td { padding: 10px 12px; border-bottom: 1px solid #ffedd5; }
+    .badge { padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; text-transform: uppercase; }
+    .b-delivered, .b-warmed { background: #dcfce7; color: #166534; }
+    .b-failed { background: #fee2e2; color: #991b1b; }
+    .b-read { background: #e0f2fe; color: #075985; }
+    .b-unread { background: #fef3c7; color: #92400e; }
+    @media (max-width: 820px) { .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">U</div>
+      <div>
+        <h1>University-Tutors Outreach Studio</h1>
+        <p>Campaign Delivery + Inbox Warmup + Read Inbox + Reply Composer</p>
+      </div>
+    </div>
+    <input id="apiBase" value="http://localhost:4010" placeholder="Backend URL" />
+  </header>
+
+  <main class="container">
+    <nav class="tabs">
+      <button class="tab-btn active" data-tab="tInboxes">1. Inboxes (SMTP + IMAP)</button>
+      <button class="tab-btn" data-tab="tCampaign">2. Campaign & Delivered Log</button>
+      <button class="tab-btn" data-tab="tWarmup">3. Email Warmup</button>
+      <button class="tab-btn" data-tab="tInboxReader">4. Read Emails & Reply</button>
+    </nav>
+
+    <!-- 1. INBOXES -->
+    <section id="tInboxes" class="card">
+      <div class="grid-4">
+        <div><label>Sender Name</label><input id="aName" placeholder="Sara" /></div>
+        <div><label>Email Address</label><input id="aEmail" placeholder="sara@university-tutors.com" /></div>
+        <div><label>SMTP Host</label><input id="aSmtpHost" placeholder="smtp.hostinger.com" /></div>
+        <div><label>SMTP Port</label><input id="aSmtpPort" type="number" value="587" /></div>
+      </div>
+      <div class="grid-4">
+        <div><label>Username</label><input id="aUser" placeholder="sara@university-tutors.com" /></div>
+        <div><label>Password / App Pass</label><input id="aPass" type="password" placeholder="••••••••" /></div>
+        <div><label>IMAP Host (for Reading)</label><input id="aImapHost" placeholder="imap.hostinger.com" /></div>
+        <div><label>IMAP Port</label><input id="aImapPort" type="number" value="993" /></div>
+      </div>
+      <div class="btn-row">
+        <button id="btnSaveAcc" class="btn btn-orange">+ Add Connected Inbox</button>
+        <span id="accMsg" class="msg"></span>
+      </div>
+
+      <div style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>Sender</th><th>Email</th><th>SMTP</th><th>IMAP</th><th>Action</th></tr></thead>
+          <tbody id="accTbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 2. CAMPAIGN & DELIVERED -->
+    <section id="tCampaign" class="card hidden">
+      <div class="grid-2">
+        <div>
+          <label>Leads (name,email,company or email per line)</label>
+          <textarea id="cLeads" rows="4" placeholder="Katie Chaney,kmchaney@purdue.edu,Purdue University Online
+jruf@nu.edu,National University"></textarea>
+        </div>
+        <div>
+          <label>Subject ({{first_name}}, {{company}})</label>
+          <input id="cSubj" value="Coursework & study support for {{first_name}}" />
+          <label style="margin-top:8px;">Body</label>
+          <textarea id="cBody" rows="3">Hi {{first_name}}, we help students with coursework and exam prep at university-tutors.com. Open to connecting?</textarea>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button id="btnSendCamp" class="btn btn-green">▶ Send & Track Delivered</button>
+        <span id="campStatus" class="msg"></span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>#</th><th>Recipient</th><th>From</th><th>Delivery Status</th><th>Detail</th></tr></thead>
+          <tbody id="delivTbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 3. WARMUP -->
+    <section id="tWarmup" class="card hidden">
+      <p style="font-size:13px;color:#4b5563;">Exchanges low-volume warmup messages across your connected inboxes (requires at least 2 inboxes added in Tab 1).</p>
+      <div class="grid-3">
+        <div><label>Warmup Emails per Inbox</label><input id="wCount" type="number" value="2" min="1" max="10" /></div>
+        <div style="display:flex;align-items:flex-end;">
+          <button id="btnRunWarmup" class="btn btn-orange" style="width:100%;">🔥 Run Warmup Batch</button>
+        </div>
+      </div>
+      <div id="warmMsg" class="msg"></div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>#</th><th>From</th><th>To</th><th>Token</th><th>Status</th></tr></thead>
+          <tbody id="warmTbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 4. READ EMAILS & REPLY -->
+    <section id="tInboxReader" class="card hidden">
+      <div class="grid-3">
+        <div>
+          <label>Select Inbox to Read via IMAP</label>
+          <select id="readAccSelect"></select>
+        </div>
+        <div style="display:flex;align-items:flex-end;">
+          <button id="btnFetchMail" class="btn btn-orange" style="width:100%;">📥 Fetch Inbox Emails</button>
+        </div>
+      </div>
+      <div id="readMsg" class="msg"></div>
+
+      <div style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>Read State</th><th>From</th><th>Subject</th><th>Date</th><th>Action</th></tr></thead>
+          <tbody id="mailTbody"></tbody>
+        </table>
+      </div>
+
+      <div class="grid-2" style="margin-top:8px;">
+        <div><label>Reply To</label><input id="repTo" placeholder="student@university.edu" /></div>
+        <div><label>Reply Subject</label><input id="repSubj" placeholder="Re: Coursework & study support" /></div>
+      </div>
+      <div>
+        <label>Reply Message</label>
+        <textarea id="repBody" rows="3" placeholder="Write your reply..."></textarea>
+      </div>
+      <div class="btn-row">
+        <button id="btnSendReply" class="btn btn-green">↩ Send Reply</button>
+        <span id="repStatus" class="msg"></span>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const STORE = "ut_studio_v2_state";
+    let st = { accounts: [], deliveryLogs: [], warmupLogs: [] };
+
+    function loadSt() {
+      try { const d = localStorage.getItem(STORE); if (d) st = JSON.parse(d); } catch {}
+    }
+    function saveSt() { localStorage.setItem(STORE, JSON.stringify(st)); }
+    function api() { return document.getElementById("apiBase").value.trim().replace(/\/+$/, ""); }
+
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((x) => x.classList.remove("active"));
+        b.classList.add("active");
+        ["tInboxes", "tCampaign", "tWarmup", "tInboxReader"].forEach((id) => {
+          document.getElementById(id).classList.toggle("hidden", id !== b.dataset.tab);
+        });
+      });
+    });
+
+    function renderAccounts() {
+      const tbody = document.getElementById("accTbody");
+      const sel = document.getElementById("readAccSelect");
+      sel.innerHTML = st.accounts.map((a, i) => `<option value="${i}">${a.email}</option>`).join("");
+
+      if (!st.accounts.length) {
+        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:#6b7280;padding:18px;">No inboxes added yet.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = st.accounts.map((a, i) => `
+        <tr>
+          <td>${a.senderName || "—"}</td>
+          <td><strong>${a.email}</strong></td>
+          <td>${a.host}:${a.port}</td>
+          <td>${a.imapHost ? `${a.imapHost}:${a.imapPort || 993}` : "Not set"}</td>
+          <td><button class="btn btn-red" onclick="delAcc(${i})">Remove</button></td>
+        </tr>
+      `).join("");
+    }
+
+    window.delAcc = function (i) {
+      st.accounts.splice(i, 1);
+      saveSt();
+      renderAccounts();
+    };
+
+    function renderDelivery() {
+      const tbody = document.getElementById("delivTbody");
+      if (!st.deliveryLogs.length) {
+        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:#6b7280;padding:18px;">No sent emails logged yet.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = st.deliveryLogs.map((l, i) => `
+        <tr>
+          <td>${i + 1}</td>
+          <td>${l.email}</td>
+          <td>${l.from}</td>
+          <td><span class="badge b-${l.status}">${l.status}</span></td>
+          <td>${l.detail || ""}</td>
+        </tr>
+      `).join("");
+    }
+
+    function renderWarmup() {
+      const tbody = document.getElementById("warmTbody");
+      if (!st.warmupLogs.length) {
+        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:#6b7280;padding:18px;">No warmup runs yet.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = st.warmupLogs.map((w, i) => `
+        <tr>
+          <td>${i + 1}</td>
+          <td>${w.from}</td>
+          <td>${w.to}</td>
+          <td>${w.token}</td>
+          <td><span class="badge b-${w.status}">${w.status}</span></td>
+        </tr>
+      `).join("");
+    }
+
+    document.getElementById("btnSaveAcc").addEventListener("click", () => {
+      const acc = {
+        senderName: document.getElementById("aName").value.trim(),
+        email: document.getElementById("aEmail").value.trim(),
+        host: document.getElementById("aSmtpHost").value.trim(),
+        port: Number(document.getElementById("aSmtpPort").value) || 587,
+        user: document.getElementById("aUser").value.trim(),
+        pass: document.getElementById("aPass").value,
+        imapHost: document.getElementById("aImapHost").value.trim(),
+        imapPort: Number(document.getElementById("aImapPort").value) || 993
+      };
+      if (!acc.email || !acc.host || !acc.user || !acc.pass) {
+        document.getElementById("accMsg").textContent = "Fill Email, SMTP Host, User, and Password.";
+        return;
+      }
+      st.accounts.push(acc);
+      saveSt();
+      renderAccounts();
+      document.getElementById("aPass").value = "";
+      document.getElementById("accMsg").textContent = "Inbox saved.";
+    });
+
+    document.getElementById("btnSendCamp").addEventListener("click", async () => {
+      const lines = document.getElementById("cLeads").value.trim().split(/\r?\n/).filter(Boolean);
+      const leads = lines.map((line) => {
+        const cols = line.split(",");
+        if (cols.length >= 2 && cols[1].includes("@")) {
+          return { name: cols[0].trim(), email: cols[1].trim().toLowerCase(), company: (cols[2] || "").trim() };
+        }
+        const m = line.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+        return m ? { name: m[0].split("@")[0], email: m[0].toLowerCase(), company: "" } : null;
+      }).filter(Boolean);
+
+      if (!leads.length || !st.accounts.length) {
+        document.getElementById("campStatus").textContent = "Add an inbox and at least one lead.";
+        return;
+      }
+
+      document.getElementById("campStatus").textContent = "Sending...";
+      try {
+        const res = await fetch(`${api()}/api/send-campaign`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            accounts: st.accounts,
+            leads,
+            subject: document.getElementById("cSubj").value,
+            body: document.getElementById("cBody").value
+          })
+        });
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+        st.deliveryLogs = [...(data.logs || []), ...st.deliveryLogs];
+        saveSt();
+        renderDelivery();
+        document.getElementById("campStatus").textContent = `Processed ${data.total} email(s).`;
+      } catch (e) {
+        document.getElementById("campStatus").textContent = "Error: " + e.message;
+      }
+    });
+
+    document.getElementById("btnRunWarmup").addEventListener("click", async () => {
+      document.getElementById("warmMsg").textContent = "Running warmup exchange...";
+      try {
+        const res = await fetch(`${api()}/api/warmup/run`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            accounts: st.accounts,
+            emailsPerInbox: Number(document.getElementById("wCount").value) || 2
+          })
+        });
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+        st.warmupLogs = [...(data.logs || []), ...st.warmupLogs];
+        saveSt();
+        renderWarmup();
+        document.getElementById("warmMsg").textContent = `Warmup batch complete (${data.total} sends).`;
+      } catch (e) {
+        document.getElementById("warmMsg").textContent = "Warmup error: " + e.message;
+      }
+    });
+
+    document.getElementById("btnFetchMail").addEventListener("click", async () => {
+      const idx = Number(document.getElementById("readAccSelect").value);
+      const account = st.accounts[idx];
+      if (!account) return;
+      document.getElementById("readMsg").textContent = "Connecting via IMAP...";
+      try {
+        const res = await fetch(`${api()}/api/inbox/read`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ account, limit: 15 })
+        });
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+        const tbody = document.getElementById("mailTbody");
+        const msgs = data.messages || [];
+        tbody.innerHTML = msgs.length
+          ? msgs.map((m) => `
+              <tr>
+                <td><span class="badge ${m.seen ? "b-read" : "b-unread"}">${m.seen ? "Read" : "Unread"}</span></td>
+                <td>${m.from}</td>
+                <td><strong>${m.subject}</strong></td>
+                <td>${m.date ? m.date.slice(0, 16).replace("T", " ") : ""}</td>
+                <td><button class="btn btn-soft" onclick="prepReply('${m.from}', '${(m.subject || "").replace(/'/g, "\\'")}')">Reply</button></td>
+              </tr>
+            `).join("")
+          : `<tr><td colspan="5" style="text-align:center;color:#6b7280;padding:18px;">Inbox is empty.</td></tr>`;
+        document.getElementById("readMsg").textContent = `Fetched ${msgs.length} message(s).`;
+      } catch (e) {
+        document.getElementById("readMsg").textContent = e.message;
+      }
+    });
+
+    window.prepReply = function (to, subject) {
+      document.getElementById("repTo").value = to;
+      document.getElementById("repSubj").value = subject.toLowerCase().startsWith("re:") ? subject : `Re: ${subject}`;
+      document.getElementById("repBody").focus();
+    };
+
+    document.getElementById("btnSendReply").addEventListener("click", async () => {
+      const idx = Number(document.getElementById("readAccSelect").value);
+      const account = st.accounts[idx];
+      const to = document.getElementById("repTo").value.trim();
+      const subject = document.getElementById("repSubj").value.trim();
+      const replyText = document.getElementById("repBody").value.trim();
+      if (!account || !to || !replyText) return;
+
+      document.getElementById("repStatus").textContent = "Sending reply...";
+      try {
+        const res = await fetch(`${api()}/api/inbox/reply`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ account, to, subject, replyText })
+        });
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+        document.getElementById("repStatus").textContent = `Reply sent to ${to}!`;
+        document.getElementById("repBody").value = "";
+      } catch (e) {
+        document.getElementById("repStatus").textContent = e.message;
+      }
+    });
+
+    loadSt();
+    renderAccounts();
+    renderDelivery();
+    renderWarmup();
+  </script>
+</body>
+</html>

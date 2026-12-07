@@ -1,0 +1,6 @@
+{
+  "name": "University-Tutors Outreach Studio",
+  "description": "Clean, modern cold email outreach web application inspired by Instantly.ai for University-Tutors with multi-inbox rotation, lead verification, and campaign sequencing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
