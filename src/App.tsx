@@ -4,7 +4,8 @@ import {
   Trash2, Copy, Download, Sparkles, Plus, Search, Filter,
   RefreshCw, Play, Pause, ShieldCheck, BarChart3, Settings, HelpCircle, Check,
   Inbox as InboxIcon, Flame, Reply, Code, Eye, Monitor, Smartphone, ShieldAlert,
-  ChevronRight, ArrowLeft, Layers, CheckSquare, Square, Edit3, Globe, Building2
+  ChevronRight, ArrowLeft, Layers, CheckSquare, Square, Edit3, Globe, Building2,
+  HeartHandshake, Star, Archive, Paperclip, FileText, X
 } from 'lucide-react';
 
 interface Lead {
@@ -166,7 +167,14 @@ const DEFAULT_INBOXES: InboxAccount[] = [
 ];
 
 const getApiBase = () => {
-  return typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+  if (typeof window === 'undefined') return '';
+  if (import.meta.env.VITE_API_URL) {
+    return import.meta.env.VITE_API_URL;
+  }
+  if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
+    return 'http://localhost:3000';
+  }
+  return '';
 };
 
 export default function App() {
@@ -177,17 +185,31 @@ export default function App() {
   // Per-Campaign Sub-Tab
   const [campSubTab, setCampSubTab] = useState<'leads' | 'sequence' | 'approval' | 'schedule' | 'analytics'>('leads');
 
-  const [apiKeySecret, setApiKeySecret] = useState<string>(() => localStorage.getItem('ut_api_secret') || '');
+  const [apiKeySecret, setApiKeySecret] = useState<string>(() => {
+    try {
+      return localStorage.getItem('ut_api_secret') || '';
+    } catch {
+      return '';
+    }
+  });
 
   // Persistent State
   const [campaigns, setCampaigns] = useState<Campaign[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEY + '_campaigns');
-    return saved ? JSON.parse(saved) : DEFAULT_CAMPAIGNS;
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY + '_campaigns');
+      return saved ? JSON.parse(saved) : DEFAULT_CAMPAIGNS;
+    } catch {
+      return DEFAULT_CAMPAIGNS;
+    }
   });
 
   const [inboxes, setInboxes] = useState<InboxAccount[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEY + '_inboxes');
-    return saved ? JSON.parse(saved) : DEFAULT_INBOXES;
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY + '_inboxes');
+      return saved ? JSON.parse(saved) : DEFAULT_INBOXES;
+    } catch {
+      return DEFAULT_INBOXES;
+    }
   });
 
   const [warmupLogs, setWarmupLogs] = useState<any[]>([]);
@@ -220,7 +242,121 @@ export default function App() {
   const [validatorDiagnostics, setValidatorDiagnostics] = useState<any | null>(null);
   const [isLoadingDiagnostics, setIsLoadingDiagnostics] = useState<boolean>(false);
 
-  const handleRunDiagnostics = async () => {
+  // UniBox UI State
+  const [uniboxFolder, setUniboxFolder] = useState<string>('inbox');
+  const [uniboxCategory, setUniboxCategory] = useState<string | null>(null);
+  const [uniboxFilter, setUniboxFilter] = useState<string>('all');
+  const [uniboxSearch, setUniboxSearch] = useState<string>('');
+  const [uniboxEmails, setUniboxEmails] = useState<any[]>([
+    {
+      id: 1,
+      sender: "Bilal Ahmed (Mentee)",
+      senderRole: "Grade 10 Student • Beaconhouse Outreach Cohort",
+      email: "bilal.ahmed@student-outreach.pk",
+      avatar: "BA",
+      avatarBg: "bg-indigo-100 text-indigo-700",
+      courseCode: "MATH-10",
+      category: "Students",
+      subject: "Help with Quadratic Equations before Thursday's Session?",
+      preview: "Hi Amina! Thank you for the worksheet from last week. I got stuck on questions 4 and 5...",
+      body: `<p class="mb-4">Hi Amina!</p><p class="mb-4">Thank you so much for the practice worksheet from last week. I managed to solve the first three problems, but I got stuck on <strong>questions 4 and 5</strong> involving completing the square.</p><div class="bg-teal-50/70 border border-teal-100 rounded-xl p-4 my-4"><p class="text-xs font-semibold uppercase tracking-wider text-teal-800 mb-1">Student Request</p><p class="text-sm text-teal-950">Could we spend the first 15 minutes of tomorrow's 4:00 PM session going over those two questions together?</p></div><p>Thanks again for helping me prepare for my midterms!<br><strong>Bilal Ahmed</strong></p>`,
+      time: "10:42 AM",
+      date: "Today, Dec 7, 2026",
+      unread: true,
+      starred: true,
+      urgent: true,
+      folder: "inbox",
+      attachments: [{ name: "Bilal_Attempted_Worksheet.pdf", size: "340 KB" }]
+    },
+    {
+      id: 2,
+      sender: "Dr. Ayesha Noor",
+      senderRole: "Director • University Tutors Outreach Studio",
+      email: "ayesha.noor@uni-outreach.edu.pk",
+      avatar: "AN",
+      avatarBg: "bg-teal-100 text-teal-700",
+      courseCode: "STUDIO",
+      category: "Coordinators",
+      subject: "New Mentee Match + December Outreach Reflection Log",
+      preview: "Welcome to Week 6 of the Outreach Studio! We have paired you with an additional student for Intro to Python...",
+      body: `<p class="mb-4">Dear Amina,</p><p class="mb-4">Thank you for your dedication to the <strong>University Tutors Outreach Studio Program</strong>! Your feedback scores from partner schools have been wonderful.</p><ul class="list-disc pl-5 space-y-1.5 mb-4 text-slate-700"><li><strong>New Mentee Match:</strong> Zoya Khan (Grade 9 — Intro to Python)</li><li><strong>Weekly Log Reminder:</strong> Please submit your session attendance logs every Friday by 6:00 PM</li><li><strong>Studio Workshop:</strong> Peer-Tutoring Empathy & Active Listening this Saturday at 11:00 AM</li></ul><p>Warm regards,<br><strong>Dr. Ayesha Noor</strong><br>Outreach Studio Coordinator</p>`,
+      time: "9:15 AM",
+      date: "Today, Dec 7, 2026",
+      unread: true,
+      starred: true,
+      urgent: true,
+      folder: "inbox",
+      attachments: [{ name: "Outreach_Tutor_Handbook_2026.pdf", size: "1.4 MB" }]
+    },
+    {
+      id: 3,
+      sender: "Zoya Khan (New Mentee)",
+      senderRole: "Grade 9 Student • Model High School",
+      email: "zoya.k@student-outreach.pk",
+      avatar: "ZK",
+      avatarBg: "bg-purple-100 text-purple-700",
+      courseCode: "CS-PREP",
+      category: "Students",
+      subject: "Excited to start Python tutoring sessions!",
+      preview: "Hello! My school coordinator shared your contact from the University Outreach program. I'm free on Mondays...",
+      body: `<p class="mb-4">Hello Amina,</p><p class="mb-4">My school coordinator just told me you'll be my computer science tutor through the <strong>University Tutors Outreach Studio</strong>! I'm really excited to learn Python basics and build a small project.</p><p class="mb-4">I'm usually free on <strong>Mondays and Wednesdays after 3:30 PM</strong>. Let me know what time works best for our first intro call!</p><p>Best,<br><strong>Zoya Khan</strong></p>`,
+      time: "Yesterday",
+      date: "Dec 6, 2026",
+      unread: true,
+      starred: false,
+      urgent: false,
+      folder: "inbox",
+      attachments: []
+    },
+    {
+      id: 4,
+      sender: "Mrs. Farhana Javed",
+      senderRole: "Academic Coordinator • City Partner High School",
+      email: "f.javed@citypartnerschool.edu.pk",
+      avatar: "FJ",
+      avatarBg: "bg-amber-100 text-amber-700",
+      courseCode: "SCHOOL",
+      category: "PartnerSchools",
+      subject: "December Exam Schedule for Your Assigned Students",
+      preview: "Dear University Tutors, Please find attached the upcoming December exam timetable so you can tailor revision...",
+      body: `<p class="mb-4">Dear University Tutor,</p><p class="mb-4">On behalf of our faculty, thank you for mentoring our students this semester. We have already seen a noticeable boost in their classroom confidence.</p><p class="mb-4">Please find the <strong>December Exam Timetable</strong> attached so you can focus your upcoming outreach sessions on their key revision topics.</p><p>Sincerely,<br><strong>Mrs. Farhana Javed</strong></p>`,
+      time: "Dec 5",
+      date: "Dec 5, 2026",
+      unread: false,
+      starred: false,
+      urgent: false,
+      folder: "inbox",
+      attachments: [{ name: "Partner_School_Exam_Dates.pdf", size: "510 KB" }]
+    }
+  ]);
+  const [selectedUniboxEmailId, setSelectedUniboxEmailId] = useState<any>(1);
+  const [uniboxQuickReply, setUniboxQuickReply] = useState<string>('');
+  const [isUniComposeOpen, setIsUniComposeOpen] = useState<boolean>(false);
+  const [uniComposeTo, setUniComposeTo] = useState<string>('');
+  const [uniComposeCourse, setUniComposeCourse] = useState<string>('');
+  const [uniComposeSubject, setUniComposeSubject] = useState<string>('');
+  const [uniComposeBody, setUniComposeBody] = useState<string>('');
+  const [toastText, setToastText] = useState<string | null>(null);
+
+  const showUniToast = (msg: string) => {
+    setToastText(msg);
+    setTimeout(() => setToastText(null), 3000);
+  };
+
+  const applyComposeTemplate = (type: string) => {
+    if (type === 'welcome') {
+      setUniComposeSubject('Welcome to University Tutors Outreach Studio!');
+      setUniComposeBody("Hi there!\n\nI'm Amina, your assigned peer tutor from the University Tutors Outreach Studio Program. I'm really excited to work with you this semester!\n\nWhat days and times after school work best for our weekly 45-minute sessions?\n\nWarmly,\nAmina Tariq");
+    } else if (type === 'reminder') {
+      setUniComposeSubject('Friendly Reminder: Tutoring Session Tomorrow');
+      setUniComposeBody("Hi!\n\nJust a quick reminder about our tutoring session tomorrow at 4:00 PM. Please bring any homework questions or topics you'd like us to review together.\n\nSee you soon!\nAmina");
+    } else if (type === 'progress') {
+      setUniComposeSubject('Great Progress This Week!');
+      setUniComposeBody("Hi!\n\nI wanted to share how impressed I am with the progress you made during our last session. Keep up the great work, and let me know if you need extra practice problems before your next quiz!\n\nBest,\nAmina");
+    }
+  };
+
+    const handleRunDiagnostics = async () => {
     setIsLoadingDiagnostics(true);
     try {
       const res = await fetch(`${getApiBase()}/api/validator/diagnostics`, {
@@ -1049,36 +1185,503 @@ export default function App() {
         )}
 
         {/* ========================================== */}
-        {/* GLOBAL TAB: UNIBOX */}
+        {/* GLOBAL TAB: UNIBOX (UNIVERSITY TUTORS OUTREACH STUDIO) */}
         {/* ========================================== */}
         {globalTab === 'unibox' && !activeCampaignId && (
-          <div className="bg-white border border-orange-200 rounded-xl p-6 shadow-sm flex flex-col gap-6">
-            <div className="flex justify-between items-center">
-              <h2 className="text-lg font-bold text-gray-900">Unibox (Replies)</h2>
-              <button onClick={handleFetchMail} className="bg-[#f97316] text-white font-bold px-4 py-2 rounded-lg text-xs cursor-pointer">Fetch Replies</button>
-            </div>
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 min-h-[400px]">
-              <div className="lg:col-span-5 border border-orange-100 rounded-xl overflow-hidden bg-[#fffaf5]">
-                {imapMessages.map((m) => (
-                  <div key={m.uid} onClick={() => setSelectedMsg(m)} className="p-3 cursor-pointer border-b text-xs">
-                    <span className="font-bold block">{m.from}</span>
-                    <span>{m.subject}</span>
+          <div className="bg-white border border-slate-200 rounded-2xl shadow-sm flex flex-col h-[750px] overflow-hidden relative font-sans text-slate-800">
+            {/* Top Workspace Header */}
+            <div className="bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-4 z-20 shrink-0">
+              <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-600 to-teal-600 flex items-center justify-center text-white shadow-sm">
+                    <HeartHandshake className="w-5 h-5" />
                   </div>
-                ))}
+                  <div>
+                    <span className="font-bold text-slate-900 tracking-tight text-lg leading-none block">UniBox</span>
+                    <span className="text-[11px] font-medium text-teal-600 tracking-wide uppercase">University Tutors Outreach</span>
+                  </div>
+                </div>
               </div>
-              <div className="lg:col-span-7 border border-orange-100 rounded-xl p-5 flex flex-col gap-3 bg-white">
-                {selectedMsg ? (
-                  <>
-                    <h3 className="text-sm font-bold">{selectedMsg.subject}</h3>
-                    <div className="bg-[#fffaf5] p-3 text-xs">{selectedMsg.body}</div>
-                    <textarea rows={3} value={replyBody} onChange={(e) => setReplyBody(e.target.value)} placeholder="Reply..." className="border border-orange-200 rounded p-2 text-xs outline-none" />
-                    <button onClick={handleSendReply} className="bg-green-600 text-white font-bold px-4 py-2 rounded text-xs w-fit">Send Reply</button>
-                  </>
-                ) : (
-                  <div className="text-center py-20 text-gray-400 text-xs">Select email.</div>
-                )}
+
+              {/* Global Search Bar */}
+              <div className="flex-1 max-w-xl hidden sm:block">
+                <div className="relative group">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input 
+                    type="text" 
+                    value={uniboxSearch}
+                    onChange={(e) => setUniboxSearch(e.target.value)}
+                    placeholder="Search students, schools, subjects (e.g. Math, CS), or coordinators..." 
+                    className="w-full bg-slate-100/80 border border-transparent focus:bg-white focus:border-indigo-500/30 focus:ring-4 focus:ring-indigo-500/10 rounded-xl pl-10 pr-4 py-2 text-sm text-slate-700 placeholder-slate-400 outline-none transition-all"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <button
+                  onClick={handleFetchMail}
+                  className="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold px-3.5 py-2 rounded-xl text-xs transition shadow-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> Fetch IMAP
+                </button>
               </div>
             </div>
+
+            {/* Main Workspace Grid */}
+            <div className="flex-1 flex overflow-hidden relative">
+              {/* Left Navigation Sidebar */}
+              <aside className="w-64 bg-white border-r border-slate-200 flex flex-col justify-between p-4 shrink-0 overflow-y-auto">
+                <div className="space-y-6">
+                  <button 
+                    onClick={() => setIsUniComposeOpen(true)}
+                    className="w-full bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] text-white font-medium text-sm py-3 px-4 rounded-xl shadow-sm shadow-indigo-600/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                  >
+                    <Edit3 className="w-4 h-4" />
+                    <span>New Outreach Message</span>
+                  </button>
+
+                  <div className="space-y-1">
+                    <p className="px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">Mailboxes</p>
+                    <button 
+                      onClick={() => { setUniboxFolder('inbox'); setUniboxCategory(null); }}
+                      className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${uniboxFolder === 'inbox' && !uniboxCategory ? 'bg-indigo-50 text-indigo-700' : 'text-slate-600 hover:bg-slate-100'}`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <InboxIcon className="w-4 h-4" />
+                        <span>All Inbox</span>
+                      </span>
+                      <span className="bg-indigo-600 text-white text-[11px] font-semibold px-2 py-0.5 rounded-full">
+                        {uniboxEmails.filter(e => e.folder === 'inbox' && e.unread).length}
+                      </span>
+                    </button>
+                    <button 
+                      onClick={() => { setUniboxFolder('starred'); setUniboxCategory(null); }}
+                      className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${uniboxFolder === 'starred' ? 'bg-indigo-50 text-indigo-700' : 'text-slate-600 hover:bg-slate-100'}`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Star className="w-4 h-4 text-amber-500" />
+                        <span>Important / Starred</span>
+                      </span>
+                    </button>
+                    <button 
+                      onClick={() => { setUniboxFolder('sent'); setUniboxCategory(null); }}
+                      className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${uniboxFolder === 'sent' ? 'bg-indigo-50 text-indigo-700' : 'text-slate-600 hover:bg-slate-100'}`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Send className="w-4 h-4 text-slate-400" />
+                        <span>Sent</span>
+                      </span>
+                    </button>
+                    <button 
+                      onClick={() => { setUniboxFolder('archive'); setUniboxCategory(null); }}
+                      className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${uniboxFolder === 'archive' ? 'bg-indigo-50 text-indigo-700' : 'text-slate-600 hover:bg-slate-100'}`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Archive className="w-4 h-4 text-slate-400" />
+                        <span>Archived</span>
+                      </span>
+                    </button>
+                  </div>
+
+                  <div className="space-y-1">
+                    <p className="px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">Outreach Channels</p>
+                    {[
+                      { id: 'Students', label: 'Student Mentorship', color: 'bg-indigo-500', count: uniboxEmails.filter(e => e.category === 'Students').length },
+                      { id: 'Coordinators', label: 'Program Coordinators', color: 'bg-teal-500', count: uniboxEmails.filter(e => e.category === 'Coordinators').length },
+                      { id: 'PartnerSchools', label: 'Partner Schools', color: 'bg-amber-500', count: uniboxEmails.filter(e => e.category === 'PartnerSchools').length }
+                    ].map(cat => (
+                      <button
+                        key={cat.id}
+                        onClick={() => { setUniboxCategory(uniboxCategory === cat.id ? null : cat.id); setUniboxFolder('inbox'); }}
+                        className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-sm transition-colors cursor-pointer ${uniboxCategory === cat.id ? 'bg-slate-100 font-semibold text-slate-900' : 'text-slate-600 hover:bg-slate-100'}`}
+                      >
+                        <span className="flex items-center gap-2.5">
+                          <span className={`w-2.5 h-2.5 rounded-full ${cat.color}`}></span>
+                          <span>{cat.label}</span>
+                        </span>
+                        <span className="text-xs text-slate-400">{cat.count}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="bg-gradient-to-br from-indigo-50 to-teal-50/60 border border-indigo-100 rounded-xl p-3.5 mt-4">
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="text-xs font-semibold text-indigo-900">Next Tutoring Session</span>
+                    <span className="text-[10px] font-semibold bg-teal-100 text-teal-800 px-2 py-0.5 rounded-full">Tomorrow</span>
+                  </div>
+                  <p className="text-xs text-slate-700 font-semibold">Grade 10 Math & Algebra</p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">4:00 PM • Studio Room B / Zoom</p>
+                  <button onClick={() => showUniToast('Session link copied to clipboard!')} className="mt-2.5 w-full bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px] font-semibold py-1.5 rounded-lg transition-colors cursor-pointer">
+                    Copy Session Link
+                  </button>
+                </div>
+              </aside>
+
+              {/* Email List Pane */}
+              <section className="w-80 lg:w-[380px] bg-white border-r border-slate-200 flex flex-col shrink-0">
+                <div className="p-3.5 border-b border-slate-100 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 overflow-x-auto">
+                    {[
+                      { id: 'all', label: 'All' },
+                      { id: 'unread', label: 'Unread' },
+                      { id: 'urgent', label: 'Needs Reply' }
+                    ].map(f => (
+                      <button
+                        key={f.id}
+                        onClick={() => setUniboxFilter(f.id)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${uniboxFilter === f.id ? 'bg-slate-900 text-white font-semibold' : 'text-slate-600 hover:bg-slate-100'}`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                  <button 
+                    onClick={() => {
+                      setUniboxEmails(uniboxEmails.map(e => e.folder === 'inbox' ? { ...e, unread: false } : e));
+                      showUniToast('All inbox messages marked as read');
+                    }}
+                    className="text-xs font-medium text-indigo-600 hover:text-indigo-700 px-2 py-1 rounded-lg hover:bg-indigo-50 transition-colors shrink-0 cursor-pointer"
+                  >
+                    Mark read
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+                  {uniboxEmails
+                    .filter(mail => {
+                      if (uniboxFolder === 'starred') {
+                        if (!mail.starred || mail.folder === 'trash') return false;
+                      } else if (mail.folder !== uniboxFolder) {
+                        return false;
+                      }
+                      if (uniboxCategory && mail.category !== uniboxCategory) return false;
+                      if (uniboxFilter === 'unread' && !mail.unread) return false;
+                      if (uniboxFilter === 'urgent' && !mail.urgent) return false;
+                      if (uniboxSearch.trim() !== '') {
+                        const q = uniboxSearch.toLowerCase();
+                        const match = mail.sender.toLowerCase().includes(q) ||
+                                      mail.subject.toLowerCase().includes(q) ||
+                                      (mail.courseCode && mail.courseCode.toLowerCase().includes(q)) ||
+                                      mail.preview.toLowerCase().includes(q);
+                        if (!match) return false;
+                      }
+                      return true;
+                    })
+                    .map(mail => {
+                      const isSelected = mail.id === selectedUniboxEmailId;
+                      return (
+                        <div
+                          key={mail.id}
+                          onClick={() => {
+                            setSelectedUniboxEmailId(mail.id);
+                            setUniboxEmails(uniboxEmails.map(e => e.id === mail.id ? { ...e, unread: false } : e));
+                          }}
+                          className={`p-4 cursor-pointer transition-all relative group ${isSelected ? 'bg-indigo-50/70' : 'hover:bg-slate-50'}`}
+                        >
+                          {isSelected && <div className="absolute left-0 top-2 bottom-2 w-1 bg-indigo-600 rounded-r-full"></div>}
+                          <div className="flex items-start justify-between gap-2 mb-1">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 shrink-0">
+                                {mail.courseCode || 'STUDIO'}
+                              </span>
+                              <h4 className={`text-sm truncate ${mail.unread ? 'font-bold text-slate-900' : 'font-medium text-slate-700'}`}>
+                                {mail.sender}
+                              </h4>
+                            </div>
+                            <span className={`text-[11px] whitespace-nowrap ${mail.unread ? 'font-semibold text-indigo-600' : 'text-slate-400'}`}>
+                              {mail.time}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 mb-1">
+                            {mail.unread && <span className="w-2 h-2 rounded-full bg-indigo-600 shrink-0"></span>}
+                            <p className={`text-xs truncate ${mail.unread ? 'font-semibold text-slate-800' : 'font-medium text-slate-600'}`}>
+                              {mail.subject}
+                            </p>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-xs text-slate-400 line-clamp-1">{mail.preview}</p>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {mail.urgent && <span className="w-2 h-2 rounded-full bg-rose-500" title="Action Required"></span>}
+                              {mail.attachments && mail.attachments.length > 0 && <Paperclip className="w-3.5 h-3.5 text-slate-400" />}
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setUniboxEmails(uniboxEmails.map(m => m.id === mail.id ? { ...m, starred: !m.starred } : m));
+                                }}
+                                className="p-1 rounded-lg hover:bg-slate-200/70 transition-colors"
+                              >
+                                <Star className={`w-3.5 h-3.5 ${mail.starred ? 'fill-amber-400 text-amber-400' : 'text-slate-300'}`} />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              </section>
+
+              {/* Reading Pane */}
+              <main className="flex-1 flex flex-col bg-slate-50/70 overflow-hidden">
+                <div className="bg-white border-b border-slate-200 px-6 py-3 flex items-center justify-between gap-2 shrink-0">
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => {
+                        const mail = uniboxEmails.find(e => e.id === selectedUniboxEmailId);
+                        if (mail) {
+                          setUniboxEmails(uniboxEmails.map(e => e.id === mail.id ? { ...e, folder: 'archive' } : e));
+                          showUniToast('Conversation archived');
+                        }
+                      }}
+                      className="p-2 rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition-colors cursor-pointer"
+                      title="Archive"
+                    >
+                      <Archive className="w-4 h-4" />
+                    </button>
+                    <button
+                      onClick={() => {
+                        if (selectedUniboxEmailId) {
+                          setUniboxEmails(uniboxEmails.map(m => m.id === selectedUniboxEmailId ? { ...m, starred: !m.starred } : m));
+                        }
+                      }}
+                      className="p-2 rounded-xl text-slate-500 hover:bg-slate-100 hover:text-amber-500 transition-colors cursor-pointer"
+                      title="Star Email"
+                    >
+                      <Star className="w-4 h-4" />
+                    </button>
+                    <button
+                      onClick={() => {
+                        setUniboxEmails(uniboxEmails.filter(e => e.id !== selectedUniboxEmailId));
+                        showUniToast('Email moved to trash');
+                      }}
+                      className="p-2 rounded-xl text-slate-500 hover:bg-rose-50 hover:text-rose-600 transition-colors cursor-pointer"
+                      title="Delete"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                  {(() => {
+                    const activeMail = uniboxEmails.find(e => e.id === selectedUniboxEmailId);
+                    return activeMail ? (
+                      <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700">
+                        {activeMail.courseCode} • {activeMail.category || 'Outreach'}
+                      </span>
+                    ) : null;
+                  })()}
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-6">
+                  {(() => {
+                    const mail = uniboxEmails.find(e => e.id === selectedUniboxEmailId);
+                    if (!mail) {
+                      return (
+                        <div className="text-center py-20 text-slate-400">
+                          <Mail className="w-10 h-10 mx-auto mb-3 opacity-40" />
+                          <p className="text-sm font-medium">Select an outreach message to read</p>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="max-w-3xl mx-auto bg-white rounded-2xl border border-slate-200 shadow-xs p-8">
+                        <div className="mb-6">
+                          <div className="flex items-center gap-2 mb-2.5">
+                            <span className="text-xs font-bold px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700">{mail.courseCode}</span>
+                            {mail.urgent && (
+                              <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-rose-50 text-rose-600 flex items-center gap-1">
+                                <AlertTriangle className="w-3.5 h-3.5" /> Needs Reply
+                              </span>
+                            )}
+                          </div>
+                          <h1 className="text-xl font-bold text-slate-900 leading-snug">{mail.subject}</h1>
+                        </div>
+
+                        <div className="flex items-center justify-between pb-6 mb-6 border-b border-slate-100">
+                          <div className="flex items-center gap-3">
+                            <div className={`w-11 h-11 rounded-xl ${mail.avatarBg || 'bg-indigo-100 text-indigo-700'} font-bold text-sm flex items-center justify-center shrink-0`}>
+                              {mail.avatar || 'UT'}
+                            </div>
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <h3 className="text-sm font-bold text-slate-900">{mail.sender}</h3>
+                                <span className="text-xs text-slate-400">&lt;{mail.email}&gt;</span>
+                              </div>
+                              <p className="text-xs text-slate-500">{mail.senderRole || 'Student / Partner'}</p>
+                            </div>
+                          </div>
+                          <div className="text-xs text-slate-400 font-medium">{mail.date} • {mail.time}</div>
+                        </div>
+
+                        <div className="text-sm text-slate-700 leading-relaxed" dangerouslySetInnerHTML={{ __html: mail.body }}></div>
+
+                        {mail.attachments && mail.attachments.length > 0 && (
+                          <div className="mt-6 pt-5 border-t border-slate-100">
+                            <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-3">Study Materials & Attachments ({mail.attachments.length})</p>
+                            <div className="flex flex-wrap gap-2.5">
+                              {mail.attachments.map((att: any, aIdx: number) => (
+                                <div key={aIdx} onClick={() => showUniToast(`Downloading ${att.name}...`)} className="flex items-center gap-3 px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/70 hover:bg-indigo-50 hover:border-indigo-200 cursor-pointer transition-colors group">
+                                  <div className="w-8 h-8 rounded-lg bg-rose-100 text-rose-600 flex items-center justify-center">
+                                    <FileText className="w-4 h-4" />
+                                  </div>
+                                  <div>
+                                    <p className="text-xs font-semibold text-slate-700 group-hover:text-indigo-700">{att.name}</p>
+                                    <p className="text-[11px] text-slate-400">{att.size}</p>
+                                  </div>
+                                  <Download className="w-4 h-4 text-slate-400 group-hover:text-indigo-600 ml-2" />
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Quick Reply Box */}
+                        <div className="mt-8 pt-6 border-t border-slate-100">
+                          <div className="flex items-center gap-1.5 flex-wrap mb-2.5">
+                            <span className="text-[11px] font-semibold text-slate-400 mr-1">1-Click Tutor Replies:</span>
+                            {[
+                              { label: '✅ Confirm Topic', text: 'Sounds great! Let’s cover that in the first 15 minutes of our session tomorrow.' },
+                              { label: '📅 Propose Wed 4 PM', text: 'Welcome to the Outreach Studio! Wednesday at 4:00 PM works great for our first session.' },
+                              { label: '🌟 Encourage Student', text: 'Great effort so far! Keep practicing and bring any questions to our next call.' }
+                            ].map((chip, cIdx) => (
+                              <button key={cIdx} type="button" onClick={() => setUniboxQuickReply(chip.text)} className="text-xs bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-600 px-2.5 py-1 rounded-lg transition-colors cursor-pointer">
+                                {chip.label}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 focus-within:bg-white focus-within:border-indigo-500/40 focus-within:ring-4 focus-within:ring-indigo-500/10 transition-all">
+                            <textarea 
+                              rows={2} 
+                              value={uniboxQuickReply}
+                              onChange={(e) => setUniboxQuickReply(e.target.value)}
+                              placeholder={`Write a warm, helpful reply to ${mail.sender}...`} 
+                              className="w-full bg-transparent text-sm text-slate-700 placeholder-slate-400 outline-none resize-none"
+                            />
+                            <div className="flex items-center justify-between pt-2 mt-2 border-t border-slate-200/60">
+                              <span className="text-[11px] text-slate-400">Replying as Amina Tariq • Outreach Peer Tutor</span>
+                              <button 
+                                onClick={() => {
+                                  if (!uniboxQuickReply.trim()) {
+                                    showUniToast('Please write a message first');
+                                    return;
+                                  }
+                                  setUniboxQuickReply('');
+                                  showUniToast(`Reply sent to ${mail.sender}`);
+                                }} 
+                                className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-4 py-2 rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
+                              >
+                                <span>Send Reply</span>
+                                <Send className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              </main>
+            </div>
+
+            {/* Compose Modal */}
+            {isUniComposeOpen && (
+              <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+                <div className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-lg overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+                  <div className="bg-slate-900 text-white px-5 py-3.5 flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <HeartHandshake className="w-4 h-4 text-teal-400" />
+                      <h3 className="font-semibold text-sm">UniBox • New Outreach Message</h3>
+                    </div>
+                    <button onClick={() => setIsUniComposeOpen(false)} className="text-slate-400 hover:text-white p-1 rounded-lg transition-colors cursor-pointer">
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <form onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!uniComposeTo || !uniComposeSubject || !uniComposeBody) {
+                      showUniToast('Please fill in recipient, subject, and message.');
+                      return;
+                    }
+                    const newMail = {
+                      id: Date.now(),
+                      sender: `To: ${uniComposeTo}`,
+                      senderRole: "Outgoing Student Message",
+                      email: uniComposeTo,
+                      avatar: "AT",
+                      avatarBg: "bg-indigo-100 text-indigo-700",
+                      courseCode: uniComposeCourse ? uniComposeCourse.toUpperCase() : 'SENT',
+                      category: "Students",
+                      subject: uniComposeSubject,
+                      preview: uniComposeBody.substring(0, 85) + '...',
+                      body: `<p class="whitespace-pre-line">${uniComposeBody}</p>`,
+                      time: "Just now",
+                      date: "Today, Dec 7, 2026",
+                      unread: false,
+                      starred: false,
+                      urgent: false,
+                      folder: "sent",
+                      attachments: []
+                    };
+                    setUniboxEmails([newMail, ...uniboxEmails]);
+                    setIsUniComposeOpen(false);
+                    setUniComposeTo('');
+                    setUniComposeCourse('');
+                    setUniComposeSubject('');
+                    setUniComposeBody('');
+                    showUniToast('Email sent successfully!');
+                  }} className="p-5 space-y-4 text-left">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Quick Outreach Templates</label>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button type="button" onClick={() => applyComposeTemplate('welcome')} className="text-xs bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer">
+                          👋 Welcome Student
+                        </button>
+                        <button type="button" onClick={() => applyComposeTemplate('reminder')} className="text-xs bg-teal-50 hover:bg-teal-100 text-teal-700 font-medium px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer">
+                          ⏰ Session Reminder
+                        </button>
+                        <button type="button" onClick={() => applyComposeTemplate('progress')} className="text-xs bg-amber-50 hover:bg-amber-100 text-amber-700 font-medium px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer">
+                          🌟 Progress Check-in
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">To (Student / School / Coordinator)</label>
+                      <input type="email" value={uniComposeTo} onChange={(e) => setUniComposeTo(e.target.value)} required placeholder="student.name@school.edu.pk" className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-sm focus:bg-white focus:border-indigo-500 outline-none" />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">Subject / Track</label>
+                        <input type="text" value={uniComposeCourse} onChange={(e) => setUniComposeCourse(e.target.value)} placeholder="e.g., MATH-10, CS-PREP" className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-sm focus:bg-white focus:border-indigo-500 outline-none" />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">Topic</label>
+                        <input type="text" value={uniComposeSubject} onChange={(e) => setUniComposeSubject(e.target.value)} required placeholder="Tutoring Session Schedule..." className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-sm focus:bg-white focus:border-indigo-500 outline-none" />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">Message</label>
+                      <textarea rows={5} value={uniComposeBody} onChange={(e) => setUniComposeBody(e.target.value)} required placeholder="Hi there!&#10;&#10;Looking forward to our upcoming tutoring session..." className="w-full bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-sm focus:bg-white focus:border-indigo-500 outline-none resize-none"></textarea>
+                    </div>
+                    <div className="flex items-center justify-between pt-2">
+                      <span className="text-xs text-slate-400">UniBox • University Tutors Outreach Studio</span>
+                      <div className="flex items-center gap-2">
+                        <button type="button" onClick={() => setIsUniComposeOpen(false)} className="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer">Cancel</button>
+                        <button type="submit" className="px-5 py-2 rounded-xl text-sm font-semibold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm flex items-center gap-2 transition-colors cursor-pointer">
+                          <span>Send Message</span>
+                          <Send className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {/* Toast Notification */}
+            {toastText && (
+              <div className="fixed bottom-5 right-5 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-2.5 text-sm font-medium z-50 animate-in fade-in slide-in-from-bottom-3 duration-200">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                <span>{toastText}</span>
+              </div>
+            )}
           </div>
         )}
 

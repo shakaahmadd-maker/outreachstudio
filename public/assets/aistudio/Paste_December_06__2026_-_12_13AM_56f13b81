@@ -1,0 +1,869 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>UniBox — University Tutors Outreach Studio</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Google Fonts: Inter -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                    },
+                    colors: {
+                        uni: {
+                            50: '#eef2ff',
+                            100: '#e0e7ff',
+                            500: '#4f46e5',
+                            600: '#4338ca',
+                            700: '#3730a3',
+                            900: '#1e1b4b',
+                        }
+                    }
+                }
+            }
+        }
+    </script>
+</head>
+<body class="bg-slate-50 text-slate-800 font-sans antialiased h-screen flex flex-col overflow-hidden selection:bg-uni-100 selection:text-uni-900">
+
+    <!-- Top Navigation Bar -->
+    <header class="bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-4 z-20 shrink-0">
+        <div class="flex items-center gap-3">
+            <!-- Mobile Menu Button -->
+            <button id="mobileMenuBtn" class="lg:hidden p-2 rounded-xl text-slate-600 hover:bg-slate-100 transition-colors" aria-label="Toggle Menu">
+                <i data-lucide="menu" class="w-5 h-5"></i>
+            </button>
+            <!-- University Brand -->
+            <div class="flex items-center gap-2.5">
+                <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-uni-600 to-teal-600 flex items-center justify-center text-white shadow-sm">
+                    <i data-lucide="heart-handshake" class="w-5 h-5"></i>
+                </div>
+                <div>
+                    <span class="font-bold text-slate-900 tracking-tight text-lg leading-none block">UniBox</span>
+                    <span class="text-[11px] font-medium text-teal-600 tracking-wide uppercase">University Tutors Outreach</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Global Search Bar -->
+        <div class="flex-1 max-w-xl hidden sm:block">
+            <div class="relative group">
+                <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 group-focus-within:text-uni-600 transition-colors"></i>
+                <input 
+                    type="text" 
+                    id="searchInput"
+                    placeholder="Search students, schools, subjects (e.g. Math, CS), or coordinators..." 
+                    class="w-full bg-slate-100/80 border border-transparent focus:bg-white focus:border-uni-500/30 focus:ring-4 focus:ring-uni-500/10 rounded-xl pl-10 pr-4 py-2 text-sm text-slate-700 placeholder-slate-400 outline-none transition-all"
+                >
+            </div>
+        </div>
+
+        <!-- Right Actions & Tutor Profile -->
+        <div class="flex items-center gap-2 sm:gap-3">
+            <span class="hidden xl:inline-flex items-center gap-1.5 text-xs font-medium bg-emerald-50 text-emerald-700 px-3 py-1.5 rounded-xl border border-emerald-200/70">
+                <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                Active Tutor • 14.5 Hrs Logged
+            </span>
+            <button id="notificationBtn" class="relative p-2 rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition-colors" title="Session Reminders">
+                <i data-lucide="bell" class="w-5 h-5"></i>
+                <span class="w-2 h-2 rounded-full bg-rose-500 absolute top-2 right-2 ring-2 ring-white"></span>
+            </button>
+            <div class="h-6 w-[1px] bg-slate-200 hidden sm:block"></div>
+            <div class="flex items-center gap-2.5 pl-1">
+                <div class="text-right hidden md:block">
+                    <p class="text-xs font-semibold text-slate-800 leading-tight">Amina Tariq</p>
+                    <p class="text-[11px] text-slate-400">Peer Tutor • Outreach Studio</p>
+                </div>
+                <img 
+                    src="https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=100&q=80" 
+                    onerror="this.src='https://placehold.co/100x100/4f46e5/ffffff?text=AT'"
+                    alt="Student Avatar" 
+                    class="w-9 h-9 rounded-xl object-cover border border-slate-200 shadow-xs"
+                >
+            </div>
+        </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="flex-1 flex overflow-hidden relative">
+        
+        <!-- Mobile Sidebar Backdrop -->
+        <div id="sidebarBackdrop" class="fixed inset-0 bg-slate-900/40 backdrop-blur-xs z-30 hidden lg:hidden"></div>
+
+        <!-- Left Navigation Sidebar -->
+        <aside id="sidebar" class="fixed lg:static inset-y-0 left-0 w-64 bg-white border-r border-slate-200 flex flex-col justify-between p-4 z-40 -translate-x-full lg:translate-x-0 transition-transform duration-200 ease-out shrink-0">
+            <div class="space-y-6 overflow-y-auto pr-1">
+                <!-- Compose CTA -->
+                <button id="composeBtn" class="w-full bg-uni-600 hover:bg-uni-700 active:scale-[0.99] text-white font-medium text-sm py-3 px-4 rounded-xl shadow-sm shadow-uni-600/20 flex items-center justify-center gap-2 transition-all cursor-pointer">
+                    <i data-lucide="pen-square" class="w-4 h-4"></i>
+                    <span>New Outreach Message</span>
+                </button>
+
+                <!-- Primary Folders -->
+                <div class="space-y-1">
+                    <p class="px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">Mailboxes</p>
+                    <button data-folder="inbox" class="folder-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium bg-uni-50 text-uni-700 transition-colors">
+                        <span class="flex items-center gap-2.5">
+                            <i data-lucide="inbox" class="w-4 h-4"></i>
+                            <span>All Inbox</span>
+                        </span>
+                        <span id="unreadBadge" class="bg-uni-600 text-white text-[11px] font-semibold px-2 py-0.5 rounded-full">4</span>
+                    </button>
+                    <button data-folder="starred" class="folder-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 transition-colors">
+                        <span class="flex items-center gap-2.5">
+                            <i data-lucide="star" class="w-4 h-4 text-amber-500"></i>
+                            <span>Important / Starred</span>
+                        </span>
+                    </button>
+                    <button data-folder="sent" class="folder-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 transition-colors">
+                        <span class="flex items-center gap-2.5">
+                            <i data-lucide="send" class="w-4 h-4 text-slate-400"></i>
+                            <span>Sent</span>
+                        </span>
+                    </button>
+                    <button data-folder="archive" class="folder-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 transition-colors">
+                        <span class="flex items-center gap-2.5">
+                            <i data-lucide="archive" class="w-4 h-4 text-slate-400"></i>
+                            <span>Archived</span>
+                        </span>
+                <!-- University Outreach Channels -->
+                <div class="space-y-1">
+                    <p class="px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">Outreach Channels</p>
+                    <button data-category="Students" class="category-btn w-full flex items-center justify-between px-3 py-2 rounded-xl text-sm text-slate-600 hover:bg-slate-100 transition-colors">
+                        <span class="flex items-center gap-2.5">
+                            <span class="w-2.5 h-2.5 rounded-full bg-indigo-500"></span>
+                            <span>Student Mentorship</span>
+                        </span>
+                        <span class="text-xs text-slate-400">2</span>
+                    </button>
+                    <button data-category="Coordinators" class="category-btn w-full flex items-center justify-between px-3 py-2 rounded-xl text-sm text-slate-600 hover:bg-slate-100 transition-colors">
+                        <span class="flex items-center gap-2.5">
+                            <span class="w-2.5 h-2.5 rounded-full bg-teal-500"></span>
+                            <span>Program Coordinators</span>
+                        </span>
+                        <span class="text-xs text-slate-400">1</span>
+                    </button>
+                    <button data-category="PartnerSchools" class="category-btn w-full flex items-center justify-between px-3 py-2 rounded-xl text-sm text-slate-600 hover:bg-slate-100 transition-colors">
+                        <span class="flex items-center gap-2.5">
+                            <span class="w-2.5 h-2.5 rounded-full bg-amber-500"></span>
+                            <span>Partner Schools</span>
+                        </span>
+                        <span class="text-xs text-slate-400">2</span>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Next Tutoring Session Widget -->
+            <div class="bg-gradient-to-br from-uni-50 to-teal-50/60 border border-uni-100 rounded-xl p-3.5 mt-4">
+                <div class="flex items-center justify-between mb-1.5">
+                    <span class="text-xs font-semibold text-uni-900">Next Tutoring Session</span>
+                    <span class="text-[10px] font-semibold bg-teal-100 text-teal-800 px-2 py-0.5 rounded-full">Tomorrow</span>
+                </div>
+                <p class="text-xs text-slate-700 font-semibold">Grade 10 Math & Algebra</p>
+                <p class="text-[11px] text-slate-500 mt-0.5">4:00 PM • Studio Room B / Zoom</p>
+                <button onclick="showToast('Session link copied to clipboard!')" class="mt-2.5 w-full bg-white hover:bg-uni-50 text-uni-700 border border-uni-200 text-[11px] font-semibold py-1.5 rounded-lg transition-colors cursor-pointer">
+                    Copy Session Link
+                </button>
+            </div>
+        </aside>
+
+        <!-- Email List Pane -->
+        <section id="emailListPane" class="w-full md:w-96 lg:w-[400px] bg-white border-r border-slate-200 flex flex-col shrink-0">
+            <!-- Filter Pills Header -->
+            <div class="p-3.5 border-b border-slate-100 flex items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                    <button data-filter="all" class="filter-pill px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 text-white transition-colors">All</button>
+                    <button data-filter="unread" class="filter-pill px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 transition-colors">Unread</button>
+                    <button data-filter="urgent" class="filter-pill px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 transition-colors">Needs Reply</button>
+                </div>
+                <button id="markAllReadBtn" class="text-xs font-medium text-uni-600 hover:text-uni-700 px-2 py-1 rounded-lg hover:bg-uni-50 transition-colors shrink-0" title="Mark all as read">
+                    Mark read
+                </button>
+            </div>
+
+            <!-- Mobile Search (visible only on small screens) -->
+            <div class="p-3 border-b border-slate-100 sm:hidden">
+                <input 
+                    type="text" 
+                    id="mobileSearchInput"
+                    placeholder="Search emails..." 
+                    class="w-full bg-slate-100 rounded-xl px-3.5 py-2 text-sm text-slate-700 outline-none focus:ring-2 focus:ring-uni-500/20"
+                >
+            </div>
+
+            <!-- Scrollable Email List -->
+            <div id="emailListContainer" class="flex-1 overflow-y-auto divide-y divide-slate-100">
+                <!-- Populated dynamically via JS -->
+            </div>
+        </section>
+
+        <!-- Reading Pane -->
+        <main id="readingPane" class="fixed md:static inset-0 bg-slate-50/70 md:flex-1 flex flex-col z-30 translate-x-full md:translate-x-0 transition-transform duration-200 ease-out overflow-hidden">
+            <!-- Reading Pane Toolbar -->
+            <div class="bg-white border-b border-slate-200 px-4 sm:px-6 py-3 flex items-center justify-between gap-2 shrink-0">
+                <div class="flex items-center gap-2">
+                    <button id="backToListBtn" class="md:hidden p-2 -ml-2 rounded-xl text-slate-600 hover:bg-slate-100 flex items-center gap-1 text-sm font-medium">
+                        <i data-lucide="arrow-left" class="w-4 h-4"></i>
+                        <span>Inbox</span>
+                    </button>
+                    <button id="archiveActionBtn" class="p-2 rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition-colors" title="Archive">
+                        <i data-lucide="archive" class="w-4 h-4"></i>
+                    </button>
+                    <button id="starActionBtn" class="p-2 rounded-xl text-slate-500 hover:bg-slate-100 hover:text-amber-500 transition-colors" title="Star Email">
+                        <i data-lucide="star" class="w-4 h-4"></i>
+                    </button>
+                    <button id="deleteActionBtn" class="p-2 rounded-xl text-slate-500 hover:bg-rose-50 hover:text-rose-600 transition-colors" title="Delete">
+                        <i data-lucide="trash-2" class="w-4 h-4"></i>
+                    </button>
+                </div>
+                <div class="flex items-center gap-2">
+                    <span id="readingCategoryBadge" class="text-xs font-semibold px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700">Courses</span>
+                </div>
+            </div>
+
+            <!-- Email Content Area -->
+            <div id="emailContentScroll" class="flex-1 overflow-y-auto p-4 sm:p-8">
+                <div id="emailDetailCard" class="max-w-3xl mx-auto bg-white rounded-2xl border border-slate-200/90 shadow-xs p-5 sm:p-8">
+                    <!-- Populated dynamically via JS -->
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <!-- Compose Email Modal -->
+    <div id="composeModal" class="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 hidden items-center justify-center p-4">
+        <div class="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-lg overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div class="bg-slate-900 text-white px-5 py-3.5 flex items-center justify-between">
+                <div class="flex items-center gap-2">
+                    <i data-lucide="heart-handshake" class="w-4 h-4 text-teal-400"></i>
+                    <h3 class="font-semibold text-sm">UniBox • New Outreach Message</h3>
+                </div>
+                <button id="closeComposeBtn" class="text-slate-400 hover:text-white p-1 rounded-lg transition-colors">
+                    <i data-lucide="x" class="w-4 h-4"></i>
+                </button>
+            </div>
+            <form id="composeForm" class="p-5 space-y-4">
+                <!-- Quick Template Selector for Tutors -->
+                <div>
+                    <label class="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Quick Outreach Templates</label>
+                    <div class="flex flex-wrap gap-1.5">
+                        <button type="button" onclick="applyComposeTemplate('welcome')" class="text-xs bg-uni-50 hover:bg-uni-100 text-uni-700 font-medium px-2.5 py-1.5 rounded-lg transition-colors">
+                            👋 Welcome Student
+                        </button>
+                        <button type="button" onclick="applyComposeTemplate('reminder')" class="text-xs bg-teal-50 hover:bg-teal-100 text-teal-700 font-medium px-2.5 py-1.5 rounded-lg transition-colors">
+                            ⏰ Session Reminder
+                        </button>
+                        <button type="button" onclick="applyComposeTemplate('progress')" class="text-xs bg-amber-50 hover:bg-amber-100 text-amber-700 font-medium px-2.5 py-1.5 rounded-lg transition-colors">
+                            🌟 Progress Check-in
+                        </button>
+                    </div>
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">To (Student / School / Coordinator)</label>
+                    <input type="email" id="composeTo" required placeholder="student.name@school.edu.pk" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-sm focus:bg-white focus:border-uni-500 focus:ring-4 focus:ring-uni-500/10 outline-none transition-all">
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">Subject / Track</label>
+                        <input type="text" id="composeCourse" placeholder="e.g., MATH-10, CS-PREP" class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-sm focus:bg-white focus:border-uni-500 outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">Topic</label>
+                        <input type="text" id="composeSubject" required placeholder="Tutoring Session Schedule..." class="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-sm focus:bg-white focus:border-uni-500 outline-none">
+                    </div>
+                </div>
+                <div>
+                    <label class="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">Message</label>
+                    <textarea id="composeBody" rows="5" required placeholder="Hi there!&#10;&#10;Looking forward to our upcoming tutoring session..." class="w-full bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-sm focus:bg-white focus:border-uni-500 focus:ring-4 focus:ring-uni-500/10 outline-none transition-all resize-none"></textarea>
+                </div>
+                <div class="flex items-center justify-between pt-2">
+                    <span class="text-xs text-slate-400">UniBox • University Tutors Outreach Studio</span>
+                    <div class="flex items-center gap-2">
+                        <button type="button" id="cancelComposeBtn" class="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 transition-colors">Cancel</button>
+                        <button type="submit" class="px-5 py-2 rounded-xl text-sm font-semibold bg-uni-600 hover:bg-uni-700 text-white shadow-sm flex items-center gap-2 transition-colors">
+                            <span>Send Message</span>
+                            <i data-lucide="send" class="w-3.5 h-3.5"></i>
+                        </button>
+                    </div>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Custom Toast Notification (No alert() used) -->
+    <div id="toast" class="fixed bottom-5 right-5 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-2.5 text-sm font-medium translate-y-20 opacity-0 transition-all duration-300 z-50">
+        <i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-400"></i>
+        <span id="toastMessage">Action completed</span>
+    </div>
+
+    <script>
+        // University-Tutors Outreach Studio Program Dataset
+        let emails = [
+            {
+                id: 1,
+                sender: "Bilal Ahmed (Mentee)",
+                senderRole: "Grade 10 Student • Beaconhouse Outreach Cohort",
+                email: "bilal.ahmed@student-outreach.pk",
+                avatar: "BA",
+                avatarBg: "bg-indigo-100 text-indigo-700",
+                courseCode: "MATH-10",
+                category: "Students",
+                subject: "Help with Quadratic Equations before Thursday's Session?",
+                preview: "Hi Amina! Thank you for the worksheet from last week. I got stuck on questions 4 and 5...",
+                body: `<p class="mb-4">Hi Amina!</p>
+                       <p class="mb-4">Thank you so much for the practice worksheet from last week. I managed to solve the first three problems, but I got stuck on <strong>questions 4 and 5</strong> involving completing the square.</p>
+                       <div class="bg-teal-50/70 border border-teal-100 rounded-xl p-4 my-4">
+                           <p class="text-xs font-semibold uppercase tracking-wider text-teal-800 mb-1">Student Request</p>
+                           <p class="text-sm text-teal-950">Could we spend the first 15 minutes of tomorrow's 4:00 PM session going over those two questions together?</p>
+                       </div>
+                       <p>Thanks again for helping me prepare for my midterms!<br><strong>Bilal Ahmed</strong></p>`,
+                time: "10:42 AM",
+                date: "Today, Dec 7, 2026",
+                unread: true,
+                starred: true,
+                urgent: true,
+                folder: "inbox",
+                attachments: [
+                    { name: "Bilal_Attempted_Worksheet.pdf", size: "340 KB" }
+                ]
+            },
+            {
+                id: 2,
+                sender: "Dr. Ayesha Noor",
+                senderRole: "Director • University Tutors Outreach Studio",
+                email: "ayesha.noor@uni-outreach.edu.pk",
+                avatar: "AN",
+                avatarBg: "bg-teal-100 text-teal-700",
+                courseCode: "STUDIO",
+                category: "Coordinators",
+                subject: "New Mentee Match + December Outreach Reflection Log",
+                preview: "Welcome to Week 6 of the Outreach Studio! We have paired you with an additional student for Intro to Python...",
+                body: `<p class="mb-4">Dear Amina,</p>
+                       <p class="mb-4">Thank you for your dedication to the <strong>University Tutors Outreach Studio Program</strong>! Your feedback scores from partner schools have been wonderful.</p>
+                       <ul class="list-disc pl-5 space-y-1.5 mb-4 text-slate-700">
+                           <li><strong>New Mentee Match:</strong> Zoya Khan (Grade 9 — Intro to Python)</li>
+                           <li><strong>Weekly Log Reminder:</strong> Please submit your session attendance logs every Friday by 6:00 PM</li>
+                           <li><strong>Studio Workshop:</strong> Peer-Tutoring Empathy & Active Listening this Saturday at 11:00 AM</li>
+                       </ul>
+                       <p>Warm regards,<br><strong>Dr. Ayesha Noor</strong><br>Outreach Studio Coordinator</p>`,
+                time: "9:15 AM",
+                date: "Today, Dec 7, 2026",
+                unread: true,
+                starred: true,
+                urgent: true,
+                folder: "inbox",
+                attachments: [
+                    { name: "Outreach_Tutor_Handbook_2026.pdf", size: "1.4 MB" }
+                ]
+            },
+            {
+                id: 3,
+                sender: "Zoya Khan (New Mentee)",
+                senderRole: "Grade 9 Student • Model High School",
+                email: "zoya.k@student-outreach.pk",
+                avatar: "ZK",
+                avatarBg: "bg-purple-100 text-purple-700",
+                courseCode: "CS-PREP",
+                category: "Students",
+                subject: "Excited to start Python tutoring sessions!",
+                preview: "Hello! My school coordinator shared your contact from the University Outreach program. I'm free on Mondays...",
+                body: `<p class="mb-4">Hello Amina,</p>
+                       <p class="mb-4">My school coordinator just told me you'll be my computer science tutor through the <strong>University Tutors Outreach Studio</strong>! I'm really excited to learn Python basics and build a small project.</p>
+                       <p class="mb-4">I'm usually free on <strong>Mondays and Wednesdays after 3:30 PM</strong>. Let me know what time works best for our first intro call!</p>
+                       <p>Best,<br><strong>Zoya Khan</strong></p>`,
+                time: "Yesterday",
+                date: "Dec 6, 2026",
+                unread: true,
+                starred: false,
+                urgent: false,
+                folder: "inbox",
+                attachments: []
+            },
+            {
+                id: 4,
+                sender: "Mrs. Farhana Javed",
+                senderRole: "Academic Coordinator • City Partner High School",
+                email: "f.javed@citypartnerschool.edu.pk",
+                avatar: "FJ",
+                avatarBg: "bg-amber-100 text-amber-700",
+                courseCode: "SCHOOL",
+                category: "PartnerSchools",
+                subject: "December Exam Schedule for Your Assigned Students",
+                preview: "Dear University Tutors, Please find attached the upcoming December exam timetable so you can tailor revision...",
+                body: `<p class="mb-4">Dear University Tutor,</p>
+                       <p class="mb-4">On behalf of our faculty, thank you for mentoring our students this semester. We have already seen a noticeable boost in their classroom confidence.</p>
+                       <p class="mb-4">Please find the <strong>December Exam Timetable</strong> attached so you can focus your upcoming outreach sessions on their key revision topics.</p>
+                       <p>Sincerely,<br><strong>Mrs. Farhana Javed</strong></p>`,
+                time: "Dec 5",
+                date: "Dec 5, 2026",
+                unread: false,
+                starred: false,
+                urgent: false,
+                folder: "inbox",
+                attachments: [
+                    { name: "Partner_School_Exam_Dates.pdf", size: "510 KB" }
+                ]
+            }
+        ];
+
+        // App State
+        let currentFolder = 'inbox';
+        let currentCategory = null;
+        let currentFilter = 'all';
+        let searchQuery = '';
+        let selectedEmailId = 1;
+
+        // DOM Elements
+        const emailListContainer = document.getElementById('emailListContainer');
+        const emailDetailCard = document.getElementById('emailDetailCard');
+        const unreadBadge = document.getElementById('unreadBadge');
+        const readingPane = document.getElementById('readingPane');
+        const readingCategoryBadge = document.getElementById('readingCategoryBadge');
+
+        // Initialize Icons & Render
+        function init() {
+            renderEmailList();
+            renderReadingPane();
+            lucide.createIcons();
+        }
+
+        // Filter Emails Based on Active State
+        function getFilteredEmails() {
+            return emails.filter(mail => {
+                // Folder check
+                if (currentFolder === 'starred') {
+                    if (!mail.starred || mail.folder === 'trash') return false;
+                } else if (mail.folder !== currentFolder) {
+                    return false;
+                }
+
+                // Category check
+                if (currentCategory && mail.category !== currentCategory) {
+                    return false;
+                }
+
+                // Pill filter check
+                if (currentFilter === 'unread' && !mail.unread) return false;
+                if (currentFilter === 'urgent' && !mail.urgent) return false;
+
+                // Search query check
+                if (searchQuery.trim() !== '') {
+                    const q = searchQuery.toLowerCase();
+                    const match = mail.sender.toLowerCase().includes(q) ||
+                                  mail.subject.toLowerCase().includes(q) ||
+                                  mail.courseCode.toLowerCase().includes(q) ||
+                                  mail.preview.toLowerCase().includes(q);
+                    if (!match) return false;
+                }
+
+                return true;
+            });
+        }
+
+        // Render Left Email List
+        function renderEmailList() {
+            const filtered = getFilteredEmails();
+            const unreadCount = emails.filter(e => e.folder === 'inbox' && e.unread).length;
+            unreadBadge.textContent = unreadCount;
+            unreadBadge.style.display = unreadCount > 0 ? 'inline-block' : 'none';
+
+            if (filtered.length === 0) {
+                emailListContainer.innerHTML = `
+                    <div class="flex flex-col items-center justify-center text-center p-10 h-64">
+                        <div class="w-12 h-12 rounded-2xl bg-slate-100 flex items-center justify-center text-slate-400 mb-3">
+                            <i data-lucide="inbox" class="w-6 h-6"></i>
+                        </div>
+                        <p class="text-sm font-semibold text-slate-700">No messages found</p>
+                        <p class="text-xs text-slate-400 mt-1">Try clearing your search or switching filters.</p>
+                    </div>
+                `;
+                lucide.createIcons();
+                return;
+            }
+
+            emailListContainer.innerHTML = filtered.map(mail => {
+                const isSelected = mail.id === selectedEmailId;
+                return `
+                    <div onclick="selectEmail(${mail.id})" 
+                         class="p-4 cursor-pointer transition-all relative group ${isSelected ? 'bg-uni-50/70' : 'hover:bg-slate-50'}">
+                        ${isSelected ? '<div class="absolute left-0 top-2 bottom-2 w-1 bg-uni-600 rounded-r-full"></div>' : ''}
+                        <div class="flex items-start justify-between gap-2 mb-1">
+                            <div class="flex items-center gap-2 min-w-0">
+                                <span class="text-[11px] font-bold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 tracking-tight shrink-0">
+                                    ${mail.courseCode}
+                                </span>
+                                <h4 class="text-sm truncate ${mail.unread ? 'font-bold text-slate-900' : 'font-medium text-slate-700'}">
+                                    ${mail.sender}
+                                </h4>
+                            </div>
+                            <span class="text-[11px] whitespace-nowrap ${mail.unread ? 'font-semibold text-uni-600' : 'text-slate-400'}">
+                                ${mail.time}
+                            </span>
+                        </div>
+                        
+                        <div class="flex items-center gap-1.5 mb-1">
+                            ${mail.unread ? '<span class="w-2 h-2 rounded-full bg-uni-600 shrink-0"></span>' : ''}
+                            <p class="text-xs truncate ${mail.unread ? 'font-semibold text-slate-800' : 'font-medium text-slate-600'}">
+                                ${mail.subject}
+                            </p>
+                        </div>
+
+                        <div class="flex items-center justify-between gap-2">
+                            <p class="text-xs text-slate-400 line-clamp-1">${mail.preview}</p>
+                            <div class="flex items-center gap-1.5 shrink-0">
+                                ${mail.urgent ? '<span class="w-2 h-2 rounded-full bg-rose-500" title="Action Required"></span>' : ''}
+                                ${mail.attachments.length > 0 ? '<i data-lucide="paperclip" class="w-3.5 h-3.5 text-slate-400"></i>' : ''}
+                                <button onclick="toggleStar(event, ${mail.id})" class="p-1 rounded-lg hover:bg-slate-200/70 transition-colors">
+                                    <i data-lucide="star" class="w-3.5 h-3.5 ${mail.starred ? 'fill-amber-400 text-amber-400' : 'text-slate-300'}"></i>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+
+            lucide.createIcons();
+        }
+
+        // Render Selected Email in Reading Pane
+        function renderReadingPane() {
+            const mail = emails.find(e => e.id === selectedEmailId);
+            if (!mail) {
+                emailDetailCard.innerHTML = `
+                    <div class="text-center py-16 text-slate-400">
+                        <i data-lucide="mail-open" class="w-10 h-10 mx-auto mb-3 opacity-40"></i>
+                        <p class="text-sm font-medium">Select an outreach message to read</p>
+                    </div>
+                `;
+                lucide.createIcons();
+                return;
+            }
+
+            readingCategoryBadge.textContent = `${mail.courseCode} • ${mail.category}`;
+
+            // Update Star Toolbar Icon
+            const starIcon = document.querySelector('#starActionBtn i');
+            if (starIcon) {
+                starIcon.className = mail.starred ? 'w-4 h-4 fill-amber-400 text-amber-400' : 'w-4 h-4';
+            }
+
+            const attachmentsHTML = mail.attachments.length > 0 ? `
+                <div class="mt-6 pt-5 border-t border-slate-100">
+                    <p class="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-3">Study Materials & Attachments (${mail.attachments.length})</p>
+                    <div class="flex flex-wrap gap-2.5">
+                        ${mail.attachments.map(att => `
+                            <div onclick="showToast('Downloading ${att.name}...')" class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/70 hover:bg-uni-50 hover:border-uni-200 cursor-pointer transition-colors group">
+                                <div class="w-8 h-8 rounded-lg bg-rose-100 text-rose-600 flex items-center justify-center">
+                                    <i data-lucide="file-text" class="w-4 h-4"></i>
+                                </div>
+                                <div>
+                                    <p class="text-xs font-semibold text-slate-700 group-hover:text-uni-700">${att.name}</p>
+                                    <p class="text-[11px] text-slate-400">${att.size}</p>
+                                </div>
+                                <i data-lucide="download" class="w-4 h-4 text-slate-400 group-hover:text-uni-600 ml-2"></i>
+                            </div>
+                        `).join('')}
+                    </div>
+                </div>
+            ` : '';
+
+            emailDetailCard.innerHTML = `
+                <!-- Subject Header -->
+                <div class="mb-6">
+                    <div class="flex flex-wrap items-center gap-2 mb-2.5">
+                        <span class="text-xs font-bold px-2.5 py-1 rounded-lg bg-uni-50 text-uni-700">${mail.courseCode}</span>
+                        ${mail.urgent ? '<span class="text-xs font-semibold px-2.5 py-1 rounded-lg bg-rose-50 text-rose-600 flex items-center gap-1"><i data-lucide="alert-circle" class="w-3.5 h-3.5"></i> Needs Reply</span>' : ''}
+                    </div>
+                    <h1 class="text-lg sm:text-xl font-bold text-slate-900 leading-snug">${mail.subject}</h1>
+                </div>
+
+                <!-- Sender Metadata -->
+                <div class="flex flex-wrap items-center justify-between gap-4 pb-6 mb-6 border-b border-slate-100">
+                    <div class="flex items-center gap-3">
+                        <div class="w-11 h-11 rounded-xl ${mail.avatarBg} font-bold text-sm flex items-center justify-center shrink-0">
+                            ${mail.avatar}
+                        </div>
+                        <div>
+                            <div class="flex items-center gap-2">
+                                <h3 class="text-sm font-bold text-slate-900">${mail.sender}</h3>
+                                <span class="text-xs text-slate-400 hidden sm:inline">&lt;${mail.email}&gt;</span>
+                            </div>
+                            <p class="text-xs text-slate-500">${mail.senderRole}</p>
+                        </div>
+                    </div>
+                    <div class="text-xs text-slate-400 font-medium">
+                        ${mail.date} • ${mail.time}
+                    </div>
+                </div>
+
+                <!-- Email Body -->
+                <div class="text-sm text-slate-700 leading-relaxed">
+                    ${mail.body}
+                </div>
+
+                ${attachmentsHTML}
+
+                <!-- Tutor Friendly Quick-Reply Box with 1-Click Chips -->
+                <div class="mt-8 pt-6 border-t border-slate-100">
+                    <div class="flex items-center gap-1.5 flex-wrap mb-2.5">
+                        <span class="text-[11px] font-semibold text-slate-400 mr-1">1-Click Tutor Replies:</span>
+                        <button type="button" onclick="insertQuickChip('Sounds great! Let’s cover that in the first 15 minutes of our session tomorrow.')" class="text-xs bg-slate-100 hover:bg-uni-50 hover:text-uni-700 text-slate-600 px-2.5 py-1 rounded-lg transition-colors cursor-pointer">
+                            ✅ Confirm Topic
+                        </button>
+                        <button type="button" onclick="insertQuickChip('Welcome to the Outreach Studio! Wednesday at 4:00 PM works great for our first session.')" class="text-xs bg-slate-100 hover:bg-teal-50 hover:text-teal-700 text-slate-600 px-2.5 py-1 rounded-lg transition-colors cursor-pointer">
+                            📅 Propose Wednesday 4 PM
+                        </button>
+                        <button type="button" onclick="insertQuickChip('Great effort so far! Keep practicing and bring any questions to our next call.')" class="text-xs bg-slate-100 hover:bg-amber-50 hover:text-amber-700 text-slate-600 px-2.5 py-1 rounded-lg transition-colors cursor-pointer">
+                            🌟 Encourage Student
+                        </button>
+                    </div>
+                    <div class="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 focus-within:bg-white focus-within:border-uni-500/40 focus-within:ring-4 focus-within:ring-uni-500/10 transition-all">
+                        <textarea id="quickReplyInput" rows="2" placeholder="Write a warm, helpful reply to ${mail.sender}..." class="w-full bg-transparent text-sm text-slate-700 placeholder-slate-400 outline-none resize-none"></textarea>
+                        <div class="flex items-center justify-between pt-2 mt-2 border-t border-slate-200/60">
+                            <span class="text-[11px] text-slate-400">Replying as Amina Tariq • Outreach Peer Tutor</span>
+                            <button onclick="sendQuickReply('${mail.sender}')" class="bg-uni-600 hover:bg-uni-700 text-white text-xs font-semibold px-4 py-2 rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer">
+                                <span>Send Reply</span>
+                                <i data-lucide="send" class="w-3.5 h-3.5"></i>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            `;
+
+            lucide.createIcons();
+        }
+
+        // Insert 1-Click Reply Chip into Textarea
+        function insertQuickChip(text) {
+            const input = document.getElementById('quickReplyInput');
+            if (input) {
+                input.value = text;
+                input.focus();
+            }
+        }
+
+        // Apply Compose Outreach Templates
+        function applyComposeTemplate(type) {
+            const subjectEl = document.getElementById('composeSubject');
+            const bodyEl = document.getElementById('composeBody');
+            if (type === 'welcome') {
+                subjectEl.value = 'Welcome to University Tutors Outreach Studio!';
+                bodyEl.value = "Hi there!\n\nI'm Amina, your assigned peer tutor from the University Tutors Outreach Studio Program. I'm really excited to work with you this semester!\n\nWhat days and times after school work best for our weekly 45-minute sessions?\n\nWarmly,\nAmina Tariq";
+            } else if (type === 'reminder') {
+                subjectEl.value = 'Friendly Reminder: Tutoring Session Tomorrow';
+                bodyEl.value = "Hi!\n\nJust a quick reminder about our tutoring session tomorrow at 4:00 PM. Please bring any homework questions or topics you'd like us to review together.\n\nSee you soon!\nAmina";
+            } else if (type === 'progress') {
+                subjectEl.value = 'Great Progress This Week!';
+                bodyEl.value = "Hi!\n\nI wanted to share how impressed I am with the progress you made during our last session. Keep up the great work, and let me know if you need extra practice problems before your next quiz!\n\nBest,\nAmina";
+            }
+        }
+
+        // Select an Email
+        function selectEmail(id) {
+            selectedEmailId = id;
+            const mail = emails.find(e => e.id === id);
+            if (mail && mail.unread) {
+                mail.unread = false;
+            }
+            renderEmailList();
+            renderReadingPane();
+
+            // Slide reading pane in on mobile
+            readingPane.classList.remove('translate-x-full');
+        }
+
+        // Toggle Star
+        function toggleStar(event, id) {
+            if (event) event.stopPropagation();
+            const mail = emails.find(e => e.id === id);
+            if (mail) {
+                mail.starred = !mail.starred;
+                renderEmailList();
+                if (selectedEmailId === id) renderReadingPane();
+            }
+        }
+
+        // Quick Reply Handler
+        function sendQuickReply(recipient) {
+            const input = document.getElementById('quickReplyInput');
+            if (!input || !input.value.trim()) {
+                showToast('Please write a message first');
+                return;
+            }
+            input.value = '';
+            showToast(`Reply sent to ${recipient}`);
+        }
+
+        // Toast Feedback
+        function showToast(msg) {
+            const toast = document.getElementById('toast');
+            document.getElementById('toastMessage').textContent = msg;
+            toast.classList.remove('translate-y-20', 'opacity-0');
+            setTimeout(() => {
+                toast.classList.add('translate-y-20', 'opacity-0');
+            }, 3000);
+        }
+
+        // Event Listeners: Folders & Categories
+        document.querySelectorAll('.folder-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                currentFolder = btn.dataset.folder;
+                currentCategory = null;
+                document.querySelectorAll('.folder-btn').forEach(b => {
+                    b.className = 'folder-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 transition-colors';
+                });
+                btn.className = 'folder-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium bg-uni-50 text-uni-700 transition-colors';
+                document.querySelectorAll('.category-btn').forEach(c => c.classList.remove('bg-slate-100', 'font-semibold'));
+                closeMobileSidebar();
+                renderEmailList();
+            });
+        });
+
+        document.querySelectorAll('.category-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const cat = btn.dataset.category;
+                currentCategory = currentCategory === cat ? null : cat;
+                currentFolder = 'inbox';
+                document.querySelectorAll('.category-btn').forEach(c => c.classList.remove('bg-slate-100', 'font-semibold'));
+                if (currentCategory) btn.classList.add('bg-slate-100', 'font-semibold');
+                closeMobileSidebar();
+                renderEmailList();
+            });
+        });
+
+        // Filter Pills
+        document.querySelectorAll('.filter-pill').forEach(pill => {
+            pill.addEventListener('click', () => {
+                currentFilter = pill.dataset.filter;
+                document.querySelectorAll('.filter-pill').forEach(p => {
+                    p.className = 'filter-pill px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 transition-colors';
+                });
+                pill.className = 'filter-pill px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 text-white transition-colors';
+                renderEmailList();
+            });
+        });
+
+        // Search Inputs
+        document.getElementById('searchInput').addEventListener('input', (e) => {
+            searchQuery = e.target.value;
+            renderEmailList();
+        });
+        document.getElementById('mobileSearchInput').addEventListener('input', (e) => {
+            searchQuery = e.target.value;
+            renderEmailList();
+        });
+
+        // Mark All Read
+        document.getElementById('markAllReadBtn').addEventListener('click', () => {
+            emails.forEach(e => { if (e.folder === 'inbox') e.unread = false; });
+            renderEmailList();
+            showToast('All inbox messages marked as read');
+        });
+
+        // Toolbar Actions
+        document.getElementById('archiveActionBtn').addEventListener('click', () => {
+            const mail = emails.find(e => e.id === selectedEmailId);
+            if (mail) {
+                mail.folder = 'archive';
+                showToast('Conversation archived');
+                renderEmailList();
+                readingPane.classList.add('translate-x-full');
+            }
+        });
+
+        document.getElementById('starActionBtn').addEventListener('click', () => {
+            if (selectedEmailId) toggleStar(null, selectedEmailId);
+        });
+
+        document.getElementById('deleteActionBtn').addEventListener('click', () => {
+            emails = emails.filter(e => e.id !== selectedEmailId);
+            selectedEmailId = emails.length ? emails[0].id : null;
+            showToast('Email moved to trash');
+            renderEmailList();
+            renderReadingPane();
+            readingPane.classList.add('translate-x-full');
+        });
+
+        // Mobile Navigation Controls
+        const sidebar = document.getElementById('sidebar');
+        const sidebarBackdrop = document.getElementById('sidebarBackdrop');
+
+        function closeMobileSidebar() {
+            sidebar.classList.add('-translate-x-full');
+            sidebarBackdrop.classList.add('hidden');
+        }
+
+        document.getElementById('mobileMenuBtn').addEventListener('click', () => {
+            sidebar.classList.remove('-translate-x-full');
+            sidebarBackdrop.classList.remove('hidden');
+        });
+
+        sidebarBackdrop.addEventListener('click', closeMobileSidebar);
+
+        document.getElementById('backToListBtn').addEventListener('click', () => {
+            readingPane.classList.add('translate-x-full');
+        });
+
+        // Compose Modal Controls
+        const composeModal = document.getElementById('composeModal');
+        document.getElementById('composeBtn').addEventListener('click', () => {
+            composeModal.classList.remove('hidden');
+            composeModal.classList.add('flex');
+            closeMobileSidebar();
+        });
+
+        function closeCompose() {
+            composeModal.classList.add('hidden');
+            composeModal.classList.remove('flex');
+        }
+
+        document.getElementById('closeComposeBtn').addEventListener('click', closeCompose);
+        document.getElementById('cancelComposeBtn').addEventListener('click', closeCompose);
+
+        document.getElementById('composeForm').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const to = document.getElementById('composeTo').value;
+            const course = document.getElementById('composeCourse').value.trim().toUpperCase() || 'SENT';
+            const subject = document.getElementById('composeSubject').value;
+            const body = document.getElementById('composeBody').value;
+
+            emails.unshift({
+                id: Date.now(),
+                sender: `To: ${to}`,
+                senderRole: "Outgoing Student Message",
+                email: to,
+                avatar: "AT",
+                avatarBg: "bg-uni-100 text-uni-700",
+                courseCode: course,
+                category: "Courses",
+                subject: subject,
+                preview: body.substring(0, 85) + '...',
+                body: `<p class="whitespace-pre-line">${body}</p>`,
+                time: "Just now",
+                date: "Today, Dec 7, 2026",
+                unread: false,
+                starred: false,
+                urgent: false,
+                folder: "sent",
+                attachments: []
+            });
+
+            e.target.reset();
+            closeCompose();
+            showToast('Email sent successfully!');
+            renderEmailList();
+        });
+
+        // Start App
+        window.addEventListener('DOMContentLoaded', init);
+    </script>
+</body>
+</html>
