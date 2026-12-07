@@ -11,9 +11,10 @@ ENV NODE_ENV=production
 ENV PORT=3000
 
 COPY package*.json ./
-RUN npm install
+RUN npm install --omit=dev || npm install
+
 COPY --from=builder /app/dist ./dist
 COPY server.ts tsconfig.json ./
 
 EXPOSE 3000
-CMD ["npx", "tsx", "server.ts"]
+CMD ["npm", "start"]
