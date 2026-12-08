@@ -289,7 +289,7 @@ export default function App() {
   const [uniboxSearch, setUniboxSearch] = useState<string>('');
   const [uniboxEmails, setUniboxEmails] = useState<any[]>([
     {
-      id: 1,
+      id: 'm-1',
       sender: "Bilal Ahmed (Mentee)",
       senderRole: "Grade 10 Student • Beaconhouse Outreach Cohort",
       email: "bilal.ahmed@student-outreach.pk",
@@ -309,7 +309,7 @@ export default function App() {
       attachments: [{ name: "Bilal_Attempted_Worksheet.pdf", size: "340 KB" }]
     },
     {
-      id: 2,
+      id: 'm-2',
       sender: "Dr. Ayesha Noor",
       senderRole: "Director • University Tutors Outreach Studio",
       email: "ayesha.noor@uni-outreach.edu.pk",
@@ -329,7 +329,7 @@ export default function App() {
       attachments: [{ name: "Outreach_Tutor_Handbook_2026.pdf", size: "1.4 MB" }]
     },
     {
-      id: 3,
+      id: 'm-3',
       sender: "Zoya Khan (New Mentee)",
       senderRole: "Grade 9 Student • Model High School",
       email: "zoya.k@student-outreach.pk",
@@ -349,7 +349,7 @@ export default function App() {
       attachments: []
     },
     {
-      id: 4,
+      id: 'm-4',
       sender: "Mrs. Farhana Javed",
       senderRole: "Academic Coordinator • City Partner High School",
       email: "f.javed@citypartnerschool.edu.pk",
@@ -369,7 +369,7 @@ export default function App() {
       attachments: [{ name: "Partner_School_Exam_Dates.pdf", size: "510 KB" }]
     }
   ]);
-  const [selectedUniboxEmailId, setSelectedUniboxEmailId] = useState<any>(1);
+  const [selectedUniboxEmailId, setSelectedUniboxEmailId] = useState<any>('m-1');
   const [uniboxQuickReply, setUniboxQuickReply] = useState<string>('');
   const [isUniComposeOpen, setIsUniComposeOpen] = useState<boolean>(false);
   const [uniComposeTo, setUniComposeTo] = useState<string>('');

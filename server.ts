@@ -9,8 +9,229 @@ import nodemailer from 'nodemailer';
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import crypto from 'crypto';
+import mysql from 'mysql2/promise';
 
 dotenv.config();
+
+const pool = process.env.DATABASE_URL
+  ? mysql.createPool(process.env.DATABASE_URL)
+  : process.env.DB_HOST
+    ? mysql.createPool({
+        host: process.env.DB_HOST || 'localhost',
+        port: Number(process.env.DB_PORT) || 3306,
+        user: process.env.DB_USER || 'root',
+        password: process.env.DB_PASSWORD || '',
+        database: process.env.DB_NAME || 'university_tutors_outreach',
+        waitForConnections: true,
+        connectionLimit: 10,
+        queueLimit: 0
+      })
+    : null;
+
+async function initDatabase() {
+  if (!pool) {
+    console.log('No database configuration provided. Running with in-memory / fallback storage mode.');
+    return;
+  }
+  try {
+    const connection = await pool.getConnection();
+    try {
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS users (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          email VARCHAR(255) UNIQUE NOT NULL,
+          password_hash VARCHAR(255) NOT NULL,
+          role VARCHAR(50) DEFAULT 'tutor',
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS contact_lists (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          name VARCHAR(255) NOT NULL,
+          description TEXT,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS contacts (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          list_id INT,
+          name VARCHAR(255) NOT NULL,
+          email VARCHAR(255) UNIQUE NOT NULL,
+          company VARCHAR(255),
+          custom_data TEXT,
+          status VARCHAR(50) DEFAULT 'valid',
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (list_id) REFERENCES contact_lists(id) ON DELETE SET NULL
+        );
+      `);
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS campaigns (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          name VARCHAR(255) NOT NULL,
+          status VARCHAR(50) DEFAULT 'Draft',
+          subject TEXT NOT NULL,
+          body TEXT NOT NULL,
+          daily_limit INT DEFAULT 30,
+          min_delay INT DEFAULT 3,
+          max_delay INT DEFAULT 7,
+          stop_on_reply BOOLEAN DEFAULT TRUE,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS campaign_contacts (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          campaign_id INT,
+          contact_id INT,
+          status VARCHAR(50) DEFAULT 'pending',
+          sent_at TIMESTAMP NULL,
+          UNIQUE KEY unique_camp_contact (campaign_id, contact_id),
+          FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE,
+          FOREIGN KEY (contact_id) REFERENCES contacts(id) ON DELETE CASCADE
+        );
+      `);
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS sending_inboxes (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          sender_name VARCHAR(255) NOT NULL,
+          email VARCHAR(255) UNIQUE NOT NULL,
+          host VARCHAR(255) NOT NULL,
+          port INT NOT NULL,
+          user_name VARCHAR(255) NOT NULL,
+          pass_encrypted TEXT NOT NULL,
+          imap_host VARCHAR(255),
+          imap_port INT DEFAULT 993,
+          daily_limit INT DEFAULT 50,
+          sent_today INT DEFAULT 0,
+          last_reset_date VARCHAR(20),
+          warmup_active BOOLEAN DEFAULT TRUE,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS scheduled_messages (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          campaign_id INT,
+          inbox_id INT,
+          recipient_email VARCHAR(255) NOT NULL,
+          subject TEXT NOT NULL,
+          body TEXT NOT NULL,
+          status VARCHAR(50) DEFAULT 'queued',
+          attempts INT DEFAULT 0,
+          max_attempts INT DEFAULT 3,
+          scheduled_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          sent_at TIMESTAMP NULL,
+          error_message TEXT,
+          FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE,
+          FOREIGN KEY (inbox_id) REFERENCES sending_inboxes(id) ON DELETE SET NULL
+        );
+      `);
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS email_events (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          message_id VARCHAR(255),
+          recipient VARCHAR(255) NOT NULL,
+          event_type VARCHAR(50) NOT NULL,
+          detail TEXT,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS unsubscribes (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          email VARCHAR(255) UNIQUE NOT NULL,
+          reason TEXT,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
+      await connection.query(`
+        CREATE TABLE IF NOT EXISTS campaign_statistics (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          campaign_id INT UNIQUE,
+          total_sent INT DEFAULT 0,
+          total_delivered INT DEFAULT 0,
+          total_replies INT DEFAULT 0,
+          total_bounces INT DEFAULT 0,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE
+        );
+      `);
+      console.log('MySQL database schema initialized successfully.');
+    } finally {
+      connection.release();
+    }
+  } catch (err: any) {
+    console.error('Failed to initialize MySQL database (running with fallback storage):', err.message);
+  }
+}
+
+async function startBackgroundWorker() {
+  if (!pool) return;
+  setInterval(async () => {
+    try {
+      const connection = await pool.getConnection();
+      try {
+        const [jobs]: any = await connection.query(
+          `SELECT * FROM scheduled_messages WHERE status = 'queued' OR (status = 'retrying' AND attempts < max_attempts) LIMIT 5`
+        );
+        for (const job of jobs) {
+          const [unsubRows]: any = await connection.query('SELECT id FROM unsubscribes WHERE email = ?', [job.recipient_email]);
+          if (unsubRows.length > 0) {
+            await connection.query('UPDATE scheduled_messages SET status = ?, error_message = ? WHERE id = ?', ['failed', 'Recipient unsubscribed', job.id]);
+            continue;
+          }
+
+          const [inboxRows]: any = await connection.query('SELECT * FROM sending_inboxes WHERE id = ?', [job.inbox_id]);
+          const inbox = inboxRows[0] || null;
+
+          try {
+            const decryptPass = (ciphertext: string) => {
+              try {
+                const [ivHex, authTagHex, encryptedHex] = ciphertext.split(':');
+                if (!ivHex || !authTagHex || !encryptedHex) return ciphertext;
+                const decipher = crypto.createDecipheriv('aes-256-gcm', getKey(), Buffer.from(ivHex, 'hex'));
+                decipher.setAuthTag(Buffer.from(authTagHex, 'hex'));
+                let decrypted = decipher.update(encryptedHex, 'hex', 'utf8');
+                decrypted += decipher.final('utf8');
+                return decrypted;
+              } catch {
+                return ciphertext;
+              }
+            };
+            const pass = inbox ? decryptPass(inbox.pass_encrypted) : 'secret123';
+            const transporter = nodemailer.createTransport({
+              host: inbox?.host || 'mail.myclass.website',
+              port: Number(inbox?.port) || 465,
+              secure: Number(inbox?.port) === 465,
+              auth: { user: inbox?.email || 'edward@myclass.website', pass }
+            });
+
+            await transporter.sendMail({
+              from: inbox?.sender_name ? `"${inbox.sender_name}" <${inbox.email}>` : inbox?.email || 'edward@myclass.website',
+              to: job.recipient_email,
+              subject: job.subject,
+              text: job.body
+            });
+
+            await connection.query('UPDATE scheduled_messages SET status = ?, sent_at = CURRENT_TIMESTAMP WHERE id = ?', ['sent', job.id]);
+            await connection.query('INSERT INTO email_events (message_id, recipient, event_type) VALUES (?, ?, ?)', [String(job.id), job.recipient_email, 'delivered']);
+          } catch (err: any) {
+            const nextAttempts = (job.attempts || 0) + 1;
+            const nextStatus = nextAttempts >= (job.max_attempts || 3) ? 'failed' : 'retrying';
+            await connection.query('UPDATE scheduled_messages SET status = ?, attempts = ?, error_message = ? WHERE id = ?', [nextStatus, nextAttempts, err.message, job.id]);
+          }
+        }
+      } finally {
+        connection.release();
+      }
+    } catch (err: any) {
+      // suppress repeated background log spam if database is unprovisioned/unreachable
+    }
+  }, 10000);
+}
+
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3000;
@@ -132,6 +353,9 @@ const requireApiKey = (req: express.Request, res: express.Response, next: expres
 };
 
 async function startServer() {
+  await initDatabase();
+  startBackgroundWorker();
+
   const app = express();
 
   const allowedOrigins = process.env.ALLOWED_ORIGINS 
