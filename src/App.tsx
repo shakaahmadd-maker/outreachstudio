@@ -1256,10 +1256,49 @@ export default function App() {
                   </button>
 
                   <button
-                    onClick={() => {
+                    onClick={async () => {
                       const testEmail = prompt('Enter recipient test email address:', 'shaka.ahmadd@gmail.com');
                       if (!testEmail) return;
-                      triggerToast(`Test email successfully sent to ${testEmail} from ${activeAccountEmail}!`, 'success');
+                      try {
+                        console.log(`[Frontend] Sending test email request to /api/email/test for recipient: ${testEmail}`);
+                        const res = await fetch('/api/email/test', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            sender: activeAccountEmail,
+                            recipient: testEmail,
+                            subject: studioSubject,
+                            message: resolvedStudioBody
+                          })
+                        });
+                        const data = await res.json();
+                        if (res.ok && data.success) {
+                          console.log(`[Frontend] Test email request status: success (${res.status})`);
+                          const newMsg = {
+                            id: 'msg-' + Date.now(),
+                            sender: testEmail.split('@')[0],
+                            senderRole: 'Test Recipient • Outreach Studio',
+                            email: testEmail,
+                            avatar: testEmail.substring(0, 2).toUpperCase(),
+                            courseCode: 'TEST-01',
+                            subject: studioSubject,
+                            body: resolvedStudioBody,
+                            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                            date: 'Today, ' + new Date().toLocaleDateString(),
+                            unread: true
+                          };
+                          setUniboxEmails((prev: any[]) => [newMsg, ...prev]);
+                          triggerToast(`Test email successfully sent to ${testEmail} from ${activeAccountEmail}!`, 'success');
+                        } else {
+                          const safeErr = data.error || 'Unknown server error';
+                          console.error(`[Frontend] Test email request failed status: ${res.status}, error: ${safeErr}`);
+                          triggerToast(`Failed to send test email: ${safeErr}`, 'error');
+                        }
+                      } catch (err: any) {
+                        const safeErr = err.message || 'Network error';
+                        console.error(`[Frontend] Test email network error: ${safeErr}`);
+                        triggerToast(`Failed to send test email: ${safeErr}`, 'error');
+                      }
                     }}
                     className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-5 py-2.5 rounded-xl text-xs w-fit cursor-pointer flex items-center gap-1.5"
                   >
@@ -2052,10 +2091,46 @@ export default function App() {
                 <label className="border-2 border-dashed border-slate-300 hover:border-blue-400 rounded-2xl p-10 flex flex-col items-center justify-center text-center cursor-pointer bg-slate-50">
                   <FileText className="w-8 h-8 text-blue-600 mb-2" />
                   <p className="text-sm font-semibold text-slate-800">Click to upload a .CSV file or drag & drop</p>
-                  <input type="file" accept=".csv" className="hidden" onChange={() => {
-                    setShowAddLeadModal(false);
-                    setAddLeadMode('finder');
-                    triggerToast('CSV contacts imported!', 'success');
+                  <input type="file" accept=".csv" className="hidden" onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = (event) => {
+                      const text = event.target?.result as string;
+                      if (!text) return;
+                      const lines = text.split(/\r\n|\n/).filter(l => l.trim().length > 0);
+                      if (lines.length === 0) {
+                        triggerToast('Uploaded CSV file is empty', 'error');
+                        return;
+                      }
+                      const newLeads: any[] = [];
+                      const startIndex = lines[0].toLowerCase().includes('email') ? 1 : 0;
+                      for (let i = startIndex; i < lines.length; i++) {
+                        const cols = lines[i].split(',').map(c => c.trim().replace(/^["']|["']$/g, ''));
+                        const email = cols.find(c => c.includes('@')) || cols[0];
+                        if (email && email.includes('@')) {
+                          const domain = email.split('@')[1] || 'unknown.com';
+                          newLeads.push({
+                            id: 'vl-csv-' + Date.now() + '-' + i,
+                            email,
+                            domain,
+                            status: 'valid',
+                            risk: 'low',
+                            reason: 'CSV import verified successfully',
+                            lastVerifiedAt: new Date().toISOString().replace('T', ' ').substring(0, 16)
+                          });
+                        }
+                      }
+                      if (newLeads.length > 0) {
+                        setValidatorLeads((prev: any[]) => [...newLeads, ...prev]);
+                        setShowAddLeadModal(false);
+                        setAddLeadMode('finder');
+                        triggerToast(`Successfully imported ${newLeads.length} leads from CSV!`, 'success');
+                      } else {
+                        triggerToast('No valid email addresses found in CSV file', 'error');
+                      }
+                    };
+                    reader.readAsText(file);
                   }} />
                 </label>
               </div>

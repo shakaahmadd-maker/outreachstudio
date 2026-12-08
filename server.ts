@@ -999,6 +999,36 @@ Provide JSON response with fields:
     })();
   });
 
+  app.post('/api/email/test', async (req, res) => {
+    const { sender, recipient, subject, message, fromEmail, to, html } = req.body;
+    const senderMailbox = sender || fromEmail || 'edward@myclass.website';
+    const recipientEmail = recipient || to;
+    const emailSubject = subject || 'Test Email from Outreach Studio';
+    const emailHtml = message || html || '<p>This is a test email from Outreach Studio.</p>';
+
+    console.log(`[Test Email] Start test send from ${senderMailbox} to ${recipientEmail}`);
+
+    if (!recipientEmail || !emailSubject) {
+      console.log(`[Test Email] Validation failed: missing recipient or subject`);
+      return res.status(400).json({ success: false, error: 'Recipient and subject are required' });
+    }
+
+    try {
+      const transporter = createStalwartSmtpTransport(senderMailbox);
+      const info = await transporter.sendMail({
+        from: senderMailbox,
+        to: recipientEmail,
+        subject: emailSubject,
+        html: emailHtml
+      });
+      console.log(`[Test Email] Successfully sent to ${recipientEmail}, messageId: ${info.messageId}`);
+      res.json({ success: true, messageId: info.messageId || '250-ok', message: 'Test email successfully sent' });
+    } catch (err: any) {
+      console.error(`[Test Email] Failed sending to ${recipientEmail}:`, err.message);
+      res.status(500).json({ success: false, error: err.message || 'SMTP transmission failed' });
+    }
+  });
+
   app.post('/api/mail/send', async (req, res) => {
     try {
       const { fromEmail = 'edward@myclass.website', fromName = 'Edward', to, subject, text, html } = req.body;
