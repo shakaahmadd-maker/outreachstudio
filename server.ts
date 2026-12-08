@@ -862,9 +862,9 @@ Provide JSON response with fields:
     }
   });
 
-  // Stalwart Mail Server (mail.myclass.website) endpoints
-  const MAIL_HOST = process.env.STALWART_HOST || 'mail.myclass.website';
-  const SMTP_PORT = Number(process.env.STALWART_SMTP_PORT || 465);
+  // Stalwart Mail Server (mail.myclass.website) configuration
+  const getSmtpHost = () => process.env.STALWART_HOST || 'mail.myclass.website';
+  const getSmtpPort = () => Number(process.env.STALWART_SMTP_PORT || 465);
   const IMAP_PORT = Number(process.env.STALWART_IMAP_PORT || 993);
 
   const ACCOUNT_PASSWORDS: Record<string, string | undefined> = {
@@ -878,10 +878,14 @@ Provide JSON response with fields:
   };
 
   const createStalwartSmtpTransport = (email: string) => {
+    const host = getSmtpHost();
+    const port = getSmtpPort();
+    const isSecure = port === 465;
     return nodemailer.createTransport({
-      host: MAIL_HOST,
-      port: SMTP_PORT,
-      secure: SMTP_PORT === 465,
+      host,
+      port,
+      secure: isSecure,
+      requireTLS: !isSecure,
       auth: {
         user: email,
         pass: getMailPassword(email),
@@ -893,7 +897,7 @@ Provide JSON response with fields:
     const email = String(req.query.email || 'edward@myclass.website');
     try {
       const client = new ImapFlow({
-        host: MAIL_HOST,
+        host: getSmtpHost(),
         port: IMAP_PORT,
         secure: true,
         auth: {
@@ -1006,7 +1010,10 @@ Provide JSON response with fields:
     const emailSubject = subject || 'Test Email from Outreach Studio';
     const emailHtml = message || html || '<p>This is a test email from Outreach Studio.</p>';
 
-    console.log(`[Test Email] Start test send from ${senderMailbox} to ${recipientEmail}`);
+    const host = getSmtpHost();
+    const port = getSmtpPort();
+
+    console.log(`[Test Email] Starting test send. Host: ${host}, Port: ${port}, Sender: ${senderMailbox}, Recipient: ${recipientEmail}`);
 
     if (!recipientEmail || !emailSubject) {
       console.log(`[Test Email] Validation failed: missing recipient or subject`);
@@ -1015,17 +1022,23 @@ Provide JSON response with fields:
 
     try {
       const transporter = createStalwartSmtpTransport(senderMailbox);
+      
+      // Verify transport connection before sending
+      await transporter.verify();
+      console.log(`[Test Email] SMTP connection verified successfully on host ${host}:${port}`);
+
       const info = await transporter.sendMail({
         from: senderMailbox,
         to: recipientEmail,
         subject: emailSubject,
         html: emailHtml
       });
-      console.log(`[Test Email] Successfully sent to ${recipientEmail}, messageId: ${info.messageId}`);
+      console.log(`[Test Email] Successfully sent to ${recipientEmail} on host ${host}:${port}, messageId: ${info.messageId}`);
       res.json({ success: true, messageId: info.messageId || '250-ok', message: 'Test email successfully sent' });
     } catch (err: any) {
-      console.error(`[Test Email] Failed sending to ${recipientEmail}:`, err.message);
-      res.status(500).json({ success: false, error: err.message || 'SMTP transmission failed' });
+      const safeError = err.message || 'SMTP connection or transmission failed';
+      console.error(`[Test Email] Error on host ${host}:${port}: ${safeError}`);
+      res.status(500).json({ success: false, error: safeError });
     }
   });
 
