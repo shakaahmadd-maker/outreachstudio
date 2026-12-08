@@ -18,10 +18,10 @@ const pool = new Pool(
   process.env.DATABASE_URL
     ? {
         connectionString: process.env.DATABASE_URL,
-        ssl: process.env.DATABASE_URL.includes('localhost') ? false : { rejectUnauthorized: false }
+        ssl: false
       }
     : {
-        host: process.env.DB_HOST || 'localhost',
+        host: process.env.DB_HOST || 'postgres-service',
         port: Number(process.env.DB_PORT) || 5432,
         database: process.env.DB_NAME || 'outreach_studio',
         user: process.env.DB_USER || 'postgres',
