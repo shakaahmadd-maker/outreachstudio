@@ -781,7 +781,7 @@ export default function App() {
 
       {/* Global Navigation Bar */}
       <div className="bg-white border-b border-orange-200 px-6 py-3 shadow-xs">
-        <div className="max-w-7xl mx-auto flex gap-2 overflow-x-auto items-center">
+        <div className="w-full flex gap-2 overflow-x-auto items-center">
           <button
             onClick={() => { setActiveCampaignId(null); setGlobalTab('codeStudio'); }}
             className={`flex items-center gap-2 px-4 py-2 rounded-lg font-bold text-xs transition cursor-pointer ${
@@ -834,7 +834,7 @@ export default function App() {
       </div>
 
       {/* Main Content */}
-      <main className="max-w-7xl w-full mx-auto px-6 my-6 flex-1 flex flex-col gap-6">
+      <main className="w-full p-4 flex-1 flex flex-col gap-4">
 
         {/* ======================================================== */}
         {/* FEATURE: CODE COMPOSER & LIVE PREVIEW STUDIO (SIDE-BY-SIDE) */}
