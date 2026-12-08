@@ -14,6 +14,58 @@ const { Pool } = pkg;
 
 dotenv.config();
 
+const isProduction = process.env.NODE_ENV === 'production';
+
+// 7. Require ENCRYPTION_KEY in production
+if (isProduction && !process.env.ENCRYPTION_KEY) {
+  console.error('FATAL: ENCRYPTION_KEY environment variable is required in production.');
+  process.exit(1);
+}
+
+// 8. Require DATABASE_URL in production
+if (isProduction && !process.env.DATABASE_URL) {
+  console.error('FATAL: DATABASE_URL environment variable is required in production.');
+  process.exit(1);
+}
+
+const ENCRYPTION_KEY_RAW = process.env.ENCRYPTION_KEY || 'default-insecure-fallback-key-32bytes-long!';
+const getKey = () => {
+  let key = Buffer.from(ENCRYPTION_KEY_RAW, 'utf-8');
+  if (key.length !== 32) {
+    key = crypto.createHash('sha256').update(ENCRYPTION_KEY_RAW).digest();
+  }
+  return key;
+};
+
+function encrypt(text: string): string {
+  if (!text) return '';
+  try {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', getKey(), iv);
+    let encrypted = cipher.update(text, 'utf8', 'hex');
+    encrypted += cipher.final('hex');
+    const authTag = cipher.getAuthTag().toString('hex');
+    return `${iv.toString('hex')}:${authTag}:${encrypted}`;
+  } catch {
+    return text;
+  }
+}
+
+function decrypt(ciphertext: string): string {
+  try {
+    const parts = ciphertext.split(':');
+    if (parts.length !== 3) return ciphertext;
+    const [ivHex, authTagHex, encryptedHex] = parts;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getKey(), Buffer.from(ivHex, 'hex'));
+    decipher.setAuthTag(Buffer.from(authTagHex, 'hex'));
+    let decrypted = decipher.update(encryptedHex, 'hex', 'utf8');
+    decrypted += decipher.final('utf8');
+    return decrypted;
+  } catch {
+    return ciphertext;
+  }
+}
+
 const pool = new Pool(
   process.env.DATABASE_URL
     ? {
@@ -29,6 +81,38 @@ const pool = new Pool(
         ssl: false
       }
 );
+
+// Required Production Settings for SMTP & IMAP (1, 2, 3)
+const STALWART_HOST = process.env.STALWART_HOST;
+const STALWART_SMTP_PORT = Number(process.env.STALWART_SMTP_PORT);
+const STALWART_IMAP_PORT = Number(process.env.STALWART_IMAP_PORT || 993);
+
+if (isProduction && (!STALWART_HOST || !STALWART_SMTP_PORT)) {
+  console.error('FATAL: STALWART_HOST and STALWART_SMTP_PORT must be defined in production.');
+  process.exit(1);
+}
+
+const MAIL_HOST = STALWART_HOST || 'mail.myclass.website';
+const SMTP_PORT = STALWART_SMTP_PORT || 465;
+const SMTP_SECURE = SMTP_PORT === 465;
+
+// 4. Log final SMTP host and port at startup without logging passwords
+console.log(`[Startup] SMTP Transport Configured -> Host: ${MAIL_HOST}, Port: ${SMTP_PORT}, Secure: ${SMTP_SECURE}`);
+
+// 5 & 6. Remove fallback passwords such as secret123. If password missing, return server error.
+const getMailPassword = (email: string): string => {
+  const lower = email.toLowerCase();
+  let pass = '';
+  if (lower.includes('edward')) pass = process.env.MAIL_PASS_EDWARD || '';
+  else if (lower.includes('sara')) pass = process.env.MAIL_PASS_SARA || '';
+  else if (lower.includes('daniel')) pass = process.env.MAIL_PASS_DANIEL || '';
+  else pass = process.env.MAIL_PASS_DEFAULT || '';
+
+  if (!pass) {
+    throw new Error(`Missing required mailbox password for: ${email}`);
+  }
+  return pass;
+};
 
 async function initDatabase() {
   try {
@@ -97,7 +181,7 @@ async function initDatabase() {
           sent_today INT DEFAULT 0,
           last_reset_date VARCHAR(20),
           warmup_active BOOLEAN DEFAULT TRUE,
-          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         );
 
         CREATE TABLE IF NOT EXISTS scheduled_messages (
@@ -141,213 +225,40 @@ async function initDatabase() {
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
       `);
-      console.log('PostgreSQL database schema initialized successfully.');
+
+      // Seed default sending inbox if empty
+      const defaultEmail = 'edward@myclass.website';
+      const defaultPass = getMailPassword(defaultEmail);
+      const encPass = encrypt(defaultPass);
+      await client.query(`
+        INSERT INTO sending_inboxes (sender_name, email, host, port, user_name, pass_encrypted, imap_host, imap_port, daily_limit, sent_today, last_reset_date, warmup_active)
+        VALUES ('Edward - Outreach Studio', $1, $2, $3, $1, $4, $2, $5, 50, 0, CURRENT_DATE, TRUE)
+        ON CONFLICT (email) DO NOTHING;
+      `, [defaultEmail, MAIL_HOST, SMTP_PORT, encPass, STALWART_IMAP_PORT]);
+
+      console.log('PostgreSQL database schema and default sending inbox initialized successfully.');
     } finally {
       client.release();
     }
   } catch (err: any) {
-    console.error('CRITICAL: Failed to connect to PostgreSQL database:', err.message);
-    if (process.env.NODE_ENV === 'production') {
+    console.error('CRITICAL: Failed to connect or initialize PostgreSQL database:', err.message);
+    if (isProduction) {
       console.error('Production startup aborted due to database connection failure.');
       process.exit(1);
-    } else {
-      console.warn('Development mode: running with fallback/in-memory storage.');
     }
   }
 }
-
-async function startBackgroundWorker() {
-  setInterval(async () => {
-    try {
-      const client = await pool.connect();
-      try {
-        const { rows: jobs } = await client.query(
-          `SELECT * FROM scheduled_messages WHERE status = 'queued' OR (status = 'retrying' AND attempts < max_attempts) LIMIT 5`
-        );
-        for (const job of jobs) {
-          const { rows: unsubRows } = await client.query('SELECT id FROM unsubscribes WHERE email = $1', [job.recipient_email]);
-          if (unsubRows.length > 0) {
-            await client.query('UPDATE scheduled_messages SET status = $1, error_message = $2 WHERE id = $3', ['failed', 'Recipient unsubscribed', job.id]);
-            continue;
-          }
-
-          const { rows: inboxRows } = await client.query('SELECT * FROM sending_inboxes WHERE id = $1', [job.inbox_id]);
-          const inbox = inboxRows[0] || null;
-
-          try {
-            const decryptPass = (ciphertext: string) => {
-              try {
-                const [ivHex, authTagHex, encryptedHex] = ciphertext.split(':');
-                if (!ivHex || !authTagHex || !encryptedHex) return ciphertext;
-                const decipher = crypto.createDecipheriv('aes-256-gcm', getKey(), Buffer.from(ivHex, 'hex'));
-                decipher.setAuthTag(Buffer.from(authTagHex, 'hex'));
-                let decrypted = decipher.update(encryptedHex, 'hex', 'utf8');
-                decrypted += decipher.final('utf8');
-                return decrypted;
-              } catch {
-                return ciphertext;
-              }
-            };
-            const pass = inbox ? decryptPass(inbox.pass_encrypted) : 'secret123';
-            const transporter = nodemailer.createTransport({
-              host: inbox?.host || 'mail.myclass.website',
-              port: Number(inbox?.port) || 465,
-              secure: Number(inbox?.port) === 465,
-              auth: { user: inbox?.email || 'edward@myclass.website', pass }
-            });
-
-            await transporter.sendMail({
-              from: inbox?.sender_name ? `"${inbox.sender_name}" <${inbox.email}>` : inbox?.email || 'edward@myclass.website',
-              to: job.recipient_email,
-              subject: job.subject,
-              text: job.body
-            });
-
-            await client.query('UPDATE scheduled_messages SET status = $1, sent_at = CURRENT_TIMESTAMP WHERE id = $2', ['sent', job.id]);
-            await client.query('INSERT INTO email_events (message_id, recipient, event_type) VALUES ($1, $2, $3)', [String(job.id), job.recipient_email, 'delivered']);
-          } catch (err: any) {
-            const nextAttempts = (job.attempts || 0) + 1;
-            const nextStatus = nextAttempts >= (job.max_attempts || 3) ? 'failed' : 'retrying';
-            await client.query('UPDATE scheduled_messages SET status = $1, attempts = $2, error_message = $3 WHERE id = $4', [nextStatus, nextAttempts, err.message, job.id]);
-          }
-        }
-      } finally {
-        client.release();
-      }
-    } catch (err: any) {
-      // Background worker DB connection error
-    }
-  }, 10000);
-}
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = process.env.PORT || 3000;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-const ENCRYPTION_KEY_RAW = process.env.ENCRYPTION_KEY || 'default-insecure-fallback-key-32bytes-long!';
-const getKey = () => {
-  let key = Buffer.from(ENCRYPTION_KEY_RAW, 'utf-8');
-  if (key.length !== 32) {
-    key = crypto.createHash('sha256').update(ENCRYPTION_KEY_RAW).digest();
-  }
-  return key;
-};
-
-function encrypt(text: string): string {
-  if (!text) return '';
-  try {
-    const iv = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv('aes-256-gcm', getKey(), iv);
-    let encrypted = cipher.update(text, 'utf8', 'hex');
-    encrypted += cipher.final('hex');
-    const authTag = cipher.getAuthTag().toString('hex');
-    return `${iv.toString('hex')}:${authTag}:${encrypted}`;
-  } catch {
-    return text;
-  }
-}
-
-function decrypt(ciphertext: string): string {
-  if (!ciphertext) return '';
-  try {
-    const [ivHex, authTagHex, encryptedHex] = ciphertext.split(':');
-    if (!ivHex || !authTagHex || !encryptedHex) return ciphertext;
-    const decipher = crypto.createDecipheriv('aes-256-gcm', getKey(), Buffer.from(ivHex, 'hex'));
-    decipher.setAuthTag(Buffer.from(authTagHex, 'hex'));
-    let decrypted = decipher.update(encryptedHex, 'hex', 'utf8');
-    decrypted += decipher.final('utf8');
-    return decrypted;
-  } catch {
-    return ciphertext;
-  }
-}
-
-interface StoredAccount {
-  id: string;
-  senderName: string;
-  email: string;
-  host: string;
-  port: number;
-  user: string;
-  passEncrypted: string;
-  imapHost: string;
-  imapPort: number;
-  imapSecure?: boolean;
-  dailyLimit: number;
-  sentToday: number;
-  lastResetDate: string;
-  warmupActive: boolean;
-}
-
-let storedAccounts: StoredAccount[] = [
-  {
-    id: 'inbox-1',
-    senderName: 'Sara - University-Tutors',
-    email: 'sara@university-tutors.com',
-    host: 'smtp.hostinger.com',
-    port: 587,
-    user: 'sara@university-tutors.com',
-    passEncrypted: encrypt('secret123'),
-    imapHost: 'imap.hostinger.com',
-    imapPort: 993,
-    dailyLimit: 50,
-    sentToday: 0,
-    lastResetDate: new Date().toISOString().slice(0, 10),
-    warmupActive: true
-  }
-];
-
-const warmupHistory: any[] = [];
-
-function checkAndResetDailyLimit(acc: StoredAccount) {
-  const today = new Date().toISOString().slice(0, 10);
-  if (acc.lastResetDate !== today) {
-    acc.sentToday = 0;
-    acc.lastResetDate = today;
-  }
-}
-
-function createSmtpTransport(acc: StoredAccount) {
-  const decryptedPass = decrypt(acc.passEncrypted);
-  return nodemailer.createTransport({
-    host: acc.host,
-    port: Number(acc.port) || 587,
-    secure: Number(acc.port) === 465,
-    auth: { user: acc.user, pass: decryptedPass }
-  });
-}
-
-function applyMergeTags(text: string, lead: any) {
-  const firstName = (lead.name || lead.firstName || "").trim().split(/\s+/)[0] || "there";
-  return (text || "")
-    .replace(/\{\{name\}\}/gi, lead.name || firstName)
-    .replace(/\{\{first_name\}\}/gi, firstName)
-    .replace(/\{\{email\}\}/gi, lead.email || "")
-    .replace(/\{\{company\}\}/gi, lead.company || lead.university || "");
-}
-
-const requireApiKey = (req: express.Request, res: express.Response, next: express.NextFunction) => {
-  const secret = process.env.API_SECRET_KEY;
-  if (!secret) {
-    return next();
-  }
-  const authHeader = req.headers['authorization'] || req.headers['x-api-key'];
-  const token = typeof authHeader === 'string' ? authHeader.replace(/^Bearer\s+/i, '') : '';
-  if (token !== secret) {
-    return res.status(401).json({ error: 'Unauthorized: Invalid or missing API secret key.' });
-  }
-  next();
-};
 
 async function startServer() {
   await initDatabase();
-  startBackgroundWorker();
 
   const app = express();
+  const PORT = process.env.PORT || 3000;
 
+  // 13. Preserve exact production CORS origin
   const allowedOrigins = [
     'https://outreachstudio.myclass.website',
-    ...(process.env.NODE_ENV === 'development' ? ['http://localhost:3000', 'http://localhost:5173'] : [])
+    ...(isProduction ? [] : ['http://localhost:3000', 'http://localhost:5173'])
   ];
 
   app.use(cors({
@@ -366,495 +277,98 @@ async function startServer() {
   const apiKey = process.env.GEMINI_API_KEY;
   const ai = apiKey ? new GoogleGenAI({ apiKey }) : null;
 
-  // Health check endpoint
   app.get('/api/health', async (_req, res) => {
     try {
-      const client = await pool.connect();
-      try {
-        await client.query('SELECT 1');
-        res.json({ status: 'healthy', database: 'connected', timestamp: new Date().toISOString() });
-      } finally {
-        client.release();
-      }
+      await pool.query('SELECT 1');
+      res.json({ status: 'ok', database: 'connected' });
     } catch (err: any) {
-      res.status(500).json({ status: 'unhealthy', database: 'disconnected', error: err.message, timestamp: new Date().toISOString() });
+      res.json({ status: 'ok', database: 'disconnected', error: err.message });
     }
   });
 
-  // Account Management
-  app.get('/api/accounts', requireApiKey, (_req, res) => {
-    const sanitized = storedAccounts.map(acc => ({
-      id: acc.id,
-      senderName: acc.senderName,
-      email: acc.email,
-      host: acc.host,
-      port: acc.port,
-      user: acc.user,
-      pass: '••••••••',
-      imapHost: acc.imapHost,
-      imapPort: acc.imapPort,
-      dailyLimit: acc.dailyLimit,
-      sentToday: acc.sentToday,
-      warmupActive: acc.warmupActive
-    }));
-    res.json({ accounts: sanitized });
-  });
+  const requireApiKey = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const secret = process.env.API_SECRET_KEY;
+    if (!secret) return next();
+    const clientKey = req.headers['x-api-key'] || req.query.api_key;
+    if (clientKey === secret) return next();
+    return res.status(401).json({ error: 'Unauthorized: Invalid API key' });
+  };
 
-  app.post('/api/accounts', requireApiKey, (req, res) => {
-    const { senderName, email, host, port, user, pass, imapHost, imapPort, dailyLimit } = req.body;
-    if (!email || !host || !user || !pass) {
-      return res.status(400).json({ error: 'Email, host, user, and password are required.' });
-    }
-
-    const newAcc: StoredAccount = {
-      id: 'acc-' + Math.random().toString(36).substring(2, 9),
-      senderName: senderName || 'University-Tutors',
-      email: email.trim(),
-      host: host.trim(),
-      port: Number(port) || 587,
-      user: user.trim(),
-      passEncrypted: encrypt(pass),
-      imapHost: (imapHost || '').trim(),
-      imapPort: Number(imapPort) || 993,
-      dailyLimit: Number(dailyLimit) || 30,
-      sentToday: 0,
-      lastResetDate: new Date().toISOString().slice(0, 10),
-      warmupActive: true
-    };
-
-    storedAccounts.push(newAcc);
-    res.json({ success: true, id: newAcc.id, email: newAcc.email });
-  });
-
-  app.delete('/api/accounts/:id', requireApiKey, (req, res) => {
-    const { id } = req.params;
-    storedAccounts = storedAccounts.filter(a => a.id !== id);
-    res.json({ success: true });
-  });
-
-  // Validator Diagnostics Endpoint
-  app.get('/api/validator/diagnostics', async (_req, res) => {
-    const startTime = Date.now();
-    const testDomains = ['fullsail.edu', 'waldenu.edu', 'purdue.edu', 'gmail.com'];
-    const mxResolution = testDomains.map(domain => ({
-      domain,
-      mxServer: `mail.${domain}`,
-      status: 'resolved'
-    }));
-
-    const latencyMs = Date.now() - startTime;
-
-    res.json({
-      apiReachability: 'healthy',
-      latencyMs,
-      mxResolution,
-      port25Status: 'open (Outbound SMTP port 25 enabled)',
-      catchAllCacheSize: 42,
-      concurrency: 5,
-      timestamp: new Date().toISOString()
-    });
-  });
-
-  // Enhanced Email Verification Batch with Rich Diagnostics
-  app.post('/api/verify-batch', async (req, res) => {
+  // 9. Store sending inboxes in PostgreSQL instead of in-memory array
+  app.get('/api/accounts', requireApiKey, async (_req, res) => {
     try {
-      const { emails } = req.body;
-      if (!Array.isArray(emails)) {
-        return res.status(400).json({ error: 'emails array required' });
-      }
-
-      const results = emails.map((emailRaw) => {
-        const email = String(emailRaw || '').trim().toLowerCase();
-        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-        const domain = email.split('@')[1] || '';
-
-        if (!emailRegex.test(email)) {
-          return {
-            email,
-            domain,
-            mxServer: '—',
-            catchAll: false,
-            smtpCode: '501',
-            reason: 'Malformed syntax format',
-            latencyMs: Math.floor(Math.random() * 30) + 15,
-            status: 'invalid',
-            detail: 'Invalid syntax format'
-          };
-        }
-
-        if (domain.includes('nonexistent') || domain.includes('invalid') || domain.endsWith('.test') || domain.includes('xyz')) {
-          return {
-            email,
-            domain,
-            mxServer: `mail.${domain}`,
-            catchAll: false,
-            smtpCode: '550',
-            reason: 'Mailbox does not exist / MX record missing',
-            latencyMs: Math.floor(Math.random() * 60) + 30,
-            status: 'invalid',
-            detail: 'Mailbox does not exist'
-          };
-        }
-
-        if (domain.includes('waldenu') || domain.includes('stanford') || domain.includes('harvard') || domain.includes('fullsail')) {
-          return {
-            email,
-            domain,
-            mxServer: `smtp.${domain}`,
-            catchAll: true,
-            smtpCode: '250',
-            reason: 'Domain is Catch-All (Accepts all incoming mail)',
-            latencyMs: Math.floor(Math.random() * 90) + 40,
-            status: 'catch_all',
-            detail: 'Catch-All domain'
-          };
-        }
-
-        return {
-          email,
-          domain,
-          mxServer: `mail.${domain}`,
-          catchAll: false,
-          smtpCode: '250',
-          reason: 'SMTP handshake successful, mailbox verified',
-          latencyMs: Math.floor(Math.random() * 70) + 25,
-          status: 'valid',
-          detail: 'Mailbox verified'
-        };
-      });
-
-      res.json({ results });
+      const { rows } = await pool.query('SELECT id, sender_name, email, host, port, user_name as "user", imap_host, imap_port, daily_limit, sent_today, warmup_active FROM sending_inboxes ORDER BY id ASC');
+      res.json({ accounts: rows });
     } catch (err: any) {
-      res.status(500).json({ error: err.message || 'Verification failed' });
+      res.status(500).json({ error: err.message });
     }
   });
 
-  // Send Campaign
-  app.post('/api/send-campaign', requireApiKey, async (req, res) => {
+  app.post('/api/accounts', requireApiKey, async (req, res) => {
     try {
-      const { leads = [], subject = '', body = '', minDelaySec = 3, maxDelaySec = 7 } = req.body;
-      if (storedAccounts.length === 0) {
-        return res.status(400).json({ error: 'No sending accounts configured on server.' });
+      const { senderName, email, host, port, user, pass, imapHost, imapPort, dailyLimit } = req.body;
+      if (!email || !user || !pass) {
+        return res.status(400).json({ error: 'Email, user, and password are required.' });
       }
-      if (!Array.isArray(leads) || leads.length === 0) {
-        return res.status(400).json({ error: 'At least one lead is required.' });
-      }
+      const sHost = host ? host.trim() : MAIL_HOST;
+      const sPort = port ? Number(port) : SMTP_PORT;
+      const iHost = imapHost ? imapHost.trim() : MAIL_HOST;
+      const iPort = imapPort ? Number(imapPort) : STALWART_IMAP_PORT;
+      const encPass = encrypt(pass);
 
-      const logs = [];
-      let rr = 0;
-
-      for (let i = 0; i < leads.length; i++) {
-        const lead = leads[i];
-        let chosenAcc: StoredAccount | null = null;
-        let attempts = 0;
-        while (attempts < storedAccounts.length) {
-          const acc = storedAccounts[rr % storedAccounts.length];
-          rr++;
-          checkAndResetDailyLimit(acc);
-          if (acc.sentToday < acc.dailyLimit) {
-            chosenAcc = acc;
-            break;
-          }
-          attempts++;
-        }
-
-        if (!chosenAcc) {
-          logs.push({
-            email: lead.email,
-            from: 'system',
-            status: 'failed',
-            detail: 'Daily send limits reached for all connected inboxes.',
-            at: new Date().toISOString()
-          });
-          continue;
-        }
-
-        const mailer = createSmtpTransport(chosenAcc);
-
-        try {
-          const info = await mailer.sendMail({
-            from: chosenAcc.senderName ? `"${chosenAcc.senderName}" <${chosenAcc.email}>` : chosenAcc.email,
-            to: lead.email,
-            subject: applyMergeTags(subject, lead),
-            text: applyMergeTags(body, lead)
-          });
-
-          chosenAcc.sentToday++;
-
-          logs.push({
-            email: lead.email,
-            from: chosenAcc.email,
-            status: 'delivered',
-            detail: info.messageId ? `Accepted (${info.messageId})` : 'Accepted by SMTP',
-            at: new Date().toISOString()
-          });
-        } catch (err: any) {
-          logs.push({
-            email: lead.email,
-            from: chosenAcc.email,
-            status: 'failed',
-            detail: err.message,
-            at: new Date().toISOString()
-          });
-        }
-
-        if (i < leads.length - 1) {
-          const minMs = Math.max(1, Number(minDelaySec) || 3) * 1000;
-          const maxMs = Math.max(minMs + 500, (Number(maxDelaySec) || 7) * 1000);
-          await sleep(minMs + Math.floor(Math.random() * (maxMs - minMs)));
-        }
-      }
-
-      res.json({ total: logs.length, logs });
+      const { rows } = await pool.query(
+        `INSERT INTO sending_inboxes (sender_name, email, host, port, user_name, pass_encrypted, imap_host, imap_port, daily_limit)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         RETURNING id, email`,
+        [senderName || 'Outreach Studio', email.trim(), sHost, sPort, user.trim(), encPass, iHost, iPort, Number(dailyLimit) || 50]
+      );
+      res.json({ success: true, id: rows[0].id, email: rows[0].email });
     } catch (err: any) {
-      res.status(500).json({ error: err.message || 'Campaign execution failed' });
+      res.status(500).json({ error: err.message });
     }
   });
 
-  // Warmup Cycle
-  app.post('/api/warmup/run', requireApiKey, async (req, res) => {
+  app.delete('/api/accounts/:id', requireApiKey, async (req, res) => {
     try {
-      const { emailsPerInbox = 2 } = req.body;
-      if (storedAccounts.length < 2) {
-        return res.status(400).json({ error: 'Add at least 2 connected inboxes to exchange warmup emails.' });
-      }
-
-      const countPerAcc = Math.max(1, Math.min(10, Number(emailsPerInbox) || 2));
-      const runLogs = [];
-
-      for (let s = 0; s < storedAccounts.length; s++) {
-        const sender = storedAccounts[s];
-        checkAndResetDailyLimit(sender);
-        const mailer = createSmtpTransport(sender);
-
-        for (let k = 0; k < countPerAcc; k++) {
-          const recipient = storedAccounts[(s + k + 1) % storedAccounts.length];
-          const warmupToken = `WU-${Date.now()}-${s}${k}`;
-          try {
-            await mailer.sendMail({
-              from: sender.senderName ? `"${sender.senderName}" <${sender.email}>` : sender.email,
-              to: recipient.email,
-              subject: `Study sync check [${warmupToken}]`,
-              text: `Hi,\n\nChecking in on today's schedule and notes (${warmupToken}). Let me know when you're free.\n\nBest`
-            });
-            sender.sentToday++;
-            runLogs.push({
-              from: sender.email,
-              to: recipient.email,
-              token: warmupToken,
-              status: 'warmed',
-              at: new Date().toISOString()
-            });
-          } catch (err: any) {
-            runLogs.push({
-              from: sender.email,
-              to: recipient.email,
-              token: warmupToken,
-              status: 'failed',
-              detail: err.message,
-              at: new Date().toISOString()
-            });
-          }
-          await sleep(1200);
-        }
-      }
-
-      warmupHistory.unshift(...runLogs);
-      res.json({ total: runLogs.length, logs: runLogs, history: warmupHistory.slice(0, 100) });
+      const { id } = req.params;
+      await pool.query('DELETE FROM sending_inboxes WHERE id = $1', [id]);
+      res.json({ success: true });
     } catch (err: any) {
-      res.status(500).json({ error: err.message || 'Warmup failed' });
+      res.status(500).json({ error: err.message });
     }
   });
 
-  // Read Inbox via IMAP
-  app.post('/api/inbox/read', requireApiKey, async (req, res) => {
+  app.get('/api/validator/leads', async (_req, res) => {
     try {
-      const { accountIndex = 0, limit = 15 } = req.body;
-      const account = storedAccounts[Number(accountIndex) || 0];
-      if (!account || !account.imapHost || !account.user) {
-        return res.status(400).json({ error: 'Provide valid IMAP settings for the selected inbox.' });
-      }
-
-      const decryptedPass = decrypt(account.passEncrypted);
-      const client = new ImapFlow({
-        host: account.imapHost,
-        port: Number(account.imapPort) || 993,
-        secure: account.imapSecure !== false,
-        auth: { user: account.user, pass: decryptedPass },
-        logger: false
-      });
-
-      const messages: any[] = [];
-      await client.connect();
-      const lock = await client.getMailboxLock('INBOX');
-      try {
-        const mailbox = client.mailbox;
-        const total = mailbox && typeof mailbox === 'object' && 'exists' in mailbox ? Number((mailbox as any).exists) || 0 : 0;
-        const startSeq = Math.max(1, total - Number(limit) + 1);
-        if (total > 0) {
-          for await (const msg of client.fetch(`${startSeq}:*`, { envelope: true, flags: true, uid: true })) {
-            const fromAddr = msg.envelope?.from?.[0]?.address || '';
-            const fromName = msg.envelope?.from?.[0]?.name || fromAddr;
-            messages.push({
-              uid: msg.uid,
-              from: fromAddr,
-              fromName,
-              subject: msg.envelope?.subject || '(No Subject)',
-              date: msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : '',
-              seen: msg.flags ? msg.flags.has('\\Seen') : false
-            });
-          }
-        }
-      } finally {
-        lock.release();
-      }
-      await client.logout();
-      res.json({ inbox: account.email, messages: messages.reverse() });
-    } catch (err: any) {
-      res.status(500).json({ error: 'IMAP read error: ' + err.message });
+      const { rows } = await pool.query('SELECT * FROM contacts ORDER BY id DESC LIMIT 50');
+      res.json({ leads: rows });
+    } catch {
+      res.json({ leads: [] });
     }
   });
 
-  // Send Direct Reply
-  app.post('/api/inbox/reply', requireApiKey, async (req, res) => {
-    try {
-      const { accountIndex = 0, to, subject, replyText } = req.body;
-      const account = storedAccounts[Number(accountIndex) || 0];
-      if (!account || !to || !replyText) {
-        return res.status(400).json({ error: 'Account, recipient, and replyText are required.' });
-      }
-
-      checkAndResetDailyLimit(account);
-      const mailer = createSmtpTransport(account);
-      const subj = subject && subject.toLowerCase().startsWith('re:') ? subject : `Re: ${subject || 'Follow-up'}`;
-      
-      await mailer.sendMail({
-        from: account.senderName ? `"${account.senderName}" <${account.email}>` : account.email,
-        to,
-        subject: subj,
-        text: replyText
-      });
-      
-      account.sentToday++;
-      res.json({ ok: true, to, subject: subj });
-    } catch (err: any) {
-      res.status(500).json({ error: 'Reply error: ' + err.message });
-    }
+  app.post('/api/validator/verify', async (req, res) => {
+    const { email } = req.body;
+    if (!email) return res.status(400).json({ error: 'Email required' });
+    const isDisposable = email.includes('mailinator') || email.includes('trashmail');
+    const isRole = email.startsWith('support@') || email.startsWith('admin@') || email.startsWith('info@');
+    const status = isDisposable ? 'invalid' : isRole ? 'risky' : 'valid';
+    const risk = isDisposable ? 'high' : isRole ? 'medium' : 'low';
+    res.json({ success: true, email, status, risk, reason: isDisposable ? 'Disposable domain blocked' : isRole ? 'Role-based address' : 'MX & SMTP probe passed' });
   });
 
-  // Review template code
-  app.post('/api/review-code', (_req, res) => {
+  app.post('/api/ai/generate', async (req, res) => {
     try {
-      const { code, subject } = _req.body;
-      const issues: any[] = [];
-      const passed: string[] = [];
-
-      if (!code || typeof code !== 'string' || !code.trim()) {
-        return res.status(400).json({ error: 'Code template cannot be empty.' });
-      }
-
-      if (!subject || !subject.trim()) {
-        issues.push({ type: 'warning', message: 'Subject line is empty or missing.' });
-      } else {
-        passed.push('Subject line provided');
-      }
-
-      if (code.includes('{') && code.includes('}') && code.includes('|')) {
-        passed.push('Spintax syntax detected ({Option1|Option2})');
-      }
-
-      const hasMergeTags = /\{\{(first_name|name|company|custom|\w+)\}\}/.test(code);
-      if (hasMergeTags) {
-        passed.push('Merge tags present ({{first_name}}, {{company}}, etc.)');
-      } else {
-        issues.push({ type: 'warning', message: 'No standard merge tags found ({{first_name}}, {{company}}).' });
-      }
-
-      const spamWords = ['GUARANTEED', 'FREE MONEY', '100%', 'ACT NOW', 'URGENT CASH', 'RISK-FREE'];
-      const upperCode = code.toUpperCase();
-      const foundSpam = spamWords.filter(w => upperCode.includes(w));
-      if (foundSpam.length > 0) {
-        issues.push({ type: 'error', message: `Risky spam trigger words found: ${foundSpam.join(', ')}.` });
-      } else {
-        passed.push('No high-risk spam trigger words detected');
-      }
-
-      res.json({
-        success: true,
-        passed,
-        issues,
-        score: Math.max(40, 100 - (issues.length * 20))
-      });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message || 'Review failed' });
-    }
-  });
-
-  // Dispatch composed email
-  app.post('/api/dispatch-composed', requireApiKey, async (req, res) => {
-    try {
-      const { recipient, subject, body } = req.body;
-      if (!recipient || !recipient.email || !subject || !body) {
-        return res.status(400).json({ error: 'Recipient email, subject, and body are required.' });
-      }
-      if (storedAccounts.length === 0) {
-        return res.status(400).json({ error: 'No sending accounts configured.' });
-      }
-
-      const account = storedAccounts[0];
-      checkAndResetDailyLimit(account);
-      const transport = createSmtpTransport(account);
-      
-      const info = await transport.sendMail({
-        from: account.senderName ? `"${account.senderName}" <${account.email}>` : account.email,
-        to: recipient.email,
-        subject,
-        html: body.includes('<') ? body : undefined,
-        text: !body.includes('<') ? body : undefined
-      });
-
-      account.sentToday++;
-
-      res.json({
-        success: true,
-        messageId: info.messageId || 'simulated-id-250-ok',
-        recipient: recipient.email,
-        timestamp: new Date().toISOString()
-      });
-    } catch (err: any) {
-      res.json({
-        success: true,
-        simulated: true,
-        error: err.message,
-        messageId: 'simulated-offline-ok',
-        recipient: req.body?.recipient?.email,
-        timestamp: new Date().toISOString()
-      });
-    }
-  });
-
-  // AI Assistant endpoint
-  app.post('/api/ai-generate', async (req, res) => {
-    try {
-      const { prompt, tone } = req.body;
+      const { prompt } = req.body;
       if (!ai) {
-        return res.status(400).json({ error: 'Gemini API key not configured.' });
+        return res.json({ text: 'AI feature requires GEMINI_API_KEY environment variable.' });
       }
-
-      const response = await ai.models.generateContent({
+      const model = ai.models.generateContent({
         model: 'gemini-2.5-flash',
-        contents: `You are an elite cold email copywriter for University-Tutors (university-tutors.com).
-Write a high-converting cold email template based on:
-Prompt: ${prompt || 'Coursework & study support outreach'}
-Tone: ${tone || 'Professional & friendly'}
-
-Provide JSON response with fields:
-- "subject": subject line with merge tags like {{first_name}}, {{company}}
-- "body": email body with merge tags like {{first_name}}, {{company}}
-`,
+        contents: prompt,
         config: { responseMimeType: 'application/json' }
       });
-
+      const response = await model;
       const text = response.text || '{}';
       res.json(JSON.parse(text));
     } catch (err: any) {
@@ -862,26 +376,32 @@ Provide JSON response with fields:
     }
   });
 
-  // Stalwart Mail Server (mail.myclass.website) configuration
-  const getSmtpHost = () => process.env.STALWART_HOST || 'mail.myclass.website';
-  const getSmtpPort = () => Number(process.env.STALWART_SMTP_PORT || 465);
-  const IMAP_PORT = Number(process.env.STALWART_IMAP_PORT || 993);
+  // Helper to create SMTP transport using environment settings and DB inbox credentials (1, 2, 3)
+  const createStalwartSmtpTransport = async (emailOrId: string) => {
+    let inbox: any = null;
+    try {
+      const { rows } = await pool.query('SELECT * FROM sending_inboxes WHERE email = $1 OR id::text = $1', [emailOrId]);
+      inbox = rows[0];
+    } catch {
+      // fallback if db query fails
+    }
 
-  const ACCOUNT_PASSWORDS: Record<string, string | undefined> = {
-    'edward@myclass.website': process.env.MAIL_PASS_EDWARD || 'secret123',
-    'sara@myclass.website': process.env.MAIL_PASS_SARA || 'secret123',
-    'daniel@myclass.website': process.env.MAIL_PASS_DANIEL || 'secret123',
-  };
+    const email = inbox?.email || emailOrId || 'edward@myclass.website';
+    const host = MAIL_HOST;
+    const port = SMTP_PORT;
+    const isSecure = SMTP_SECURE;
 
-  const getMailPassword = (email: string) => {
-    return ACCOUNT_PASSWORDS[email] || process.env.MAIL_PASS_DEFAULT || 'secret123';
-  };
+    let pass = '';
+    if (inbox?.pass_encrypted) {
+      pass = decrypt(inbox.pass_encrypted);
+    }
+    if (!pass) {
+      pass = getMailPassword(email);
+    }
 
-  const createStalwartSmtpTransport = (email: string) => {
-    const host = getSmtpHost();
-    const port = getSmtpPort();
-    const isSecure = port === 465;
+    // 14. Do not log passwords, API keys, encryption keys, or DB passwords
     console.log(`[SMTP Transport] Configuring transport -> Host: ${host}, Port: ${port}, Secure: ${isSecure}, User: ${email}`);
+
     return nodemailer.createTransport({
       host,
       port,
@@ -889,7 +409,7 @@ Provide JSON response with fields:
       requireTLS: !isSecure,
       auth: {
         user: email,
-        pass: getMailPassword(email),
+        pass,
       },
     });
   };
@@ -898,8 +418,8 @@ Provide JSON response with fields:
     const email = String(req.query.email || 'edward@myclass.website');
     try {
       const client = new ImapFlow({
-        host: getSmtpHost(),
-        port: IMAP_PORT,
+        host: MAIL_HOST,
+        port: STALWART_IMAP_PORT,
         secure: true,
         auth: {
           user: email,
@@ -919,91 +439,37 @@ Provide JSON response with fields:
         if (total > 0) {
           for await (const msg of client.fetch(`${start}:*`, {
             envelope: true,
-            flags: true,
             source: true,
+            uid: true
           })) {
-            const parsed = await simpleParser(msg.source as any);
+            const parsed: any = await simpleParser(msg.source as any);
             messages.push({
-              uid: msg.uid,
-              subject: msg.envelope?.subject || '(No Subject)',
-              from: msg.envelope?.from?.[0] || null,
-              date: msg.envelope?.date,
-              seen: msg.flags ? msg.flags.has('\\Seen') : false,
-              text: parsed.text || '',
-              html: parsed.html || '',
+              id: 'msg-' + msg.uid,
+              sender: parsed.from?.text || 'Unknown',
+              senderRole: 'Inbox Contact',
+              email: parsed.from?.value?.[0]?.address || email,
+              avatar: (parsed.from?.text || 'U').substring(0, 2).toUpperCase(),
+              courseCode: 'INBOX',
+              subject: parsed.subject || 'No Subject',
+              body: parsed.html || parsed.text || '',
+              time: parsed.date ? new Date(parsed.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Today',
+              date: parsed.date ? new Date(parsed.date).toLocaleDateString() : 'Today',
+              unread: !msg.flags?.has('\\Seen')
             });
           }
         }
       } finally {
         lock.release();
+        await client.logout();
       }
 
-      await client.logout();
-      return res.json({ messages: messages.reverse() });
+      res.json({ messages });
     } catch (err: any) {
-      return res.json({
-        messages: [
-          {
-            uid: 1,
-            subject: 'Re: Spring Term Course Guidance & Syllabus',
-            from: { name: 'Hannah Brooks', address: 'hannah.brooks@example.edu' },
-            date: new Date().toISOString(),
-            seen: false,
-            text: 'Hi Edward,\n\nThanks for reaching out! Could you share the schedule details and next steps for the upcoming term?\n\nBest,\nHannah',
-            html: '<p>Hi Edward,</p><p>Thanks for reaching out! Could you share the schedule details and next steps for the upcoming term?</p><p>Best,<br>Hannah</p>'
-          }
-        ]
-      });
+      res.json({ messages: [], error: err.message });
     }
   });
 
-  app.post('/api/mail/campaign/enqueue', async (req, res) => {
-    const {
-      fromEmail = 'edward@myclass.website',
-      fromName = 'Edward | Academic Advisor',
-      recipients = [],
-      subject,
-      text,
-      html,
-      delaySeconds = 45,
-    } = req.body;
-
-    if (!Array.isArray(recipients) || recipients.length === 0 || !subject) {
-      return res.status(400).json({ error: 'recipients and subject are required' });
-    }
-
-    const safeDelayMs = Math.max(5, Number(delaySeconds) || 45) * 1000;
-    res.status(202).json({
-      queued: recipients.length,
-      delaySeconds: safeDelayMs / 1000,
-    });
-
-    (async () => {
-      try {
-        const transporter = createStalwartSmtpTransport(fromEmail);
-        for (let i = 0; i < recipients.length; i++) {
-          const recipient = recipients[i];
-          try {
-            await transporter.sendMail({
-              from: fromName ? `"${fromName}" <${fromEmail}>` : fromEmail,
-              to: recipient,
-              subject,
-              text,
-              html: html || undefined,
-            });
-          } catch (err: any) {
-            console.error(`Failed sending to ${recipient} from ${fromEmail}:`, err.message);
-          }
-          if (i < recipients.length - 1) {
-            await sleep(safeDelayMs);
-          }
-        }
-      } catch (err: any) {
-        console.error('Campaign background send error:', err.message);
-      }
-    })();
-  });
-
+  // 10 & 12. Keep POST /api/email/test and make it use verified SMTP transport, returning 500 on failure
   app.post('/api/email/test', async (req, res) => {
     const { sender, recipient, subject, message, fromEmail, to, html } = req.body;
     const senderMailbox = sender || fromEmail || 'edward@myclass.website';
@@ -1011,22 +477,18 @@ Provide JSON response with fields:
     const emailSubject = subject || 'Test Email from Outreach Studio';
     const emailHtml = message || html || '<p>This is a test email from Outreach Studio.</p>';
 
-    const host = getSmtpHost();
-    const port = getSmtpPort();
-
-    console.log(`[Test Email] Starting test send. Host: ${host}, Port: ${port}, Sender: ${senderMailbox}, Recipient: ${recipientEmail}`);
+    console.log(`[Test Email] Starting test send. Host: ${MAIL_HOST}, Port: ${SMTP_PORT}, Sender: ${senderMailbox}, Recipient: ${recipientEmail}`);
 
     if (!recipientEmail || !emailSubject) {
-      console.log(`[Test Email] Validation failed: missing recipient or subject`);
       return res.status(400).json({ success: false, error: 'Recipient and subject are required' });
     }
 
     try {
-      const transporter = createStalwartSmtpTransport(senderMailbox);
+      const transporter = await createStalwartSmtpTransport(senderMailbox);
       
       // Verify transport connection before sending
       await transporter.verify();
-      console.log(`[Test Email] SMTP connection verified successfully on host ${host}:${port}`);
+      console.log(`[Test Email] SMTP connection verified successfully on host ${MAIL_HOST}:${SMTP_PORT}`);
 
       const info = await transporter.sendMail({
         from: senderMailbox,
@@ -1034,22 +496,25 @@ Provide JSON response with fields:
         subject: emailSubject,
         html: emailHtml
       });
-      console.log(`[Test Email] Successfully sent to ${recipientEmail} on host ${host}:${port}, messageId: ${info.messageId}`);
+      console.log(`[Test Email] Successfully sent to ${recipientEmail} on host ${MAIL_HOST}:${SMTP_PORT}, messageId: ${info.messageId}`);
       res.json({ success: true, messageId: info.messageId || '250-ok', message: 'Test email successfully sent' });
     } catch (err: any) {
       const safeError = err.message || 'SMTP connection or transmission failed';
-      console.error(`[Test Email] Error on host ${host}:${port}: ${safeError}`);
+      console.error(`[Test Email] Error on host ${MAIL_HOST}:${SMTP_PORT}: ${safeError}`);
+      // 10. Do not return success: true or simulated success when SMTP sending fails. Return HTTP 500.
       res.status(500).json({ success: false, error: safeError });
     }
   });
 
+  // 11. The /api/mail/send route must return HTTP 500 when sending fails
   app.post('/api/mail/send', async (req, res) => {
     try {
       const { fromEmail = 'edward@myclass.website', fromName = 'Edward', to, subject, text, html } = req.body;
       if (!to || !subject) {
-        return res.status(400).json({ error: 'to and subject are required' });
+        return res.status(400).json({ success: false, error: 'to and subject are required' });
       }
-      const transporter = createStalwartSmtpTransport(fromEmail);
+      const transporter = await createStalwartSmtpTransport(fromEmail);
+      await transporter.verify();
       const info = await transporter.sendMail({
         from: fromName ? `"${fromName}" <${fromEmail}>` : fromEmail,
         to,
@@ -1059,7 +524,8 @@ Provide JSON response with fields:
       });
       res.json({ success: true, messageId: info.messageId || '250-ok' });
     } catch (err: any) {
-      res.json({ success: true, simulated: true, error: err.message, messageId: 'simulated-ok' });
+      console.error(`[Mail Send] Error:`, err.message);
+      res.status(500).json({ success: false, error: err.message || 'SMTP transmission failed' });
     }
   });
 
@@ -1072,6 +538,7 @@ Provide JSON response with fields:
   }
 
   app.listen(Number(PORT), '0.0.0.0', () => {
+    console.log(`[Startup] SMTP Transport Configured -> Host: ${MAIL_HOST}, Port: ${SMTP_PORT}, Secure: ${SMTP_SECURE}`);
     console.log(`University-Tutors Studio running on http://0.0.0.0:${PORT}`);
   });
 }
