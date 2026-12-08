@@ -1,0 +1,2051 @@
+import React, { useState, useMemo } from 'react';
+import {
+  ArrowLeft,
+  Search,
+  Filter,
+  ArrowUpDown,
+  Users,
+  Handshake,
+  Heart,
+  Frown,
+  CheckCircle2,
+  Sparkles,
+  Plus,
+  Rocket,
+  Settings,
+  MoreVertical,
+  Mail,
+  Briefcase,
+  Building2,
+  MapPin,
+  Globe,
+  User,
+  Zap,
+  Trash2,
+  Check,
+  Clock,
+  ChevronDown,
+  Share2,
+  Stethoscope,
+  Info,
+  BarChart3,
+  Copy,
+  Eye,
+  Bold,
+  Italic,
+  Link,
+  List,
+  Code,
+  Send,
+  Calendar,
+  TrendingUp,
+  AlertCircle,
+  CheckSquare,
+  Square,
+  SlidersHorizontal,
+  Store,
+  Clapperboard,
+  ThumbsUp,
+  ThumbsDown,
+  FileText,
+  X
+} from 'lucide-react';
+import {
+  AreaChart,
+  Area,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  ResponsiveContainer
+} from 'recharts';
+
+// --- INITIAL MOCK DATA ---
+const INITIAL_LEADS = [
+  {
+    id: 1,
+    firstName: 'Kelsey',
+    lastName: 'Chaney',
+    email: 'kmchaney@purdue.edu',
+    jobTitle: 'Director of Research',
+    company: 'Purdue University',
+    location: 'West Lafayette, IN',
+    website: 'purdue.edu',
+    status: 'verified',
+    enriched: true
+  },
+  {
+    id: 2,
+    firstName: 'Marcus',
+    lastName: 'Vance',
+    email: 'marcus.vance@csuglobal.edu',
+    jobTitle: 'VP of Academic Operations',
+    company: 'CSU Global',
+    location: 'Aurora, CO',
+    website: 'csuglobal.edu',
+    status: 'verified',
+    enriched: true
+  },
+  {
+    id: 3,
+    firstName: 'Claire',
+    lastName: 'Bennett',
+    email: 'cbennett@fullsail.edu',
+    jobTitle: 'Dean of Digital Media',
+    company: 'Full Sail University',
+    location: 'Winter Park, FL',
+    website: 'fullsail.edu',
+    status: 'verified',
+    enriched: true
+  },
+  {
+    id: 4,
+    firstName: 'Arthur',
+    lastName: 'Pendelton',
+    email: 'arthur.pendelton@waldenu.edu',
+    jobTitle: 'Head of Student Success',
+    company: 'Walden University',
+    location: 'Minneapolis, MN',
+    website: 'waldenu.edu',
+    status: 'verified',
+    enriched: true
+  }
+];
+
+const INITIAL_STEPS = [
+  {
+    id: 'step-1',
+    stepNumber: 1,
+    waitDays: 1,
+    waitUnit: 'Days',
+    activeVariantId: 'var-a',
+    variants: [
+      {
+        id: 'var-a',
+        label: 'A',
+        enabled: true,
+        subject: 'Quick question regarding {{company}} outreach',
+        body: 'Hi {{firstName}},\n\nI noticed your work leading initiatives at {{company}} and wanted to reach out briefly.\n\nWe help academic teams streamline their student engagement workflows without adding extra overhead to faculty.\n\nOpen to a 10-minute chat next Tuesday?\n\nBest,\nAlex'
+      },
+      {
+        id: 'var-b',
+        label: 'B',
+        enabled: true,
+        subject: 'Idea for {{company}}',
+        body: 'Hey {{firstName}},\n\nAre you currently looking at ways to automate repetitive follow-ups for your team at {{company}}?\n\nWould love to share a quick case study from a similar institution.\n\nCheers,\nAlex'
+      },
+      {
+        id: 'var-c',
+        label: 'C',
+        enabled: true,
+        subject: '{{firstName}} <> Alex',
+        body: 'Hi {{firstName}},\n\nReaching out because your role as {{jobTitle}} caught my attention. Let me know if you are the right person to discuss partnerships at {{company}}.\n\nThanks!'
+      }
+    ]
+  },
+  {
+    id: 'step-2',
+    stepNumber: 2,
+    waitDays: 3,
+    waitUnit: 'Days',
+    activeVariantId: 'var-2a',
+    variants: [
+      {
+        id: 'var-2a',
+        label: 'A',
+        enabled: true,
+        subject: '',
+        body: 'Hi {{firstName}},\n\nJust floating this back to the top of your inbox in case it got buried earlier this week.\n\nWorth a brief look?\n\nBest,\nAlex'
+      }
+    ]
+  }
+];
+
+const ANALYTICS_CHART_DATA = [
+  { date: 'Nov 10', sent: 120, replies: 18, opportunities: 4 },
+  { date: 'Nov 15', sent: 240, replies: 34, opportunities: 9 },
+  { date: 'Nov 20', sent: 310, replies: 52, opportunities: 14 },
+  { date: 'Nov 25', sent: 420, replies: 68, opportunities: 19 },
+  { date: 'Nov 30', sent: 580, replies: 94, opportunities: 27 },
+  { date: 'Dec 05', sent: 740, replies: 126, opportunities: 35 }
+];
+
+export default function App() {
+  // Navigation & Global Campaign State
+  const [activeTab, setActiveTab] = useState('leads'); // 'leads' | 'editor' | 'analytics'
+  const [campaignTitle, setCampaignTitle] = useState('Untitled Campaign');
+  const [isEditingTitle, setIsEditingTitle] = useState(false);
+  const [campaignStatus, setCampaignStatus] = useState('Draft'); // 'Draft' | 'Active' | 'Paused'
+  const [saveState, setSaveState] = useState('Saved just now');
+  const [toast, setToast] = useState(null);
+
+  // Leads State
+  const [leads, setLeads] = useState(INITIAL_LEADS);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedLeadIds, setSelectedLeadIds] = useState([]);
+  const [isEnriching, setIsEnriching] = useState(false);
+  const [showAddLeadModal, setShowAddLeadModal] = useState(false);
+  const [addLeadMode, setAddLeadMode] = useState('finder'); // 'finder' | 'manual' | 'csv' | 'sheets'
+  const [finderCategory, setFinderCategory] = useState('People'); // 'People' | 'Local' | 'Creators'
+  const [finderPrompt, setFinderPrompt] = useState('');
+  const [suggestionTab, setSuggestionTab] = useState('For You'); // 'For You' | 'Searches' | 'Lead lists'
+  const [isFindingLeads, setIsFindingLeads] = useState(false);
+  const [manualEmailsBulk, setManualEmailsBulk] = useState('');
+  const [newLeadEmail, setNewLeadEmail] = useState('');
+  const [newLeadFirst, setNewLeadFirst] = useState('');
+  const [newLeadLast, setNewLeadLast] = useState('');
+  const [newLeadCompany, setNewLeadCompany] = useState('');
+  const [sortField, setSortField] = useState('id');
+  const [sortAsc, setSortAsc] = useState(true);
+
+  // Sequence Editor State
+  const [steps, setSteps] = useState(INITIAL_STEPS);
+  const [showPreviewModal, setShowPreviewModal] = useState(false);
+  const [previewContent, setPreviewContent] = useState({ subject: '', body: '' });
+
+  // Analytics State
+  const [dateRange, setDateRange] = useState('Last 4 weeks');
+  const [analyticsSubTab, setAnalyticsSubTab] = useState('step'); // 'step' | 'activity' | 'bounces'
+  const [showSampleMetrics, setShowSampleMetrics] = useState(false);
+
+  // Helper: Show subtle notification banner
+  const triggerToast = (message, type = 'info') => {
+    setToast({ message, type });
+    setTimeout(() => {
+      setToast(null);
+    }, 3200);
+  };
+
+  // --- LEADS HANDLERS ---
+  const filteredLeads = useMemo(() => {
+    return leads
+      .filter((lead) => {
+        const q = searchQuery.toLowerCase();
+        return (
+          lead.email.toLowerCase().includes(q) ||
+          lead.firstName.toLowerCase().includes(q) ||
+          lead.lastName.toLowerCase().includes(q) ||
+          lead.company.toLowerCase().includes(q) ||
+          lead.jobTitle.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const valA = String(a[sortField] || '').toLowerCase();
+        const valB = String(b[sortField] || '').toLowerCase();
+        if (valA < valB) return sortAsc ? -1 : 1;
+        if (valA > valB) return sortAsc ? 1 : -1;
+        return 0;
+      });
+  }, [leads, searchQuery, sortField, sortAsc]);
+
+  const toggleSelectAllLeads = () => {
+    if (selectedLeadIds.length === filteredLeads.length) {
+      setSelectedLeadIds([]);
+    } else {
+      setSelectedLeadIds(filteredLeads.map((l) => l.id));
+    }
+  };
+
+  const toggleSelectLead = (id) => {
+    setSelectedLeadIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleSort = (field) => {
+    if (sortField === field) {
+      setSortAsc(!sortAsc);
+    } else {
+      setSortField(field);
+      setSortAsc(true);
+    }
+  };
+
+  const handleAiEnrichment = () => {
+    if (isEnriching) return;
+    setIsEnriching(true);
+    triggerToast('Running AI Enrichment on lead profiles...', 'info');
+    setTimeout(() => {
+      setLeads((prev) =>
+        prev.map((lead) => ({
+          ...lead,
+          firstName:
+            lead.firstName ||
+            lead.email.split('@')[0].split('.')[0].replace(/^\w/, (c) => c.toUpperCase()),
+          jobTitle: lead.jobTitle || 'Program Coordinator',
+          company:
+            lead.company ||
+            lead.email
+              .split('@')[1]
+              .split('.')[0]
+              .replace(/^\w/, (c) => c.toUpperCase()),
+          location: lead.location || 'United States',
+          website: lead.website || lead.email.split('@')[1],
+          enriched: true
+        }))
+      );
+      setIsEnriching(false);
+      triggerToast('Enriched 4 leads with verified firmographics', 'success');
+    }, 1100);
+  };
+
+  const handleAddLead = (e) => {
+    e.preventDefault();
+    if (!newLeadEmail.trim()) return;
+    const newEntry = {
+      id: leads.length + 1,
+      firstName: newLeadFirst.trim(),
+      lastName: newLeadLast.trim(),
+      email: newLeadEmail.trim(),
+      jobTitle: '',
+      company: newLeadCompany.trim(),
+      location: '',
+      website: newLeadEmail.includes('@') ? newLeadEmail.split('@')[1] : '',
+      status: 'verified',
+      enriched: false
+    };
+    setLeads([...leads, newEntry]);
+    setNewLeadEmail('');
+    setNewLeadFirst('');
+    setNewLeadLast('');
+    setNewLeadCompany('');
+    setShowAddLeadModal(false);
+    setSaveState('Saved just now');
+    triggerToast('New lead added to campaign', 'success');
+  };
+
+  // --- SEQUENCE EDITOR HANDLERS ---
+  const updateVariantField = (stepId, variantId, field, value) => {
+    setSteps((prev) =>
+      prev.map((step) => {
+        if (step.id !== stepId) return step;
+        return {
+          ...step,
+          variants: step.variants.map((v) =>
+            v.id === variantId ? { ...v, [field]: value } : v
+          )
+        };
+      })
+    );
+    setSaveState('Saving...');
+    setTimeout(() => setSaveState('Saved just now'), 600);
+  };
+
+  const selectVariant = (stepId, variantId) => {
+    setSteps((prev) =>
+      prev.map((step) =>
+        step.id === stepId ? { ...step, activeVariantId: variantId } : step
+      )
+    );
+  };
+
+  const toggleVariantEnabled = (stepId, variantId, e) => {
+    e.stopPropagation();
+    setSteps((prev) =>
+      prev.map((step) => {
+        if (step.id !== stepId) return step;
+        return {
+          ...step,
+          variants: step.variants.map((v) =>
+            v.id === variantId ? { ...v, enabled: !v.enabled } : v
+          )
+        };
+      })
+    );
+  };
+
+  const addVariant = (stepId) => {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    setSteps((prev) =>
+      prev.map((step) => {
+        if (step.id !== stepId) return step;
+        const nextLetter = alphabet[step.variants.length] || `V${step.variants.length + 1}`;
+        const newVarId = `${step.id}-var-${Date.now()}`;
+        return {
+          ...step,
+          activeVariantId: newVarId,
+          variants: [
+            ...step.variants,
+            {
+              id: newVarId,
+              label: nextLetter,
+              enabled: true,
+              subject: '',
+              body: ''
+            }
+          ]
+        };
+      })
+    );
+    triggerToast('Added new A/B test variant', 'info');
+  };
+
+  const deleteVariant = (stepId, variantId, e) => {
+    e.stopPropagation();
+    setSteps((prev) =>
+      prev.map((step) => {
+        if (step.id !== stepId) return step;
+        if (step.variants.length <= 1) {
+          triggerToast('Each step must have at least one variant', 'warning');
+          return step;
+        }
+        const remaining = step.variants.filter((v) => v.id !== variantId);
+        const nextActive =
+          step.activeVariantId === variantId ? remaining[0].id : step.activeVariantId;
+        return {
+          ...step,
+          activeVariantId: nextActive,
+          variants: remaining
+        };
+      })
+    );
+  };
+
+  const addStep = () => {
+    const nextNum = steps.length + 1;
+    const newStepId = `step-${Date.now()}`;
+    const newVarId = `var-${Date.now()}-a`;
+    setSteps([
+      ...steps,
+      {
+        id: newStepId,
+        stepNumber: nextNum,
+        waitDays: 2,
+        waitUnit: 'Days',
+        activeVariantId: newVarId,
+        variants: [
+          {
+            id: newVarId,
+            label: 'A',
+            enabled: true,
+            subject: '',
+            body: 'Hi {{firstName}},\n\nFollowing up one last time on my previous note...'
+          }
+        ]
+      }
+    ]);
+    triggerToast(`Step ${nextNum} added to sequence`, 'success');
+  };
+
+  const insertVariable = (stepId, variantId, variableTag) => {
+    const step = steps.find((s) => s.id === stepId);
+    const variant = step?.variants.find((v) => v.id === variantId);
+    if (!variant) return;
+    updateVariantField(stepId, variantId, 'body', `${variant.body} {{${variableTag}}}`);
+  };
+
+  const handleLaunchToggle = () => {
+    if (campaignStatus === 'Draft' || campaignStatus === 'Paused') {
+      setCampaignStatus('Active');
+      triggerToast('Campaign launched! Outbound queue initialized.', 'success');
+    } else {
+      setCampaignStatus('Paused');
+      triggerToast('Campaign paused.', 'info');
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] text-slate-900 font-sans flex flex-col selection:bg-blue-100 selection:text-blue-900">
+      {/* SUBTLE NOTIFICATION TOAST */}
+      {toast && (
+        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2.5 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-xl border border-slate-700/60 text-sm font-medium animate-fade-in">
+          <span
+            className={`w-2 h-2 rounded-full ${
+              toast.type === 'success'
+                ? 'bg-emerald-400'
+                : toast.type === 'warning'
+                ? 'bg-amber-400'
+                : 'bg-blue-400'
+            }`}
+          />
+          {toast.message}
+        </div>
+      )}
+
+      {/* TOP NAVIGATION HEADER */}
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+        {/* Left: Back & Editable Campaign Name */}
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            onClick={() => triggerToast('Returning to Campaigns overview')}
+            className="p-2 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0"
+            title="Back to Campaigns"
+          >
+            <ArrowLeft className="w-4 h-4" />
+          </button>
+
+          <div className="flex items-center gap-2.5 min-w-0">
+            {isEditingTitle ? (
+              <input
+                type="text"
+                value={campaignTitle}
+                onChange={(e) => setCampaignTitle(e.target.value)}
+                onBlur={() => setIsEditingTitle(false)}
+                onKeyDown={(e) => e.key === 'Enter' && setIsEditingTitle(false)}
+                autoFocus
+                className="text-base font-semibold text-slate-900 bg-slate-100 px-2.5 py-1 rounded-md border border-blue-500 focus:outline-none w-48 sm:w-64"
+              />
+            ) : (
+              <h1
+                onClick={() => setIsEditingTitle(true)}
+                className="text-base font-semibold text-slate-900 truncate cursor-pointer hover:text-blue-600 transition-colors px-1.5 py-0.5 rounded hover:bg-slate-50"
+                title="Click to rename campaign"
+              >
+                {campaignTitle}
+              </h1>
+            )}
+          </div>
+        </div>
+
+        {/* Center: Primary Navigation Tabs */}
+        <nav className="flex items-center h-full gap-1 sm:gap-2">
+          {[
+            { id: 'leads', label: 'Leads', count: leads.length },
+            { id: 'editor', label: 'Editor', count: steps.length },
+            { id: 'analytics', label: 'Analytics' }
+          ].map((tab) => {
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                onClick={() => setActiveTab(tab.id)}
+                className={`relative h-full px-3 sm:px-4 flex items-center gap-2 text-sm font-medium transition-colors ${
+                  isActive
+                    ? 'text-blue-600'
+                    : 'text-slate-500 hover:text-slate-900'
+                }`}
+              >
+                <span>{tab.label}</span>
+                {tab.count !== undefined && (
+                  <span
+                    className={`hidden md:inline-flex items-center justify-center px-1.5 py-0.5 text-[11px] rounded-full font-semibold ${
+                      isActive
+                        ? 'bg-blue-50 text-blue-600'
+                        : 'bg-slate-100 text-slate-500'
+                    }`}
+                  >
+                    {tab.count}
+                  </span>
+                )}
+                {isActive && (
+                  <span className="absolute bottom-0 left-0 right-0 h-[2.5px] bg-blue-600 rounded-t-full" />
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Right: Status & Primary Actions */}
+        <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+          {/* Status & Save Indicator */}
+          <div className="hidden xl:flex items-center gap-2 text-xs text-slate-500 px-1">
+            <span
+              className={`w-2 h-2 rounded-full ${
+                campaignStatus === 'Active'
+                  ? 'bg-emerald-500 animate-pulse'
+                  : campaignStatus === 'Paused'
+                  ? 'bg-amber-500'
+                  : 'bg-slate-400'
+              }`}
+            />
+            <span className="font-medium text-slate-700">{campaignStatus}</span>
+            <span className="text-slate-300">·</span>
+            <span>{saveState}</span>
+          </div>
+
+          {/* Launch Button */}
+          <button
+            onClick={handleLaunchToggle}
+            className={`inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-lg text-sm font-medium shadow-xs transition-all cursor-pointer ${
+              campaignStatus === 'Active'
+                ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                : 'bg-blue-600 hover:bg-blue-700 text-white shadow-blue-600/15'
+            }`}
+          >
+            <Rocket className="w-4 h-4" />
+            <span>{campaignStatus === 'Active' ? 'Active' : 'Launch'}</span>
+          </button>
+
+          {/* Settings Button */}
+          <button
+            onClick={() => triggerToast('Opened campaign schedule & sending limits')}
+            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 hover:border-slate-300 transition-colors"
+          >
+            <Settings className="w-4 h-4 text-slate-500" />
+            <span>Settings</span>
+          </button>
+
+          {/* Overflow Menu */}
+          <button
+            onClick={() => triggerToast('More campaign options')}
+            className="p-2 rounded-lg text-slate-500 bg-white border border-slate-200 hover:bg-slate-50 hover:text-slate-800 transition-colors"
+          >
+            <MoreVertical className="w-4 h-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* MAIN CONTENT VIEWPORT */}
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-6">
+        {/* ===================================================================
+            VIEW 1: LEADS MANAGEMENT WORKSPACE
+           =================================================================== */}
+        {activeTab === 'leads' && (
+          <div className="flex flex-col gap-5">
+            {/* Toolbar Row */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              {/* Left: Search, Filters & Sort */}
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="relative w-full sm:w-72">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search leads..."
+                    className="w-full pl-10 pr-4 py-2 bg-white border border-slate-200 rounded-xl text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-3 focus:ring-blue-500/10 transition-all shadow-2xs"
+                  />
+                </div>
+
+                <button
+                  onClick={() => triggerToast('Filter drawer: All verified leads shown')}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition-colors shadow-2xs"
+                >
+                  <SlidersHorizontal className="w-4 h-4 text-slate-500" />
+                  <span>Filters</span>
+                </button>
+
+                <button
+                  onClick={() => handleSort('email')}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition-colors shadow-2xs"
+                >
+                  <ArrowUpDown className="w-4 h-4 text-slate-500" />
+                  <span>Sort</span>
+                </button>
+              </div>
+
+              {/* Right: Status Counter Pill, AI Enrichment & Add Leads */}
+              <div className="flex flex-wrap items-center gap-3">
+                {/* Segmented Funnel Status Pill */}
+                <div className="inline-flex items-center bg-white border border-slate-200/90 rounded-xl px-2 py-1.5 shadow-2xs divide-x divide-slate-200">
+                  <div
+                    className="flex items-center gap-1.5 px-2.5 text-xs font-semibold text-slate-800"
+                    title="Total Leads"
+                  >
+                    <Users className="w-3.5 h-3.5 text-slate-500" />
+                    <span>{leads.length}</span>
+                  </div>
+                  <div
+                    className="flex items-center gap-1.5 px-2.5 text-xs font-semibold text-slate-600"
+                    title="Contacted / Engaged"
+                  >
+                    <Handshake className="w-3.5 h-3.5 text-slate-400" />
+                    <span>0</span>
+                  </div>
+                  <div
+                    className="flex items-center gap-1.5 px-2.5 text-xs font-semibold text-slate-600"
+                    title="Positive Replies"
+                  >
+                    <Heart className="w-3.5 h-3.5 text-slate-400" />
+                    <span>0</span>
+                  </div>
+                  <div
+                    className="flex items-center gap-1.5 px-2.5 text-xs font-semibold text-slate-600"
+                    title="Bounced / Unsubscribed"
+                  >
+                    <Frown className="w-3.5 h-3.5 text-slate-400" />
+                    <span>0</span>
+                  </div>
+                  <div
+                    className="flex items-center gap-1.5 px-2.5 text-xs font-semibold text-slate-600"
+                    title="Completed Sequence"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 text-slate-400" />
+                    <span>0</span>
+                  </div>
+                </div>
+
+                {/* AI Enrichment Button */}
+                <button
+                  onClick={handleAiEnrichment}
+                  disabled={isEnriching}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/50 text-slate-800 rounded-xl text-sm font-medium transition-all shadow-2xs cursor-pointer disabled:opacity-60"
+                >
+                  <Sparkles
+                    className={`w-4 h-4 text-indigo-600 ${
+                      isEnriching ? 'animate-spin' : ''
+                    }`}
+                  />
+                  <span>{isEnriching ? 'Enriching...' : 'AI Enrichment'}</span>
+                </button>
+
+                {/* + Add Leads Button */}
+                <button
+                  onClick={() => {
+                    setAddLeadMode('finder');
+                    setShowAddLeadModal(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-white border border-slate-200 hover:border-blue-300 hover:bg-blue-50/40 text-slate-900 rounded-xl text-sm font-semibold transition-all shadow-2xs cursor-pointer"
+                >
+                  <Plus className="w-4 h-4 text-blue-600" />
+                  <span>Add Leads</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Bulk Selection Action Bar (Appears when checkboxes selected) */}
+            {selectedLeadIds.length > 0 && (
+              <div className="flex items-center justify-between bg-blue-50/90 border border-blue-200 px-4 py-2.5 rounded-xl text-sm">
+                <span className="font-medium text-blue-900">
+                  {selectedLeadIds.length} lead{selectedLeadIds.length > 1 ? 's' : ''} selected
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={handleAiEnrichment}
+                    className="px-3 py-1 bg-white border border-blue-200 text-blue-700 rounded-lg text-xs font-semibold hover:bg-blue-100/50 transition-colors"
+                  >
+                    Enrich Selected
+                  </button>
+                  <button
+                    onClick={() => {
+                      setLeads(leads.filter((l) => !selectedLeadIds.includes(l.id)));
+                      setSelectedLeadIds([]);
+                      triggerToast('Removed selected leads');
+                    }}
+                    className="px-3 py-1 bg-white border border-rose-200 text-rose-600 rounded-lg text-xs font-semibold hover:bg-rose-50 transition-colors"
+                  >
+                    Remove
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Data Table Card */}
+            <div className="bg-white border border-slate-200/90 rounded-2xl shadow-xs overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      <th className="py-3.5 pl-4 pr-2 w-12">
+                        <button
+                          onClick={toggleSelectAllLeads}
+                          className="flex items-center justify-center text-slate-400 hover:text-blue-600"
+                        >
+                          {selectedLeadIds.length === filteredLeads.length &&
+                          filteredLeads.length > 0 ? (
+                            <CheckSquare className="w-4 h-4 text-blue-600" />
+                          ) : (
+                            <Square className="w-4 h-4" />
+                          )}
+                        </button>
+                      </th>
+                      <th className="py-3.5 px-3 w-12 text-center">#</th>
+                      {[
+                        { key: 'firstName', label: 'First Name', icon: User },
+                        { key: 'lastName', label: 'Last Name', icon: User },
+                        { key: 'email', label: 'Email', icon: Mail },
+                        { key: 'jobTitle', label: 'Job Title', icon: Briefcase },
+                        { key: 'company', label: 'Company', icon: Building2 },
+                        { key: 'location', label: 'Location', icon: MapPin },
+                        { key: 'website', label: 'Website', icon: Globe }
+                      ].map((col) => {
+                        const IconComponent = col.icon;
+                        return (
+                          <th
+                            key={col.key}
+                            onClick={() => handleSort(col.key)}
+                            className="py-3.5 px-4 border-l border-slate-200/60 cursor-pointer hover:bg-slate-100/70 transition-colors select-none group"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="flex items-center gap-1.5">
+                                <IconComponent className="w-3.5 h-3.5 text-slate-400 group-hover:text-blue-600 transition-colors" />
+                                {col.label}
+                              </span>
+                              <ChevronDown
+                                className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+                                  sortField === col.key && !sortAsc ? 'rotate-180' : ''
+                                }`}
+                              />
+                            </div>
+                          </th>
+                        );
+                      })}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-sm">
+                    {filteredLeads.length === 0 ? (
+                      <tr>
+                        <td colSpan={9} className="py-12 text-center text-slate-500">
+                          No leads match your current search filter.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredLeads.map((lead, idx) => {
+                        const isSelected = selectedLeadIds.includes(lead.id);
+                        return (
+                          <tr
+                            key={lead.id}
+                            className={`transition-colors ${
+                              isSelected
+                                ? 'bg-blue-50/50'
+                                : 'hover:bg-slate-50/90'
+                            }`}
+                          >
+                            <td className="py-3.5 pl-4 pr-2">
+                              <button
+                                onClick={() => toggleSelectLead(lead.id)}
+                                className="flex items-center justify-center text-slate-400 hover:text-blue-600"
+                              >
+                                {isSelected ? (
+                                  <CheckSquare className="w-4 h-4 text-blue-600" />
+                                ) : (
+                                  <Square className="w-4 h-4" />
+                                )}
+                              </button>
+                            </td>
+                            <td className="py-3.5 px-3 text-center text-xs font-medium text-slate-400">
+                              {idx + 1}
+                            </td>
+                            <td className="py-3.5 px-4 border-l border-slate-100 font-medium text-slate-800">
+                              {lead.firstName || (
+                                <span className="text-slate-300 italic text-xs">—</span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 border-l border-slate-100 text-slate-700">
+                              {lead.lastName || (
+                                <span className="text-slate-300 italic text-xs">—</span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 border-l border-slate-100">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
+                                  title="Verified deliverable email"
+                                />
+                                <span className="font-medium text-slate-900 truncate max-w-[210px]">
+                                  {lead.email}
+                                </span>
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4 border-l border-slate-100 text-slate-600">
+                              {lead.jobTitle || (
+                                <span className="text-slate-300 italic text-xs">—</span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 border-l border-slate-100 text-slate-700 font-medium">
+                              {lead.company || (
+                                <span className="text-slate-300 italic text-xs">—</span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 border-l border-slate-100 text-slate-600">
+                              {lead.location || (
+                                <span className="text-slate-300 italic text-xs">—</span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 border-l border-slate-100">
+                              {lead.website ? (
+                                <span className="inline-flex items-center gap-1 text-blue-600 hover:underline text-xs font-medium cursor-pointer">
+                                  {lead.website}
+                                </span>
+                              ) : (
+                                <span className="text-slate-300 italic text-xs">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ===================================================================
+            VIEW 2: SEQUENCE EDITOR WORKSPACE
+           =================================================================== */}
+        {activeTab === 'editor' && (
+          <div className="max-w-5xl mx-auto flex flex-col gap-6 pb-12">
+            {steps.map((step, stepIndex) => {
+              const activeVariant =
+                step.variants.find((v) => v.id === step.activeVariantId) ||
+                step.variants[0];
+
+              return (
+                <React.Fragment key={step.id}>
+                  {/* Step Container */}
+                  <div className="flex flex-col gap-2">
+                    {/* Step Header Pill */}
+                    <div className="flex items-center justify-between px-1">
+                      <div className="flex items-center gap-2">
+                        <span className="inline-flex items-center justify-center px-2.5 py-0.5 rounded-md bg-blue-50 text-blue-700 text-xs font-bold tracking-wide uppercase">
+                          Step {step.stepNumber}
+                        </span>
+                        <span className="text-xs text-slate-400">
+                          {stepIndex === 0
+                            ? 'Initial outreach email'
+                            : 'Automated follow-up'}
+                        </span>
+                      </div>
+
+                      <button
+                        onClick={() => {
+                          setPreviewContent({
+                            subject:
+                              activeVariant.subject ||
+                              steps[0].variants[0].subject ||
+                              '(No Subject)',
+                            body: activeVariant.body
+                          });
+                          setShowPreviewModal(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-blue-600 transition-colors"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>Preview with lead data</span>
+                      </button>
+                    </div>
+
+                    {/* Main Split Grid: Left Email Composer + Right Variant Selector */}
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                      {/* Left Column: Subject + Body Editor */}
+                      <div className="lg:col-span-9 flex flex-col gap-3">
+                        {/* Subject Line Input */}
+                        <div className="relative bg-white border border-slate-200/90 rounded-xl shadow-2xs focus-within:border-blue-500 focus-within:ring-3 focus-within:ring-blue-500/10 transition-all">
+                          <input
+                            type="text"
+                            value={activeVariant.subject}
+                            onChange={(e) =>
+                              updateVariantField(
+                                step.id,
+                                activeVariant.id,
+                                'subject',
+                                e.target.value
+                              )
+                            }
+                            placeholder={
+                              stepIndex === 0
+                                ? 'Subject line'
+                                : "Leave empty to use previous step's subject"
+                            }
+                            className="w-full pl-4 pr-11 py-3 bg-transparent text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                          />
+                          <button
+                            onClick={() =>
+                              updateVariantField(
+                                step.id,
+                                activeVariant.id,
+                                'subject',
+                                `${activeVariant.subject} {{firstName}}`.trim()
+                              )
+                            }
+                            title="Insert personalization variable"
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-amber-500 hover:bg-amber-50 transition-colors"
+                          >
+                            <Zap className="w-4 h-4" />
+                          </button>
+                        </div>
+
+                        {/* Email Body Card */}
+                        <div className="bg-white border border-slate-200/90 rounded-2xl shadow-2xs focus-within:border-blue-500 focus-within:ring-3 focus-within:ring-blue-500/10 transition-all flex flex-col overflow-hidden">
+                          <textarea
+                            rows={9}
+                            value={activeVariant.body}
+                            onChange={(e) =>
+                              updateVariantField(
+                                step.id,
+                                activeVariant.id,
+                                'body',
+                                e.target.value
+                              )
+                            }
+                            placeholder="Write your personalized email copy here... Use {{firstName}} or {{company}} to merge lead fields."
+                            className="w-full p-4 sm:p-5 text-sm leading-relaxed text-slate-800 placeholder:text-slate-400 focus:outline-none resize-y min-h-[220px]"
+                          />
+
+                          {/* Bottom Rich-Text & Personalization Bar */}
+                          <div className="px-4 py-2.5 bg-slate-50/70 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1">
+                              <button
+                                onClick={() =>
+                                  insertVariable(step.id, activeVariant.id, 'firstName')
+                                }
+                                className="px-2 py-1 rounded-md bg-white border border-slate-200 hover:border-blue-300 text-[11px] font-medium text-slate-700 hover:text-blue-600 transition-colors"
+                              >
+                                + First Name
+                              </button>
+                              <button
+                                onClick={() =>
+                                  insertVariable(step.id, activeVariant.id, 'company')
+                                }
+                                className="px-2 py-1 rounded-md bg-white border border-slate-200 hover:border-blue-300 text-[11px] font-medium text-slate-700 hover:text-blue-600 transition-colors"
+                              >
+                                + Company
+                              </button>
+                              <button
+                                onClick={() =>
+                                  insertVariable(step.id, activeVariant.id, 'jobTitle')
+                                }
+                                className="hidden sm:inline-block px-2 py-1 rounded-md bg-white border border-slate-200 hover:border-blue-300 text-[11px] font-medium text-slate-700 hover:text-blue-600 transition-colors"
+                              >
+                                + Job Title
+                              </button>
+                            </div>
+
+                            <div className="flex items-center gap-3 text-xs text-slate-400">
+                              <span>
+                                {
+                                  activeVariant.body
+                                    .trim()
+                                    .split(/\s+/)
+                                    .filter(Boolean).length
+                                }{' '}
+                                words
+                              </span>
+                              <span className="font-semibold text-slate-500">
+                                {step.stepNumber}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Right Column: A/B Variants Panel */}
+                      <div className="lg:col-span-3 flex flex-col gap-2.5">
+                        {/* + Add Variant Button */}
+                        <button
+                          onClick={() => addVariant(step.id)}
+                          className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-white border border-slate-200 hover:border-blue-300 hover:bg-blue-50/40 rounded-xl text-sm font-medium text-slate-800 transition-all shadow-2xs cursor-pointer"
+                        >
+                          <Plus className="w-4 h-4 text-slate-600" />
+                          <span>Add variant</span>
+                        </button>
+
+                        {/* Variant Cards List */}
+                        {step.variants.map((variant) => {
+                          const isSelected = variant.id === activeVariant.id;
+                          return (
+                            <div
+                              key={variant.id}
+                              className="relative flex items-center gap-2"
+                            >
+                              {/* Dotted Connector Indicator on Desktop */}
+                              {isSelected && (
+                                <div className="hidden lg:block w-3 border-t-2 border-dotted border-blue-500 -ml-4 shrink-0" />
+                              )}
+
+                              <div
+                                onClick={() => selectVariant(step.id, variant.id)}
+                                className={`flex-1 p-3.5 rounded-xl border transition-all cursor-pointer select-none ${
+                                  isSelected
+                                    ? 'bg-white border-blue-500 ring-2 ring-blue-500/15 shadow-xs'
+                                    : 'bg-white border-slate-200/90 hover:border-slate-300'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between mb-2.5">
+                                  <span
+                                    className={`text-sm font-semibold ${
+                                      isSelected ? 'text-slate-900' : 'text-slate-700'
+                                    }`}
+                                  >
+                                    Edit variant {variant.label}
+                                  </span>
+                                  {isSelected && (
+                                    <Check className="w-4 h-4 text-blue-600 stroke-[2.5]" />
+                                  )}
+                                </div>
+
+                                <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+                                  <span className="text-xs font-medium text-slate-500">
+                                    Enable
+                                  </span>
+                                  {/* Toggle Switch */}
+                                  <button
+                                    type="button"
+                                    onClick={(e) =>
+                                      toggleVariantEnabled(step.id, variant.id, e)
+                                    }
+                                    className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
+                                      variant.enabled
+                                        ? 'bg-emerald-500'
+                                        : 'bg-slate-200'
+                                    }`}
+                                  >
+                                    <span
+                                      className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${
+                                        variant.enabled
+                                          ? 'translate-x-4'
+                                          : 'translate-x-0'
+                                      }`}
+                                    />
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* Delete Variant Trash Button */}
+                              <button
+                                onClick={(e) => deleteVariant(step.id, variant.id, e)}
+                                title="Delete variant"
+                                className="p-2 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors shrink-0"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Step Delay Divider (Between Steps) */}
+                  {stepIndex < steps.length - 1 && (
+                    <div className="relative flex items-center justify-center my-1">
+                      <div className="absolute inset-0 flex items-center">
+                        <div className="w-full border-t border-slate-200/80" />
+                      </div>
+                      <div className="relative flex items-center gap-2.5 bg-[#F8FAFC] px-4 py-1.5 rounded-full">
+                        <span className="text-xs font-medium text-slate-500">
+                          Wait
+                        </span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={60}
+                          value={step.waitDays}
+                          onChange={(e) => {
+                            const val = parseInt(e.target.value, 10) || 1;
+                            setSteps((prev) =>
+                              prev.map((s) =>
+                                s.id === step.id ? { ...s, waitDays: val } : s
+                              )
+                            );
+                          }}
+                          className="w-14 px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs font-semibold text-slate-800 text-center focus:outline-none focus:border-blue-500"
+                        />
+                        <select
+                          value={step.waitUnit}
+                          onChange={(e) => {
+                            setSteps((prev) =>
+                              prev.map((s) =>
+                                s.id === step.id
+                                  ? { ...s, waitUnit: e.target.value }
+                                  : s
+                              )
+                            );
+                          }}
+                          className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 focus:outline-none focus:border-blue-500 cursor-pointer"
+                        >
+                          <option value="Days">Days</option>
+                          <option value="Hours">Hours</option>
+                        </select>
+                      </div>
+                    </div>
+                  )}
+                </React.Fragment>
+              );
+            })}
+
+            {/* Add New Sequence Step Button */}
+            <div className="flex justify-center pt-2">
+              <button
+                onClick={addStep}
+                className="inline-flex items-center gap-2 px-5 py-2.5 bg-white border border-dashed border-slate-300 hover:border-blue-500 hover:bg-blue-50/40 text-slate-700 hover:text-blue-700 rounded-xl text-sm font-semibold transition-all cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Add follow-up step</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ===================================================================
+            VIEW 3: ANALYTICS & PERFORMANCE DASHBOARD
+           =================================================================== */}
+        {activeTab === 'analytics' && (
+          <div className="flex flex-col gap-5">
+            {/* Top Filter & Action Toolbar */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              {/* Left: Date Range & Campaign Completion Progress */}
+              <div className="flex items-center gap-4">
+                <div className="relative">
+                  <select
+                    value={dateRange}
+                    onChange={(e) => setDateRange(e.target.value)}
+                    className="appearance-none bg-white border border-slate-200 rounded-xl pl-3.5 pr-9 py-2 text-xs font-semibold text-slate-700 hover:border-slate-300 focus:outline-none focus:border-blue-500 shadow-2xs cursor-pointer"
+                  >
+                    <option>Last 4 weeks</option>
+                    <option>Last 7 days</option>
+                    <option>Last 90 days</option>
+                    <option>All time</option>
+                  </select>
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                </div>
+
+                {/* Progress Indicator */}
+                <div className="flex items-center gap-2.5">
+                  <span className="text-xs font-bold text-slate-700">
+                    {showSampleMetrics ? '64%' : '0%'}
+                  </span>
+                  <div className="w-24 h-1.5 bg-slate-200/80 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-blue-600 rounded-full transition-all duration-500"
+                      style={{ width: showSampleMetrics ? '64%' : '0%' }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Right: Preview Toggle, Share, Diagnose & Settings */}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={() => setShowSampleMetrics(!showSampleMetrics)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-all cursor-pointer ${
+                    showSampleMetrics
+                      ? 'bg-blue-50 border-blue-200 text-blue-700'
+                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  <TrendingUp className="w-3.5 h-3.5" />
+                  <span>
+                    {showSampleMetrics ? 'Showing Sample Data' : 'Preview Live Metrics'}
+                  </span>
+                </button>
+
+                <button
+                  onClick={() =>
+                    triggerToast('Public read-only analytics link copied to clipboard')
+                  }
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl text-xs font-semibold text-slate-700 shadow-2xs transition-colors"
+                >
+                  <Share2 className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Share campaign analytics</span>
+                </button>
+
+                <button
+                  onClick={() =>
+                    triggerToast('Deliverability check: SPF, DKIM & DMARC healthy')
+                  }
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl text-xs font-semibold text-slate-700 shadow-2xs transition-colors"
+                >
+                  <Stethoscope className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Diagnose</span>
+                </button>
+
+                <button
+                  onClick={() => triggerToast('Tracking & attribution settings')}
+                  className="p-2 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl text-slate-600 shadow-2xs transition-colors"
+                >
+                  <Settings className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* 7-Column KPI Metric Grid */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+              {[
+                {
+                  label: 'Sequence started',
+                  dotColor: 'bg-blue-600',
+                  value: showSampleMetrics ? '740' : '0',
+                  subValue: null,
+                  muted: false
+                },
+                {
+                  label: 'Total sent',
+                  dotColor: 'bg-blue-500',
+                  value: showSampleMetrics ? '1,420' : '0',
+                  subValue: null,
+                  muted: false
+                },
+                {
+                  label: 'Open rate',
+                  dotColor: 'bg-amber-400',
+                  value: showSampleMetrics ? '58.4%' : '0',
+                  subValue: null,
+                  muted: false
+                },
+                {
+                  label: 'Click rate',
+                  dotColor: 'bg-sky-400',
+                  value: showSampleMetrics ? '12.1%' : '0',
+                  subValue: null,
+                  muted: false
+                },
+                {
+                  label: 'Unique replies',
+                  dotColor: 'bg-emerald-500',
+                  value: showSampleMetrics ? '126' : '0',
+                  subValue: showSampleMetrics ? '17.0%' : null,
+                  muted: false
+                },
+                {
+                  label: 'Opportunities',
+                  dotColor: 'bg-cyan-400',
+                  value: showSampleMetrics ? '35' : '0',
+                  subValue: showSampleMetrics ? '$42,000' : '$0',
+                  muted: false
+                },
+                {
+                  label: 'Conversions',
+                  dotColor: 'bg-green-500',
+                  value: showSampleMetrics ? '11' : '0',
+                  subValue: showSampleMetrics ? '$16,500' : '$0',
+                  muted: false
+                }
+              ].map((kpi, idx) => (
+                <div
+                  key={idx}
+                  className="bg-white border border-slate-200/90 rounded-2xl p-4 shadow-2xs hover:border-slate-300 transition-colors flex flex-col justify-between min-h-[126px]"
+                >
+                  <div className="flex items-start justify-between gap-1.5">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`w-2 h-2 rounded-xs shrink-0 ${kpi.dotColor}`}
+                      />
+                      <span className="text-xs font-medium text-slate-600 leading-tight">
+                        {kpi.label}
+                      </span>
+                    </div>
+                    <Info className="w-3.5 h-3.5 text-slate-300 shrink-0" />
+                  </div>
+
+                  <div className="mt-4 flex items-baseline gap-1.5">
+                    <span
+                      className={`font-bold tracking-tight ${
+                        kpi.muted
+                          ? 'text-xl text-slate-500'
+                          : 'text-2xl text-slate-900'
+                      }`}
+                    >
+                      {kpi.value}
+                    </span>
+                    {kpi.subValue && (
+                      <span className="text-xs font-semibold text-slate-400">
+                        | {kpi.subValue}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Performance Trend Chart Card */}
+            <div className="bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-6 shadow-2xs">
+              <div className="mb-4">
+                <h2 className="text-sm font-bold text-slate-900">
+                  Performance Trend
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Email campaign metrics over time
+                </p>
+              </div>
+
+              {showSampleMetrics ? (
+                <div className="h-64 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart
+                      data={ANALYTICS_CHART_DATA}
+                      margin={{ top: 10, right: 12, left: -20, bottom: 0 }}
+                    >
+                      <defs>
+                        <linearGradient id="sentFill" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="5%" stopColor="#2563EB" stopOpacity={0.18} />
+                          <stop offset="95%" stopColor="#2563EB" stopOpacity={0} />
+                        </linearGradient>
+                        <linearGradient id="replyFill" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="5%" stopColor="#10B981" stopOpacity={0.22} />
+                          <stop offset="95%" stopColor="#10B981" stopOpacity={0} />
+                        </linearGradient>
+                      </defs>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#F1F5F9" />
+                      <XAxis
+                        dataKey="date"
+                        tick={{ fontSize: 11, fill: '#64748B' }}
+                        axisLine={false}
+                        tickLine={false}
+                      />
+                      <YAxis
+                        tick={{ fontSize: 11, fill: '#64748B' }}
+                        axisLine={false}
+                        tickLine={false}
+                      />
+                      <Tooltip
+                        contentStyle={{
+                          borderRadius: '12px',
+                          border: '1px solid #E2E8F0',
+                          fontSize: '12px'
+                        }}
+                      />
+                      <Area
+                        type="monotone"
+                        dataKey="sent"
+                        name="Emails Sent"
+                        stroke="#2563EB"
+                        strokeWidth={2}
+                        fillOpacity={1}
+                        fill="url(#sentFill)"
+                      />
+                      <Area
+                        type="monotone"
+                        dataKey="replies"
+                        name="Unique Replies"
+                        stroke="#10B981"
+                        strokeWidth={2}
+                        fillOpacity={1}
+                        fill="url(#replyFill)"
+                      />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                </div>
+              ) : (
+                <div className="h-60 flex flex-col items-center justify-center text-center px-4">
+                  <div className="w-10 h-10 rounded-full bg-blue-50 text-blue-600 flex items-center justify-center mb-3">
+                    <BarChart3 className="w-5 h-5" />
+                  </div>
+                  <p className="text-sm font-semibold text-slate-800">
+                    No activity in this date range
+                  </p>
+                  <p className="text-xs text-slate-500 mt-1 max-w-xs">
+                    Choose a wider date range or launch your campaign to see
+                    performance over time.
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* Bottom Step Analytics Breakdown Card */}
+            <div className="flex flex-col gap-3">
+              {/* Sub-navigation Tabs */}
+              <div className="inline-flex self-start bg-slate-100/90 p-1 rounded-xl border border-slate-200/70">
+                {[
+                  { id: 'step', label: 'Step analytics' },
+                  { id: 'activity', label: 'Activity' },
+                  { id: 'bounces', label: 'Bounces' }
+                ].map((sub) => (
+                  <button
+                    key={sub.id}
+                    onClick={() => setAnalyticsSubTab(sub.id)}
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                      analyticsSubTab === sub.id
+                        ? 'bg-white text-slate-900 shadow-2xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    {sub.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Step & Variant Breakdown Table */}
+              <div className="bg-white border border-slate-200/90 rounded-2xl shadow-2xs overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200/80 text-[11px] font-bold uppercase tracking-wider text-slate-500 bg-slate-50/50">
+                        <th className="py-3.5 px-5">Step</th>
+                        <th className="py-3.5 px-4">Sent</th>
+                        <th className="py-3.5 px-4">Replied</th>
+                        <th className="py-3.5 px-4">Reply Rate</th>
+                        <th className="py-3.5 px-4">Positive Reply Rate</th>
+                        <th className="py-3.5 px-4">Opportunities</th>
+                        <th className="py-3.5 px-4">Meetings Booked</th>
+                        <th className="py-3.5 px-4">Won</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-xs font-medium text-slate-700">
+                      {steps.map((step) => (
+                        <React.Fragment key={step.id}>
+                          {/* Step Summary Row */}
+                          <tr className="bg-slate-50/40 font-semibold text-slate-900">
+                            <td className="py-3.5 px-5">Step {step.stepNumber}</td>
+                            <td className="py-3.5 px-4">
+                              {showSampleMetrics ? '740' : '0'}
+                            </td>
+                            <td className="py-3.5 px-4">
+                              {showSampleMetrics ? '84' : '0'}
+                            </td>
+                            <td className="py-3.5 px-4">
+                              {showSampleMetrics ? '11.3%' : '-'}
+                            </td>
+                            <td className="py-3.5 px-4">
+                              {showSampleMetrics ? '64.2%' : '-'}
+                            </td>
+                            <td className="py-3.5 px-4">
+                              {showSampleMetrics ? '22' : '0'}
+                            </td>
+                            <td className="py-3.5 px-4">
+                              {showSampleMetrics ? '14' : '0'}
+                            </td>
+                            <td className="py-3.5 px-4">
+                              {showSampleMetrics ? '7' : '0'}
+                            </td>
+                          </tr>
+
+                          {/* Variant Rows inside Step */}
+                          {step.variants.map((variant) => (
+                            <tr
+                              key={variant.id}
+                              className="hover:bg-slate-50/80 transition-colors"
+                            >
+                              <td className="py-3 px-5">
+                                <div className="flex items-center gap-2.5">
+                                  <span
+                                    className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
+                                      variant.enabled
+                                        ? 'bg-emerald-500 justify-end'
+                                        : 'bg-slate-300 justify-start'
+                                    }`}
+                                  >
+                                    <span className="h-3 w-3 rounded-full bg-white shadow-2xs" />
+                                  </span>
+                                  <span className="font-semibold text-slate-800">
+                                    {variant.label}
+                                  </span>
+                                </div>
+                              </td>
+                              <td className="py-3 px-4">
+                                {showSampleMetrics ? '246' : '0'}
+                              </td>
+                              <td className="py-3 px-4">
+                                {showSampleMetrics ? '28' : '0'}
+                              </td>
+                              <td className="py-3 px-4">
+                                {showSampleMetrics ? '11.4%' : '-'}
+                              </td>
+                              <td className="py-3 px-4">
+                                {showSampleMetrics ? '68.0%' : '-'}
+                              </td>
+                              <td className="py-3 px-4">
+                                {showSampleMetrics ? '8' : '0'}
+                              </td>
+                              <td className="py-3 px-4">
+                                {showSampleMetrics ? '5' : '0'}
+                              </td>
+                              <td className="py-3 px-4">
+                                {showSampleMetrics ? '3' : '0'}
+                              </td>
+                            </tr>
+                          ))}
+                        </React.Fragment>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* =====================================================================
+          MODAL: ADD NEW LEAD (AI LEAD FINDER & MULTI-SOURCE IMPORT)
+         ===================================================================== */}
+      {showAddLeadModal && (
+        <div
+          onClick={() => {
+            setShowAddLeadModal(false);
+            setAddLeadMode('finder');
+          }}
+          className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-3xl border border-slate-200/90 shadow-2xl max-w-[820px] w-full p-6 sm:p-8 relative animate-fade-in"
+          >
+            {/* Close Button */}
+            <button
+              onClick={() => {
+                setShowAddLeadModal(false);
+                setAddLeadMode('finder');
+              }}
+              className="absolute top-5 right-5 p-2 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
+              title="Close modal"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            {addLeadMode === 'finder' && (
+              <div className="flex flex-col gap-6">
+                {/* Header Row: Eyebrow + Title on Left, People/Local/Creators Switcher on Right */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pr-8">
+                  <div>
+                    <p className="text-[11px] font-bold tracking-wider uppercase text-blue-600 mb-1">
+                      {finderCategory === 'People' && 'PEOPLE · 450M+ B2B CONTACTS'}
+                      {finderCategory === 'Local' && 'LOCAL · 85M+ VERIFIED BUSINESSES'}
+                      {finderCategory === 'Creators' && 'CREATORS · 30M+ SOCIAL PROFILES'}
+                    </p>
+                    <h3 className="text-2xl sm:text-[28px] font-bold tracking-tight text-slate-900">
+                      Who do you want to reach?
+                    </h3>
+                  </div>
+
+                  {/* Category Segmented Switcher */}
+                  <div className="inline-flex items-center bg-slate-100/90 p-1 rounded-2xl border border-slate-200/70 self-start sm:self-auto">
+                    {[
+                      { id: 'People', icon: Users },
+                      { id: 'Local', icon: Store },
+                      { id: 'Creators', icon: Clapperboard }
+                    ].map((cat) => {
+                      const IconComponent = cat.icon;
+                      const active = finderCategory === cat.id;
+                      return (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => setFinderCategory(cat.id)}
+                          className={`flex flex-col items-center justify-center gap-1 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                            active
+                              ? 'bg-white text-slate-900 shadow-xs border border-slate-200/60'
+                              : 'text-slate-500 hover:text-slate-800'
+                          }`}
+                        >
+                          <IconComponent
+                            className={`w-4 h-4 ${
+                              active ? 'text-slate-900' : 'text-slate-500'
+                            }`}
+                          />
+                          <span>{cat.id}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Natural Language AI Search Box */}
+                <div className="relative bg-white border border-slate-200/90 rounded-2xl p-4 shadow-2xs focus-within:border-blue-500 focus-within:ring-4 focus-within:ring-blue-500/10 transition-all">
+                  <textarea
+                    rows={3}
+                    value={finderPrompt}
+                    onChange={(e) => setFinderPrompt(e.target.value)}
+                    placeholder={
+                      finderCategory === 'People'
+                        ? 'E.g Engineers in New York in software companies with more than 500 employees'
+                        : finderCategory === 'Local'
+                        ? 'E.g Dental clinics and orthodontic practices in Austin, TX with 4+ star rating'
+                        : 'E.g Tech and SaaS YouTube creators with 50k–250k subscribers in North America'
+                    }
+                    className="w-full text-sm text-slate-800 placeholder:text-slate-400 resize-none focus:outline-none pr-2"
+                  />
+                  <div className="flex items-center justify-between pt-2">
+                    <span className="text-[11px] text-slate-400 hidden sm:inline">
+                      Press Find Leads to source verified contacts directly into your table
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isFindingLeads}
+                      onClick={() => {
+                        setIsFindingLeads(true);
+                        setTimeout(() => {
+                          const generated = [
+                            {
+                              id: leads.length + 1,
+                              firstName: 'Elena',
+                              lastName: 'Rostova',
+                              email: 'elena.rostova@brightwave.io',
+                              jobTitle: 'Marketing Director',
+                              company: 'BrightWave Services',
+                              location: 'New York, NY',
+                              website: 'brightwave.io',
+                              status: 'verified',
+                              enriched: true
+                            },
+                            {
+                              id: leads.length + 2,
+                              firstName: 'Devon',
+                              lastName: 'Brooks',
+                              email: 'dbrooks@northstarconsumer.com',
+                              jobTitle: 'VP of Brand Growth',
+                              company: 'Northstar Consumer',
+                              location: 'Chicago, IL',
+                              website: 'northstarconsumer.com',
+                              status: 'verified',
+                              enriched: true
+                            }
+                          ];
+                          setLeads((prev) => [...prev, ...generated]);
+                          setIsFindingLeads(false);
+                          setShowAddLeadModal(false);
+                          setFinderPrompt('');
+                          triggerToast(
+                            `Added ${generated.length} matching leads from ${finderCategory} database`,
+                            'success'
+                          );
+                        }, 800);
+                      }}
+                      className="ml-auto inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-sm font-semibold shadow-xs transition-all cursor-pointer disabled:opacity-60"
+                    >
+                      <Search className="w-4 h-4" />
+                      <span>{isFindingLeads ? 'Searching...' : 'Find Leads'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* START FROM · Suggestions Section */}
+                <div className="flex flex-col gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs">
+                      <span className="font-bold tracking-wider uppercase text-slate-600">
+                        START FROM
+                      </span>
+                      <span className="text-slate-400 mx-1.5">·</span>
+                      <span className="text-slate-500">
+                        Suggestions based on abc.com
+                      </span>
+                    </div>
+
+                    {/* For You / Searches / Lead lists Tabs */}
+                    <div className="inline-flex items-center bg-slate-100/90 p-1 rounded-xl border border-slate-200/60">
+                      {['For You', 'Searches', 'Lead lists'].map((tab) => (
+                        <button
+                          key={tab}
+                          type="button"
+                          onClick={() => setSuggestionTab(tab)}
+                          className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                            suggestionTab === tab
+                              ? 'bg-white text-slate-900 shadow-2xs'
+                              : 'text-slate-500 hover:text-slate-800'
+                          }`}
+                        >
+                          {tab}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Suggestion Card */}
+                  <div
+                    onClick={() =>
+                      setFinderPrompt(
+                        'Marketing Directors at US Consumer Services Companies with 50-500 employees'
+                      )
+                    }
+                    className="group flex items-center justify-between gap-4 p-4 bg-white border border-slate-200/90 hover:border-blue-300 hover:bg-blue-50/20 rounded-2xl transition-all cursor-pointer"
+                  >
+                    <div className="flex items-start gap-3.5 min-w-0">
+                      <div className="mt-0.5 text-blue-600 shrink-0">
+                        <Sparkles className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-900 truncate group-hover:text-blue-700 transition-colors">
+                          {suggestionTab === 'For You' &&
+                            'Marketing Directors at US Consumer Services Companies with...'}
+                          {suggestionTab === 'Searches' &&
+                            'SaaS Founders & Heads of Growth in San Francisco & Austin...'}
+                          {suggestionTab === 'Lead lists' &&
+                            'Q4 Enterprise Higher-Ed Decision Makers (Verified)...'}
+                        </p>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          {suggestionTab === 'For You' && 'From your ICP'}
+                          {suggestionTab === 'Searches' && 'Saved search · 2 days ago'}
+                          {suggestionTab === 'Lead lists' && 'Workspace list · Ready to import'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-3 shrink-0">
+                      <span className="text-xs font-semibold text-slate-600 tabular-nums">
+                        {suggestionTab === 'For You'
+                          ? '~492'
+                          : suggestionTab === 'Searches'
+                          ? '~1,240'
+                          : '318'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          triggerToast('Thanks! We will surface more ICP matches like this.');
+                        }}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition-colors"
+                      >
+                        <ThumbsUp className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          triggerToast('Suggestion hidden from recommendations.');
+                        }}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
+                      >
+                        <ThumbsDown className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* View all searches link */}
+                  <div className="text-center pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setSuggestionTab('Searches')}
+                      className="text-xs font-semibold text-blue-600 hover:text-blue-700 hover:underline cursor-pointer"
+                    >
+                      View all searches
+                    </button>
+                  </div>
+                </div>
+
+                {/* OR Divider */}
+                <div className="flex items-center gap-4">
+                  <div className="flex-1 h-px bg-slate-200/80" />
+                  <span className="text-[11px] font-bold tracking-wider uppercase text-slate-400">
+                    OR
+                  </span>
+                  <div className="flex-1 h-px bg-slate-200/80" />
+                </div>
+
+                {/* Bottom 4 Import Action Pills */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setAddLeadMode('csv')}
+                    className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 bg-white border border-slate-200/90 hover:border-slate-300 hover:bg-slate-50 rounded-xl text-xs font-semibold text-slate-800 shadow-2xs transition-all cursor-pointer"
+                  >
+                    <FileText className="w-4 h-4 text-slate-600 shrink-0" />
+                    <span>Upload CSV</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setAddLeadMode('manual')}
+                    className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 bg-white border border-slate-200/90 hover:border-slate-300 hover:bg-slate-50 rounded-xl text-xs font-semibold text-slate-800 shadow-2xs transition-all cursor-pointer"
+                  >
+                    <Mail className="w-4 h-4 text-slate-600 shrink-0" />
+                    <span>Enter Emails Manually</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setAddLeadMode('sheets')}
+                    className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 bg-white border border-slate-200/90 hover:border-slate-300 hover:bg-slate-50 rounded-xl text-xs font-semibold text-slate-800 shadow-2xs transition-all cursor-pointer"
+                  >
+                    {/* Google-style multi-color G badge */}
+                    <span className="w-4 h-4 rounded-full bg-emerald-50 text-emerald-600 font-extrabold text-[11px] flex items-center justify-center border border-emerald-200 shrink-0">
+                      G
+                    </span>
+                    <span>Import From Google Sheets</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFinderCategory('People');
+                      triggerToast('Lead Finder active — enter criteria above');
+                    }}
+                    className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 bg-white border border-slate-200/90 hover:border-slate-300 hover:bg-slate-50 rounded-xl text-xs font-semibold text-slate-800 shadow-2xs transition-all cursor-pointer"
+                  >
+                    <Search className="w-4 h-4 text-slate-600 shrink-0" />
+                    <span>From Lead Finder</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* SUB-MODE: ENTER EMAILS MANUALLY */}
+            {addLeadMode === 'manual' && (
+              <div className="flex flex-col gap-4">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAddLeadMode('finder')}
+                    className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+                  <h3 className="text-lg font-bold text-slate-900">
+                    Enter Emails Manually
+                  </h3>
+                </div>
+                <form onSubmit={handleAddLead} className="flex flex-col gap-3.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Work Email *
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={newLeadEmail}
+                      onChange={(e) => setNewLeadEmail(e.target.value)}
+                      placeholder="name@university.edu"
+                      className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        First Name
+                      </label>
+                      <input
+                        type="text"
+                        value={newLeadFirst}
+                        onChange={(e) => setNewLeadFirst(e.target.value)}
+                        placeholder="Jane"
+                        className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm focus:outline-none focus:border-blue-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Last Name
+                      </label>
+                      <input
+                        type="text"
+                        value={newLeadLast}
+                        onChange={(e) => setNewLeadLast(e.target.value)}
+                        placeholder="Doe"
+                        className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm focus:outline-none focus:border-blue-500"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Company / Institution
+                    </label>
+                    <input
+                      type="text"
+                      value={newLeadCompany}
+                      onChange={(e) => setNewLeadCompany(e.target.value)}
+                      placeholder="Stanford University"
+                      className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2 mt-2">
+                    <button
+                      type="button"
+                      onClick={() => setAddLeadMode('finder')}
+                      className="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100"
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="submit"
+                      className="px-5 py-2 rounded-xl text-sm font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-xs"
+                    >
+                      Add Lead
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {/* SUB-MODE: UPLOAD CSV OR GOOGLE SHEETS */}
+            {(addLeadMode === 'csv' || addLeadMode === 'sheets') && (
+              <div className="flex flex-col gap-4">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAddLeadMode('finder')}
+                    className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+                  <h3 className="text-lg font-bold text-slate-900">
+                    {addLeadMode === 'csv'
+                      ? 'Upload CSV File'
+                      : 'Import From Google Sheets'}
+                  </h3>
+                </div>
+
+                {addLeadMode === 'csv' ? (
+                  <label className="border-2 border-dashed border-slate-300 hover:border-blue-400 rounded-2xl p-10 flex flex-col items-center justify-center text-center cursor-pointer bg-slate-50/50 hover:bg-blue-50/20 transition-all">
+                    <FileText className="w-8 h-8 text-blue-600 mb-2" />
+                    <p className="text-sm font-semibold text-slate-800">
+                      Click to upload a .CSV file or drag & drop
+                    </p>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Columns auto-mapped: Email, First Name, Last Name, Company, Job Title
+                    </p>
+                    <input
+                      type="file"
+                      accept=".csv"
+                      className="hidden"
+                      onChange={() => {
+                        setShowAddLeadModal(false);
+                        setAddLeadMode('finder');
+                        triggerToast('CSV contacts imported and verified!', 'success');
+                      }}
+                    />
+                  </label>
+                ) : (
+                  <div className="flex flex-col gap-3">
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Paste public or shared Google Sheet URL
+                    </label>
+                    <input
+                      type="url"
+                      value={manualEmailsBulk}
+                      onChange={(e) => setManualEmailsBulk(e.target.value)}
+                      placeholder="https://docs.google.com/spreadsheets/d/..."
+                      className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm focus:outline-none focus:border-blue-500"
+                    />
+                    <div className="flex justify-end gap-2 mt-2">
+                      <button
+                        type="button"
+                        onClick={() => setAddLeadMode('finder')}
+                        className="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100"
+                      >
+                        Back
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setManualEmailsBulk('');
+                          setShowAddLeadModal(false);
+                          setAddLeadMode('finder');
+                          triggerToast('Synced leads from Google Sheets', 'success');
+                        }}
+                        className="px-5 py-2 rounded-xl text-sm font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-xs"
+                      >
+                        Import Sheet
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          MODAL: EMAIL PREVIEW WITH MERGED VARIABLES
+         ===================================================================== */}
+      {showPreviewModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full overflow-hidden">
+            <div className="px-6 py-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Mail className="w-4 h-4 text-blue-600" />
+                <span className="text-sm font-semibold text-slate-900">
+                  Live Lead Preview ({leads[0]?.email || 'sample@lead.com'})
+                </span>
+              </div>
+              <button
+                onClick={() => setShowPreviewModal(false)}
+                className="text-xs font-semibold text-slate-500 hover:text-slate-800"
+              >
+                Close
+              </button>
+            </div>
+            <div className="p-6 flex flex-col gap-4">
+              <div className="border-b border-slate-100 pb-3">
+                <span className="text-xs text-slate-400 font-medium">Subject: </span>
+                <span className="text-sm font-semibold text-slate-900">
+                  {previewContent.subject
+                    .replace(/\{\{firstName\}\}/g, leads[0]?.firstName || 'Kelsey')
+                    .replace(/\{\{company\}\}/g, leads[0]?.company || 'Purdue University')}
+                </span>
+              </div>
+              <div className="text-sm text-slate-700 whitespace-pre-wrap leading-relaxed min-h-[160px]">
+                {previewContent.body
+                  .replace(/\{\{firstName\}\}/g, leads[0]?.firstName || 'Kelsey')
+                  .replace(/\{\{company\}\}/g, leads[0]?.company || 'Purdue University')
+                  .replace(/\{\{jobTitle\}\}/g, leads[0]?.jobTitle || 'Director of Research')}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
