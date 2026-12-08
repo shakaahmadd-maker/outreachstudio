@@ -881,6 +881,7 @@ Provide JSON response with fields:
     const host = getSmtpHost();
     const port = getSmtpPort();
     const isSecure = port === 465;
+    console.log(`[SMTP Transport] Configuring transport -> Host: ${host}, Port: ${port}, Secure: ${isSecure}, User: ${email}`);
     return nodemailer.createTransport({
       host,
       port,
