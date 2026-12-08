@@ -533,8 +533,8 @@ async function startServer() {
     const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (_, res) => res.sendFile(path.resolve(__dirname, 'dist', 'index.html')));
+    app.use(express.static(path.resolve(process.cwd(), 'dist')));
+    app.get('*', (_, res) => res.sendFile(path.resolve(process.cwd(), 'dist', 'index.html')));
   }
 
   app.listen(Number(PORT), '0.0.0.0', () => {
