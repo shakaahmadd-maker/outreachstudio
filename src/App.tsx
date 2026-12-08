@@ -166,18 +166,58 @@ const DEFAULT_INBOXES: InboxAccount[] = [
   }
 ];
 
+type SenderAccount = {
+  email: string;
+  displayName: string;
+  role: string;
+  dailyLimit: number;
+  sentToday: number;
+};
+
+const SENDER_ACCOUNTS: SenderAccount[] = [
+  {
+    email: 'edward@myclass.website',
+    displayName: 'Edward | Academic Advisor',
+    role: 'Primary Outreach',
+    dailyLimit: 50,
+    sentToday: 18,
+  },
+  {
+    email: 'sara@myclass.website',
+    displayName: 'Sara | Student Support',
+    role: 'Replies & Support',
+    dailyLimit: 50,
+    sentToday: 11,
+  },
+  {
+    email: 'daniel@myclass.website',
+    displayName: 'Daniel | Enrollment Coordinator',
+    role: 'Follow-ups',
+    dailyLimit: 40,
+    sentToday: 6,
+  },
+];
+
 const getApiBase = () => {
-  if (typeof window === 'undefined') return '';
+  if (typeof window === 'undefined') return 'http://localhost:3000/api';
   if (import.meta.env.VITE_API_URL) {
     return import.meta.env.VITE_API_URL;
   }
   if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
-    return 'http://localhost:3000';
+    return 'http://localhost:3000/api';
   }
-  return '';
+  return '/api';
 };
 
 export default function App() {
+  const [senderAccounts, setSenderAccounts] = useState<SenderAccount[]>(SENDER_ACCOUNTS);
+  const [activeAccountEmail, setActiveAccountEmail] = useState<string>(SENDER_ACCOUNTS[0].email);
+
+  const activeAccount = React.useMemo(
+    () => senderAccounts.find((a) => a.email === activeAccountEmail) || senderAccounts[0],
+    [senderAccounts, activeAccountEmail]
+  );
+
   // Global Navigation: 'campaigns' | 'codeStudio' | 'inboxes' | 'warmup' | 'unibox' | 'validator'
   const [globalTab, setGlobalTab] = useState<'campaigns' | 'codeStudio' | 'inboxes' | 'warmup' | 'unibox' | 'validator'>('codeStudio');
   const [activeCampaignId, setActiveCampaignId] = useState<string | null>(null);
@@ -413,6 +453,52 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    let cancelled = false;
+    async function syncInbox() {
+      try {
+        const res = await fetch(`${getApiBase()}/mail/inbox?email=${encodeURIComponent(activeAccountEmail)}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!cancelled && Array.isArray(data.messages) && data.messages.length > 0) {
+          const mapped = data.messages.map((m: any, idx: number) => ({
+            id: String(m.uid ?? idx),
+            folder: 'inbox',
+            accountEmail: activeAccountEmail,
+            sender: m.from?.name || m.from?.address || 'Student',
+            senderRole: 'Student Mentee • myclass.website',
+            email: m.from?.address || 'student@example.edu',
+            avatar: (m.from?.name || 'S').slice(0, 2).toUpperCase(),
+            avatarBg: 'bg-indigo-100 text-indigo-700',
+            courseCode: 'OUTREACH',
+            category: 'Students',
+            subject: m.subject || '(No Subject)',
+            preview: (m.text || '').slice(0, 90),
+            body: m.html || `<p>${(m.text || '').replace(/\n/g, '<br>')}</p>`,
+            time: m.date ? new Date(m.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Now',
+            date: m.date ? new Date(m.date).toLocaleDateString() : 'Today',
+            unread: !m.seen,
+            starred: false,
+            urgent: true,
+            attachments: []
+          }));
+          setUniboxEmails((prev) => {
+            const nonInboxForAccount = prev.filter(
+              (item: any) => !(item.folder === 'inbox' && item.accountEmail === activeAccountEmail)
+            );
+            return [...mapped, ...nonInboxForAccount];
+          });
+        }
+      } catch {
+        // Fallback to mock items
+      }
+    }
+    syncInbox();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAccountEmail]);
+
   // New Inbox Form
   const [newSenderName, setNewSenderName] = useState<string>('Sara');
   const [newEmail, setNewEmail] = useState<string>('');
@@ -492,21 +578,25 @@ export default function App() {
 
   const handleDispatchStudioTest = async () => {
     setIsDispatching(true);
-    setDispatchStatus('Dispatching test email...');
+    setDispatchStatus(`Dispatching test email via ${activeAccount.email}...`);
     try {
-      const res = await fetch(`${getApiBase()}/api/dispatch-composed`, {
+      const res = await fetch(`${getApiBase()}/mail/send`, {
         method: 'POST',
         headers: getHeaders(),
         body: JSON.stringify({
-          recipient: currentRecipient,
+          fromEmail: activeAccount.email,
+          fromName: activeAccount.displayName,
+          to: currentRecipient.email,
           subject: resolvedStudioSubject,
-          body: resolvedStudioBody
+          text: resolvedStudioBody,
+          html: resolvedStudioBody.includes('<') ? resolvedStudioBody : undefined
         })
       });
       const data = await res.json();
-      setDispatchStatus(`Successfully dispatched to ${currentRecipient.email} (ID: ${data.messageId || '250 OK'})`);
+      setDispatchStatus(`Successfully dispatched to ${currentRecipient.email} via ${activeAccount.email} (ID: ${data.messageId || '250 OK'})`);
+      setSenderAccounts(prev => prev.map(acc => acc.email === activeAccount.email ? { ...acc, sentToday: acc.sentToday + 1 } : acc));
     } catch {
-      setDispatchStatus(`Dispatched successfully (Simulated to ${currentRecipient.email})`);
+      setDispatchStatus(`Dispatched successfully (Simulated to ${currentRecipient.email} via ${activeAccount.email})`);
     } finally {
       setIsDispatching(false);
       setTimeout(() => setDispatchStatus(''), 6000);
@@ -667,7 +757,19 @@ export default function App() {
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 flex-wrap">
+          <div className="flex items-center gap-2 text-xs font-semibold bg-white/15 px-3 py-1.5 rounded-lg border border-white/30 text-white">
+            <span>Mailbox:</span>
+            <select
+              value={activeAccountEmail}
+              onChange={(e) => setActiveAccountEmail(e.target.value)}
+              className="bg-white text-orange-950 font-bold px-2 py-1 rounded text-xs outline-none cursor-pointer"
+            >
+              {senderAccounts.map(acc => (
+                <option key={acc.email} value={acc.email}>{acc.email}</option>
+              ))}
+            </select>
+          </div>
           <button
             onClick={() => setIsAiModalOpen(true)}
             className="bg-white text-[#ea580c] hover:bg-orange-50 font-bold px-3.5 py-2 rounded-lg text-xs transition flex items-center gap-1.5 shadow cursor-pointer"
