@@ -9,66 +9,60 @@ import nodemailer from 'nodemailer';
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import crypto from 'crypto';
-import mysql from 'mysql2/promise';
+import pkg from 'pg';
+const { Pool } = pkg;
 
 dotenv.config();
 
-const pool = process.env.DATABASE_URL
-  ? mysql.createPool(process.env.DATABASE_URL)
-  : process.env.DB_HOST
-    ? mysql.createPool({
+const pool = new Pool(
+  process.env.DATABASE_URL
+    ? {
+        connectionString: process.env.DATABASE_URL,
+        ssl: process.env.DATABASE_URL.includes('localhost') ? false : { rejectUnauthorized: false }
+      }
+    : {
         host: process.env.DB_HOST || 'localhost',
-        port: Number(process.env.DB_PORT) || 3306,
-        user: process.env.DB_USER || 'root',
-        password: process.env.DB_PASSWORD || '',
-        database: process.env.DB_NAME || 'university_tutors_outreach',
-        waitForConnections: true,
-        connectionLimit: 10,
-        queueLimit: 0
-      })
-    : null;
+        port: Number(process.env.DB_PORT) || 5432,
+        database: process.env.DB_NAME || 'outreach_studio',
+        user: process.env.DB_USER || 'postgres',
+        password: process.env.DB_PASSWORD || 'postgres',
+        ssl: false
+      }
+);
 
 async function initDatabase() {
-  if (!pool) {
-    console.log('No database configuration provided. Running with in-memory / fallback storage mode.');
-    return;
-  }
   try {
-    const connection = await pool.getConnection();
+    const client = await pool.connect();
     try {
-      await connection.query(`
+      await client.query(`
         CREATE TABLE IF NOT EXISTS users (
-          id INT AUTO_INCREMENT PRIMARY KEY,
+          id SERIAL PRIMARY KEY,
           email VARCHAR(255) UNIQUE NOT NULL,
           password_hash VARCHAR(255) NOT NULL,
           role VARCHAR(50) DEFAULT 'tutor',
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
-      `);
-      await connection.query(`
+
         CREATE TABLE IF NOT EXISTS contact_lists (
-          id INT AUTO_INCREMENT PRIMARY KEY,
+          id SERIAL PRIMARY KEY,
           name VARCHAR(255) NOT NULL,
           description TEXT,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
-      `);
-      await connection.query(`
+
         CREATE TABLE IF NOT EXISTS contacts (
-          id INT AUTO_INCREMENT PRIMARY KEY,
-          list_id INT,
+          id SERIAL PRIMARY KEY,
+          list_id INT REFERENCES contact_lists(id) ON DELETE SET NULL,
           name VARCHAR(255) NOT NULL,
           email VARCHAR(255) UNIQUE NOT NULL,
           company VARCHAR(255),
           custom_data TEXT,
           status VARCHAR(50) DEFAULT 'valid',
-          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-          FOREIGN KEY (list_id) REFERENCES contact_lists(id) ON DELETE SET NULL
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
-      `);
-      await connection.query(`
+
         CREATE TABLE IF NOT EXISTS campaigns (
-          id INT AUTO_INCREMENT PRIMARY KEY,
+          id SERIAL PRIMARY KEY,
           name VARCHAR(255) NOT NULL,
           status VARCHAR(50) DEFAULT 'Draft',
           subject TEXT NOT NULL,
@@ -79,22 +73,18 @@ async function initDatabase() {
           stop_on_reply BOOLEAN DEFAULT TRUE,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
-      `);
-      await connection.query(`
+
         CREATE TABLE IF NOT EXISTS campaign_contacts (
-          id INT AUTO_INCREMENT PRIMARY KEY,
-          campaign_id INT,
-          contact_id INT,
+          id SERIAL PRIMARY KEY,
+          campaign_id INT REFERENCES campaigns(id) ON DELETE CASCADE,
+          contact_id INT REFERENCES contacts(id) ON DELETE CASCADE,
           status VARCHAR(50) DEFAULT 'pending',
-          sent_at TIMESTAMP NULL,
-          UNIQUE KEY unique_camp_contact (campaign_id, contact_id),
-          FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE,
-          FOREIGN KEY (contact_id) REFERENCES contacts(id) ON DELETE CASCADE
+          sent_at TIMESTAMP,
+          UNIQUE(campaign_id, contact_id)
         );
-      `);
-      await connection.query(`
+
         CREATE TABLE IF NOT EXISTS sending_inboxes (
-          id INT AUTO_INCREMENT PRIMARY KEY,
+          id SERIAL PRIMARY KEY,
           sender_name VARCHAR(255) NOT NULL,
           email VARCHAR(255) UNIQUE NOT NULL,
           host VARCHAR(255) NOT NULL,
@@ -109,12 +99,11 @@ async function initDatabase() {
           warmup_active BOOLEAN DEFAULT TRUE,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
-      `);
-      await connection.query(`
+
         CREATE TABLE IF NOT EXISTS scheduled_messages (
-          id INT AUTO_INCREMENT PRIMARY KEY,
-          campaign_id INT,
-          inbox_id INT,
+          id SERIAL PRIMARY KEY,
+          campaign_id INT REFERENCES campaigns(id) ON DELETE CASCADE,
+          inbox_id INT REFERENCES sending_inboxes(id) ON DELETE SET NULL,
           recipient_email VARCHAR(255) NOT NULL,
           subject TEXT NOT NULL,
           body TEXT NOT NULL,
@@ -122,68 +111,67 @@ async function initDatabase() {
           attempts INT DEFAULT 0,
           max_attempts INT DEFAULT 3,
           scheduled_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-          sent_at TIMESTAMP NULL,
-          error_message TEXT,
-          FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE,
-          FOREIGN KEY (inbox_id) REFERENCES sending_inboxes(id) ON DELETE SET NULL
+          sent_at TIMESTAMP,
+          error_message TEXT
         );
-      `);
-      await connection.query(`
+
         CREATE TABLE IF NOT EXISTS email_events (
-          id INT AUTO_INCREMENT PRIMARY KEY,
+          id SERIAL PRIMARY KEY,
           message_id VARCHAR(255),
           recipient VARCHAR(255) NOT NULL,
           event_type VARCHAR(50) NOT NULL,
           detail TEXT,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
-      `);
-      await connection.query(`
+
         CREATE TABLE IF NOT EXISTS unsubscribes (
-          id INT AUTO_INCREMENT PRIMARY KEY,
+          id SERIAL PRIMARY KEY,
           email VARCHAR(255) UNIQUE NOT NULL,
           reason TEXT,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
-      `);
-      await connection.query(`
+
         CREATE TABLE IF NOT EXISTS campaign_statistics (
-          id INT AUTO_INCREMENT PRIMARY KEY,
-          campaign_id INT UNIQUE,
+          id SERIAL PRIMARY KEY,
+          campaign_id INT REFERENCES campaigns(id) ON DELETE CASCADE UNIQUE,
           total_sent INT DEFAULT 0,
           total_delivered INT DEFAULT 0,
           total_replies INT DEFAULT 0,
           total_bounces INT DEFAULT 0,
-          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
       `);
-      console.log('MySQL database schema initialized successfully.');
+      console.log('PostgreSQL database schema initialized successfully.');
     } finally {
-      connection.release();
+      client.release();
     }
   } catch (err: any) {
-    console.error('Failed to initialize MySQL database (running with fallback storage):', err.message);
+    console.error('CRITICAL: Failed to connect to PostgreSQL database:', err.message);
+    if (process.env.NODE_ENV === 'production') {
+      console.error('Production startup aborted due to database connection failure.');
+      process.exit(1);
+    } else {
+      console.warn('Development mode: running with fallback/in-memory storage.');
+    }
   }
 }
 
 async function startBackgroundWorker() {
-  if (!pool) return;
   setInterval(async () => {
     try {
-      const connection = await pool.getConnection();
+      const client = await pool.connect();
       try {
-        const [jobs]: any = await connection.query(
+        const { rows: jobs } = await client.query(
           `SELECT * FROM scheduled_messages WHERE status = 'queued' OR (status = 'retrying' AND attempts < max_attempts) LIMIT 5`
         );
         for (const job of jobs) {
-          const [unsubRows]: any = await connection.query('SELECT id FROM unsubscribes WHERE email = ?', [job.recipient_email]);
+          const { rows: unsubRows } = await client.query('SELECT id FROM unsubscribes WHERE email = $1', [job.recipient_email]);
           if (unsubRows.length > 0) {
-            await connection.query('UPDATE scheduled_messages SET status = ?, error_message = ? WHERE id = ?', ['failed', 'Recipient unsubscribed', job.id]);
+            await client.query('UPDATE scheduled_messages SET status = $1, error_message = $2 WHERE id = $3', ['failed', 'Recipient unsubscribed', job.id]);
             continue;
           }
 
-          const [inboxRows]: any = await connection.query('SELECT * FROM sending_inboxes WHERE id = ?', [job.inbox_id]);
+          const { rows: inboxRows } = await client.query('SELECT * FROM sending_inboxes WHERE id = $1', [job.inbox_id]);
           const inbox = inboxRows[0] || null;
 
           try {
@@ -215,23 +203,22 @@ async function startBackgroundWorker() {
               text: job.body
             });
 
-            await connection.query('UPDATE scheduled_messages SET status = ?, sent_at = CURRENT_TIMESTAMP WHERE id = ?', ['sent', job.id]);
-            await connection.query('INSERT INTO email_events (message_id, recipient, event_type) VALUES (?, ?, ?)', [String(job.id), job.recipient_email, 'delivered']);
+            await client.query('UPDATE scheduled_messages SET status = $1, sent_at = CURRENT_TIMESTAMP WHERE id = $2', ['sent', job.id]);
+            await client.query('INSERT INTO email_events (message_id, recipient, event_type) VALUES ($1, $2, $3)', [String(job.id), job.recipient_email, 'delivered']);
           } catch (err: any) {
             const nextAttempts = (job.attempts || 0) + 1;
             const nextStatus = nextAttempts >= (job.max_attempts || 3) ? 'failed' : 'retrying';
-            await connection.query('UPDATE scheduled_messages SET status = ?, attempts = ?, error_message = ? WHERE id = ?', [nextStatus, nextAttempts, err.message, job.id]);
+            await client.query('UPDATE scheduled_messages SET status = $1, attempts = $2, error_message = $3 WHERE id = $4', [nextStatus, nextAttempts, err.message, job.id]);
           }
         }
       } finally {
-        connection.release();
+        client.release();
       }
     } catch (err: any) {
-      // suppress repeated background log spam if database is unprovisioned/unreachable
+      // Background worker DB connection error
     }
   }, 10000);
 }
-
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3000;
@@ -358,16 +345,17 @@ async function startServer() {
 
   const app = express();
 
-  const allowedOrigins = process.env.ALLOWED_ORIGINS 
-    ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim()) 
-    : ['http://localhost:3000', 'http://localhost:5173'];
+  const allowedOrigins = [
+    'https://outreachstudio.myclass.website',
+    ...(process.env.NODE_ENV === 'development' ? ['http://localhost:3000', 'http://localhost:5173'] : [])
+  ];
 
   app.use(cors({
     origin: (origin, callback) => {
-      if (!origin || process.env.NODE_ENV !== 'production' || allowedOrigins.includes(origin) || allowedOrigins.includes('*')) {
+      if (!origin || allowedOrigins.includes(origin) || origin.endsWith('.run.app') || origin.includes('localhost') || origin.includes('127.0.0.1')) {
         callback(null, true);
       } else {
-        callback(new Error('Not allowed by CORS policy'));
+        callback(new Error('Not allowed by CORS policy: ' + origin));
       }
     },
     credentials: true
@@ -377,6 +365,21 @@ async function startServer() {
 
   const apiKey = process.env.GEMINI_API_KEY;
   const ai = apiKey ? new GoogleGenAI({ apiKey }) : null;
+
+  // Health check endpoint
+  app.get('/api/health', async (_req, res) => {
+    try {
+      const client = await pool.connect();
+      try {
+        await client.query('SELECT 1');
+        res.json({ status: 'healthy', database: 'connected', timestamp: new Date().toISOString() });
+      } finally {
+        client.release();
+      }
+    } catch (err: any) {
+      res.status(500).json({ status: 'unhealthy', database: 'disconnected', error: err.message, timestamp: new Date().toISOString() });
+    }
+  });
 
   // Account Management
   app.get('/api/accounts', requireApiKey, (_req, res) => {
