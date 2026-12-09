@@ -411,6 +411,9 @@ async function startServer() {
         user: email,
         pass,
       },
+      tls: {
+        rejectUnauthorized: false,
+      },
     });
   };
 
@@ -424,6 +427,9 @@ async function startServer() {
         auth: {
           user: email,
           pass: getMailPassword(email),
+        },
+        tls: {
+          rejectUnauthorized: false,
         },
         logger: false,
       });
