@@ -73,6 +73,7 @@ import {
   Tooltip,
   ResponsiveContainer
 } from 'recharts';
+import { EmailWarmupView } from './components/EmailWarmupView';
 
 export interface Recipient {
   id: string;
@@ -284,6 +285,8 @@ export default function App() {
     leadStatuses: {},
     logs: []
   });
+  const [campaignDiagnostics, setCampaignDiagnostics] = useState<any | null>(null);
+  const [isCheckingCampaignDiagnostics, setIsCheckingCampaignDiagnostics] = useState(false);
   const [saveState, setSaveState] = useState('Saved just now');
   const [toast, setToast] = useState<{ message: string; type: string } | null>(null);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
@@ -1228,6 +1231,32 @@ export default function App() {
     await launchCampaignNow(false);
   };
 
+  const handleRunCampaignDiagnostics = async () => {
+    setIsCheckingCampaignDiagnostics(true);
+    try {
+      const res = await fetch('/api/campaigns/diagnostics', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ senderEmails: campaignSettings.senderEmails })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Diagnostics failed');
+      }
+      setCampaignDiagnostics(data);
+      triggerToast(
+        data.issues?.length > 0
+          ? `Found ${data.issues.length} delivery issue(s) — see diagnostics below.`
+          : 'All SMTP, credentials, and DNS checks passed!',
+        data.issues?.length > 0 ? 'warning' : 'success'
+      );
+    } catch (err: any) {
+      triggerToast(`Delivery check failed: ${err.message}`, 'error');
+    } finally {
+      setIsCheckingCampaignDiagnostics(false);
+    }
+  };
+
   return (
     <div className="h-screen w-screen overflow-hidden bg-[#F8FAFC] text-slate-900 font-sans flex select-none">
       {/* TOAST NOTIFICATION */}
@@ -1600,35 +1629,53 @@ export default function App() {
             <div className="max-w-[1440px] w-full mx-auto flex flex-col gap-5">
               {/* Live Campaign Dispatch Status Banner */}
               {campaignRunStatus.exists && (
-                <div className={`rounded-2xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
+                <div className={`rounded-2xl border px-4 py-3 flex flex-col gap-2 text-xs ${
                   campaignStatus === 'Active'
                     ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                     : campaignRunStatus.failed > 0 && campaignRunStatus.sent === 0
                     ? 'bg-rose-50 border-rose-200 text-rose-900'
                     : 'bg-blue-50 border-blue-200 text-blue-900'
                 }`}>
-                  <div className="flex items-center gap-2.5 font-semibold">
-                    <span className={`w-2.5 h-2.5 rounded-full ${campaignStatus === 'Active' ? 'bg-emerald-500 animate-pulse' : campaignRunStatus.failed > 0 && campaignRunStatus.sent === 0 ? 'bg-rose-500' : 'bg-blue-500'}`} />
-                    <span>
-                      Campaign {campaignStatus}: {campaignRunStatus.sent} Sent · {campaignRunStatus.failed} Failed · {campaignRunStatus.pending} Pending (of {campaignRunStatus.total} queued)
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {campaignRunStatus.failed > 0 && campaignStatus !== 'Active' && (
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 font-semibold">
+                      <span className={`w-2.5 h-2.5 rounded-full ${campaignStatus === 'Active' ? 'bg-emerald-500 animate-pulse' : campaignRunStatus.failed > 0 && campaignRunStatus.sent === 0 ? 'bg-rose-500' : 'bg-blue-500'}`} />
+                      <span>
+                        Campaign {campaignStatus}: {campaignRunStatus.sent} Sent · {campaignRunStatus.failed} Failed · {campaignRunStatus.pending} Pending (of {campaignRunStatus.total} queued)
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {campaignRunStatus.failed > 0 && (
+                        <button
+                          onClick={() => {
+                            setActiveTab('analytics');
+                            handleRunCampaignDiagnostics();
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700 cursor-pointer"
+                        >
+                          Diagnose Why Failed
+                        </button>
+                      )}
+                      {campaignRunStatus.failed > 0 && campaignStatus !== 'Active' && (
+                        <button
+                          onClick={() => launchCampaignNow(true)}
+                          className="px-3 py-1.5 rounded-lg bg-white border border-rose-300 text-rose-700 font-semibold hover:bg-rose-50 cursor-pointer"
+                        >
+                          Retry Failed ({campaignRunStatus.failed})
+                        </button>
+                      )}
                       <button
-                        onClick={() => launchCampaignNow(true)}
-                        className="px-3 py-1.5 rounded-lg bg-white border border-rose-300 text-rose-700 font-semibold hover:bg-rose-50 cursor-pointer"
+                        onClick={() => setActiveTab('analytics')}
+                        className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-800 font-semibold hover:bg-slate-50 cursor-pointer"
                       >
-                        Retry Failed ({campaignRunStatus.failed})
+                        View Live Log
                       </button>
-                    )}
-                    <button
-                      onClick={() => setActiveTab('analytics')}
-                      className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-800 font-semibold hover:bg-slate-50 cursor-pointer"
-                    >
-                      View Live Log
-                    </button>
+                    </div>
                   </div>
+                  {campaignRunStatus.failed > 0 && campaignRunStatus.logs.find((l: any) => l.status === 'failed' && l.error) && (
+                    <div className="text-[11px] font-mono bg-white/80 border border-rose-200 text-rose-800 rounded-lg px-3 py-1.5">
+                      Latest error: {campaignRunStatus.logs.find((l: any) => l.status === 'failed' && l.error)?.error}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2329,7 +2376,15 @@ export default function App() {
                       <h3 className="text-base font-bold text-slate-900">Live Campaign Performance &amp; Dispatch Log</h3>
                       <p className="text-xs text-slate-500">Real-time SMTP delivery metrics and per-recipient status for {campaignTitle}.</p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        onClick={handleRunCampaignDiagnostics}
+                        disabled={isCheckingCampaignDiagnostics}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        <Stethoscope className={`w-3.5 h-3.5 ${isCheckingCampaignDiagnostics ? 'animate-spin' : ''}`} />
+                        {isCheckingCampaignDiagnostics ? 'Checking SMTP & DNS...' : 'Run Delivery Check'}
+                      </button>
                       {campaignRunStatus.failed > 0 && campaignStatus !== 'Active' && (
                         <button
                           onClick={() => launchCampaignNow(true)}
@@ -2353,6 +2408,99 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* Live Delivery Troubleshooter Panel */}
+                  <div className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col gap-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                          <Stethoscope className="w-4 h-4 text-blue-600" />
+                          SMTP &amp; Delivery Troubleshooter
+                        </h4>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Tests live port 465 connectivity, SMTP authentication for your selected sender inboxes, and MX/SPF/DMARC/DKIM DNS alignment.
+                        </p>
+                      </div>
+                      {!campaignDiagnostics && (
+                        <button
+                          onClick={handleRunCampaignDiagnostics}
+                          disabled={isCheckingCampaignDiagnostics}
+                          className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          {isCheckingCampaignDiagnostics ? 'Testing...' : 'Diagnose Now'}
+                        </button>
+                      )}
+                    </div>
+
+                    {campaignDiagnostics && (
+                      <div className="flex flex-col gap-3 text-xs">
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                          <div className="border border-slate-200 rounded-xl p-3 bg-slate-50">
+                            <div className="text-slate-500 font-medium">SMTP Server</div>
+                            <div className="font-mono font-bold text-slate-900 mt-0.5">
+                              {campaignDiagnostics.transport.host}:{campaignDiagnostics.transport.smtpPort}
+                            </div>
+                            <div className={`mt-1 font-semibold ${campaignDiagnostics.transport.smtpPortProbe.open ? 'text-emerald-700' : 'text-rose-600'}`}>
+                              {campaignDiagnostics.transport.smtpPortProbe.open
+                                ? `Port Open (${campaignDiagnostics.transport.smtpPortProbe.latencyMs}ms · SSL)`
+                                : campaignDiagnostics.transport.smtpPortProbe.error}
+                            </div>
+                          </div>
+
+                          <div className="border border-slate-200 rounded-xl p-3 bg-slate-50">
+                            <div className="text-slate-500 font-medium">IMAP Server (Sent Copy)</div>
+                            <div className="font-mono font-bold text-slate-900 mt-0.5">
+                              {campaignDiagnostics.transport.host}:{campaignDiagnostics.transport.imapPort}
+                            </div>
+                            <div className={`mt-1 font-semibold ${campaignDiagnostics.transport.imapPortProbe.open ? 'text-emerald-700' : 'text-rose-600'}`}>
+                              {campaignDiagnostics.transport.imapPortProbe.open
+                                ? `Port Open (${campaignDiagnostics.transport.imapPortProbe.latencyMs}ms · SSL)`
+                                : campaignDiagnostics.transport.imapPortProbe.error}
+                            </div>
+                          </div>
+
+                          <div className="border border-slate-200 rounded-xl p-3 bg-slate-50">
+                            <div className="text-slate-500 font-medium">Domain Auth ({campaignDiagnostics.dnsAudit?.domain})</div>
+                            <div className="font-bold text-slate-900 mt-0.5 tabular-nums">
+                              Score: {campaignDiagnostics.dnsAudit?.score ?? 0} / 100
+                            </div>
+                            <div className="mt-1 text-slate-600">
+                              MX: <strong>{campaignDiagnostics.dnsAudit?.mx?.status}</strong> · SPF: <strong>{campaignDiagnostics.dnsAudit?.spf?.status}</strong> · DMARC: <strong>{campaignDiagnostics.dnsAudit?.dmarc?.status}</strong> · DKIM: <strong>{campaignDiagnostics.dnsAudit?.dkim?.status}</strong>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="border border-slate-200 rounded-xl overflow-hidden">
+                          <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 font-semibold text-slate-700">
+                            Sender Inbox SMTP Authentication Test
+                          </div>
+                          <div className="divide-y divide-slate-100">
+                            {(campaignDiagnostics.senderChecks || []).map((sc: any) => (
+                              <div key={sc.email} className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-mono font-semibold text-slate-900">{sc.email}</span>
+                                {sc.smtpAuthOk ? (
+                                  <span className="text-emerald-700 font-semibold">Authenticated OK ({sc.detail})</span>
+                                ) : (
+                                  <span className="text-rose-600 font-medium">{sc.error}</span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+
+                        {campaignDiagnostics.issues?.length > 0 && (
+                          <div className="border border-amber-200 bg-amber-50 rounded-xl p-3.5 text-amber-950">
+                            <div className="font-bold mb-1.5">Detected Delivery Issues ({campaignDiagnostics.issues.length})</div>
+                            <ul className="list-disc pl-4 space-y-1">
+                              {campaignDiagnostics.issues.map((issue: string, i: number) => (
+                                <li key={i}>{issue}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
                   <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
                     {[
                       { label: 'Total Leads', value: String(leads.length), color: 'text-slate-900' },
@@ -2371,7 +2519,7 @@ export default function App() {
                     ].map((kpi, idx) => (
                       <div key={idx} className="bg-white border border-slate-200 rounded-2xl p-4 shadow-2xs flex flex-col justify-between">
                         <span className="text-xs font-medium text-slate-500">{kpi.label}</span>
-                        <span className={`text-2xl font-bold mt-2 ${kpi.color}`}>{kpi.value}</span>
+                        <span className={`text-2xl font-bold mt-2 tabular-nums ${kpi.color}`}>{kpi.value}</span>
                       </div>
                     ))}
                   </div>
@@ -2401,35 +2549,32 @@ export default function App() {
                               <th className="py-3 px-4">Sender Inbox</th>
                               <th className="py-3 px-4">Step / Variant</th>
                               <th className="py-3 px-4">Subject</th>
-                              <th className="py-3 px-4">Status / Details</th>
+                              <th className="py-3 px-4">Status / SMTP Receipt</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
                             {campaignRunStatus.logs.map((log: any) => (
                               <tr key={log.id} className="hover:bg-slate-50">
-                                <td className="py-3 px-4 text-slate-500 whitespace-nowrap">
+                                <td className="py-3 px-4 text-slate-500 whitespace-nowrap tabular-nums">
                                   {new Date(log.timestamp).toLocaleTimeString()}
                                 </td>
-                                <td className="py-3 px-4 font-semibold text-slate-900">{log.leadEmail}</td>
-                                <td className="py-3 px-4 text-slate-600">{log.senderEmail}</td>
+                                <td className="py-3 px-4 font-semibold text-slate-900 font-mono">{log.leadEmail}</td>
+                                <td className="py-3 px-4 text-slate-600 font-mono">{log.senderEmail}</td>
                                 <td className="py-3 px-4 text-slate-600">Step {log.stepNumber} · {log.variantLabel}</td>
                                 <td className="py-3 px-4 text-slate-700 max-w-xs truncate">{log.subject}</td>
                                 <td className="py-3 px-4">
                                   {log.status === 'sent' ? (
-                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-bold">
-                                      Sent
-                                    </span>
+                                    <div className="flex flex-col gap-0.5">
+                                      <span className="text-emerald-700 font-bold">Sent</span>
+                                      {log.smtpResponse && <span className="text-[11px] font-mono text-slate-500">{log.smtpResponse}</span>}
+                                    </div>
                                   ) : log.status === 'failed' ? (
                                     <div className="flex flex-col gap-0.5">
-                                      <span className="inline-flex w-fit items-center gap-1 px-2 py-0.5 rounded bg-rose-50 text-rose-700 font-bold">
-                                        Failed
-                                      </span>
-                                      {log.error && <span className="text-[11px] text-rose-600">{log.error}</span>}
+                                      <span className="text-rose-700 font-bold">Failed</span>
+                                      {log.error && <span className="text-[11px] font-mono text-rose-600">{log.error}</span>}
                                     </div>
                                   ) : (
-                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 text-amber-700 font-bold">
-                                      Skipped
-                                    </span>
+                                    <span className="text-amber-700 font-bold">Skipped</span>
                                   )}
                                 </td>
                               </tr>
@@ -2818,13 +2963,7 @@ export default function App() {
           {/* ROUTE: /email-warmup */}
           {/* ======================================================== */}
           {currentPath === '/email-warmup' && (
-            <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-6">
-              <h3 className="text-lg font-bold text-slate-900">/email-warmup Page</h3>
-              <p className="text-xs text-slate-500">Automatically exchange warming messages between your connected inboxes to ensure 99%+ deliverability.</p>
-              <button onClick={() => triggerToast('Warmup batch executed successfully!', 'success')} className="bg-blue-600 text-white font-bold px-5 py-2.5 rounded-xl text-xs w-fit cursor-pointer">
-                🔥 Run Warmup Batch Now
-              </button>
-            </div>
+            <EmailWarmupView triggerToast={triggerToast} />
           )}
 
           {/* ======================================================== */}
