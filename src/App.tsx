@@ -325,6 +325,55 @@ export default function App() {
   // Code Composer state
   const [studioSubject, setStudioSubject] = useState<string>(TEMPLATE_PRESETS[0].subject);
   const [studioCodeBody, setStudioCodeBody] = useState<string>(TEMPLATE_PRESETS[0].body);
+  const [templates, setTemplates] = useState<any[]>([
+    { id: 't-1', name: 'HTML Dean & Student Outreach Template', subject: TEMPLATE_PRESETS[0].subject, body: TEMPLATE_PRESETS[0].body },
+    { id: 't-2', name: 'Quick Follow-Up Template', subject: 'Following up regarding {{company}}', body: '<p>Hi {{firstName}},<br><br>Just bubbling this up. Any thoughts?<br><br>Best,<br>Alex</p>' }
+  ]);
+  const [activeTemplateId, setActiveTemplateId] = useState<string>('t-1');
+  const [previewMode, setPreviewMode] = useState<'desktop' | 'mobile'>('desktop');
+
+  const handleSelectTemplate = (tId: string) => {
+    setActiveTemplateId(tId);
+    const found = templates.find(t => t.id === tId);
+    if (found) {
+      setStudioSubject(found.subject);
+      setStudioCodeBody(found.body);
+    }
+  };
+
+  const handleCreateTemplate = () => {
+    const name = prompt('Enter new template name:', 'Custom Outreach Template #' + (templates.length + 1));
+    if (!name) return;
+    const newT = {
+      id: 't-' + Date.now(),
+      name: name.trim(),
+      subject: 'Hello {{firstName}} from Outreach Studio',
+      body: '<p>Hi {{firstName}},<br><br>Custom template body here.<br><br>Best,<br>Alex</p>'
+    };
+    setTemplates(prev => [...prev, newT]);
+    setActiveTemplateId(newT.id);
+    setStudioSubject(newT.subject);
+    setStudioCodeBody(newT.body);
+    triggerToast('New template created successfully!', 'success');
+  };
+
+  const handleDeleteTemplate = (tId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (templates.length <= 1) {
+      triggerToast('You must keep at least one template.', 'error');
+      return;
+    }
+    const updated = templates.filter(t => t.id !== tId);
+    setTemplates(updated);
+    if (activeTemplateId === tId) {
+      handleSelectTemplate(updated[0].id);
+    }
+    triggerToast('Template deleted successfully', 'success');
+  };
+
+  useEffect(() => {
+    setTemplates(prev => prev.map(t => t.id === activeTemplateId ? { ...t, subject: studioSubject, body: studioCodeBody } : t));
+  }, [studioSubject, studioCodeBody]);
   const [selectedRecipientId, setSelectedRecipientId] = useState<string>('1');
   const [reviewResult, setReviewResult] = useState<any | null>(null);
   const [isReviewing, setIsReviewing] = useState<boolean>(false);
@@ -332,23 +381,83 @@ export default function App() {
   const [isDispatching, setIsDispatching] = useState<boolean>(false);
 
   // Unibox state
-  const [uniboxEmails, setUniboxEmails] = useState<any[]>([
-    {
-      id: 'msg-1',
-      sender: 'Hannah Brooks',
-      senderRole: 'Student Mentee • Full Sail University',
-      email: 'hannah.brooks@fullsail.edu',
-      avatar: 'HB',
-      courseCode: 'MATH-10',
-      subject: 'Re: Spring Term Course Guidance & Syllabus',
-      body: '<p>Hi Edward,</p><p>Thanks for reaching out! Could you share the schedule details and next steps for the upcoming term?</p><p>Best,<br>Hannah Brooks</p>',
-      time: '02:48 PM',
-      date: 'Today, Dec 8, 2026',
-      unread: true
+  const [uniboxFolder, setUniboxFolder] = useState<'inbox' | 'sent' | 'all'>('inbox');
+  const [uniboxAccount, setUniboxAccount] = useState<string>('All Mailboxes');
+  const [uniboxMessages, setUniboxMessages] = useState<any[]>([]);
+  const [selectedUniboxMsg, setSelectedUniboxMsg] = useState<any>(null);
+  const [isSyncingUnibox, setIsSyncingUnibox] = useState<boolean>(false);
+  const [replyText, setReplyText] = useState<string>('');
+
+  const fetchUniboxMessages = async () => {
+    try {
+      const res = await fetch(`/api/unibox/messages?folder=${uniboxFolder}&account=${encodeURIComponent(uniboxAccount)}`);
+      const data = await res.json();
+      if (data.messages) {
+        setUniboxMessages(data.messages);
+        if (data.messages.length > 0 && (!selectedUniboxMsg || !data.messages.some((m: any) => m.id === selectedUniboxMsg.id))) {
+          setSelectedUniboxMsg(data.messages[0]);
+        } else if (data.messages.length === 0) {
+          setSelectedUniboxMsg(null);
+        }
+      }
+    } catch (err) {
+      console.error('Failed fetching unibox messages', err);
     }
-  ]);
-  const [selectedUniboxEmailId, setSelectedUniboxEmailId] = useState<any>('msg-1');
-  const [uniboxQuickReply, setUniboxQuickReply] = useState<string>('');
+  };
+
+  useEffect(() => {
+    if (currentPath === '/unibox') {
+      fetchUniboxMessages();
+    }
+  }, [currentPath, uniboxFolder, uniboxAccount]);
+
+  const handleSyncUnibox = async () => {
+    setIsSyncingUnibox(true);
+    try {
+      const res = await fetch('/api/unibox/sync', { method: 'POST' });
+      const data = await res.json();
+      if (data.success) {
+        triggerToast('Unibox synced successfully from IMAP mailboxes!', 'success');
+        fetchUniboxMessages();
+      } else {
+        triggerToast(`Sync failed: ${data.error || 'Unknown error'}`, 'error');
+      }
+    } catch (err: any) {
+      triggerToast(`Sync error: ${err.message}`, 'error');
+    } finally {
+      setIsSyncingUnibox(false);
+    }
+  };
+
+  const handleSendReply = async () => {
+    if (!replyText.trim() || !selectedUniboxMsg) return;
+    const recipient = selectedUniboxMsg.direction === 'inbound' ? selectedUniboxMsg.sender_email : selectedUniboxMsg.recipient_email;
+    const sender = selectedUniboxMsg.account_email || 'edward@myclass.website';
+    const subj = `Re: ${selectedUniboxMsg.subject || 'Conversation'}`;
+
+    try {
+      const res = await fetch('/api/unibox/reply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          senderEmail: sender,
+          recipientEmail: recipient,
+          subject: subj,
+          body: `<p>${replyText.replace(/\n/g, '<br/>')}</p>`
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        triggerToast('Reply sent and logged in Unibox Sent!', 'success');
+        setReplyText('');
+        fetchUniboxMessages();
+      } else {
+        triggerToast(`Failed to send reply: ${data.error}`, 'error');
+      }
+    } catch (err: any) {
+      triggerToast(`Reply error: ${err.message}`, 'error');
+    }
+  };
 
   // Unibox layout states
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -1225,20 +1334,54 @@ export default function App() {
           {currentPath === '/code-composer' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               <div className="lg:col-span-6 bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-5">
-                <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                  <Code className="w-5 h-5 text-blue-600" /> /code-composer Page
-                </h3>
+                <div className="flex items-center justify-between gap-4">
+                  <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                    <Code className="w-5 h-5 text-blue-600" /> Code Composer
+                  </h3>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={activeTemplateId}
+                      onChange={(e) => handleSelectTemplate(e.target.value)}
+                      className="text-xs border border-slate-200 rounded-xl px-3 py-1.5 bg-white font-medium text-slate-700 outline-none"
+                    >
+                      {templates.map(t => (
+                        <option key={t.id} value={t.id}>{t.name}</option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleCreateTemplate}
+                      className="bg-blue-50 hover:bg-blue-100 text-blue-600 font-bold px-3 py-1.5 rounded-xl text-xs flex items-center gap-1 cursor-pointer transition"
+                      title="Create new template"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> New Template
+                    </button>
+                    {templates.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={(e) => handleDeleteTemplate(activeTemplateId, e)}
+                        className="text-red-500 hover:text-red-700 p-1.5 rounded-xl text-xs cursor-pointer"
+                        title="Delete current template"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
                 <input
                   type="text"
                   value={studioSubject}
                   onChange={(e) => setStudioSubject(e.target.value)}
-                  className="w-full border border-slate-200 rounded-xl p-3 text-xs outline-none font-semibold"
+                  placeholder="Subject line with merge tags or spintax"
+                  className="w-full border border-slate-200 rounded-xl p-3 text-xs outline-none font-semibold text-slate-800"
                 />
                 <textarea
                   rows={12}
                   value={studioCodeBody}
                   onChange={(e) => setStudioCodeBody(e.target.value)}
-                  className="w-full border border-slate-200 rounded-xl p-3 text-xs font-mono outline-none"
+                  placeholder="HTML email body..."
+                  className="w-full border border-slate-200 rounded-xl p-3 text-xs font-mono outline-none text-slate-800"
                 />
                 <div className="flex items-center gap-3">
                   <button
@@ -1274,21 +1417,7 @@ export default function App() {
                         const data = await res.json();
                         if (res.ok && data.success) {
                           console.log(`[Frontend] Test email request status: success (${res.status})`);
-                          const newMsg = {
-                            id: 'msg-' + Date.now(),
-                            sender: testEmail.split('@')[0],
-                            senderRole: 'Test Recipient • Outreach Studio',
-                            email: testEmail,
-                            avatar: testEmail.substring(0, 2).toUpperCase(),
-                            courseCode: 'TEST-01',
-                            subject: studioSubject,
-                            body: resolvedStudioBody,
-                            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-                            date: 'Today, ' + new Date().toLocaleDateString(),
-                            unread: true
-                          };
-                          setUniboxEmails((prev: any[]) => [newMsg, ...prev]);
-                          triggerToast(`Test email successfully sent to ${testEmail} from ${activeAccountEmail}!`, 'success');
+                          triggerToast(`Test email successfully sent to ${testEmail} from ${activeAccountEmail} and synced to Unibox!`, 'success');
                         } else {
                           const safeErr = data.error || 'Unknown server error';
                           console.error(`[Frontend] Test email request failed status: ${res.status}, error: ${safeErr}`);
@@ -1308,12 +1437,40 @@ export default function App() {
               </div>
 
               <div className="lg:col-span-6 bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-5">
-                <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                  <Eye className="w-5 h-5 text-blue-600" /> Live Visual Preview
-                </h3>
-                <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 min-h-[320px] overflow-auto">
-                  <div className="bg-white p-5 rounded-xl shadow-xs border border-slate-200">
-                    <div dangerouslySetInnerHTML={{ __html: resolvedStudioBody }}></div>
+                <div className="flex items-center justify-between">
+                  <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                    <Eye className="w-5 h-5 text-blue-600" /> Live Visual Preview
+                  </h3>
+                  <div className="flex items-center bg-slate-100 p-1 rounded-xl">
+                    <button
+                      onClick={() => setPreviewMode('desktop')}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                        previewMode === 'desktop' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-900'
+                      }`}
+                    >
+                      Desktop
+                    </button>
+                    <button
+                      onClick={() => setPreviewMode('mobile')}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                        previewMode === 'mobile' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-900'
+                      }`}
+                    >
+                      Mobile
+                    </button>
+                  </div>
+                </div>
+
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 min-h-[380px] flex items-center justify-center overflow-auto">
+                  <div className={`transition-all duration-300 ${previewMode === 'mobile' ? 'w-[375px] border-8 border-slate-800 rounded-3xl shadow-xl overflow-hidden bg-white my-auto' : 'w-full bg-white p-6 rounded-xl shadow-xs border border-slate-200'}`}>
+                    {previewMode === 'mobile' && (
+                      <div className="h-6 bg-slate-800 flex items-center justify-center">
+                        <div className="w-20 h-3 bg-slate-900 rounded-full"></div>
+                      </div>
+                    )}
+                    <div className="p-5">
+                      <div dangerouslySetInnerHTML={{ __html: resolvedStudioBody }}></div>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1328,194 +1485,160 @@ export default function App() {
           {/* ======================================================== */}
           {currentPath === '/unibox' && (
             <div className="flex-1 flex min-h-0 overflow-hidden bg-white border border-slate-200 rounded-2xl shadow-xs">
-              {/* 1. LEFT NAVIGATION SIDEBAR */}
-              <aside
-                className={`${
-                  sidebarCollapsed ? 'w-16' : 'w-56'
-                } shrink-0 border-r border-slate-200 bg-white flex flex-col transition-all duration-200`}
-              >
-                {/* Brand Header */}
-                <div className="h-14 px-4 flex items-center justify-between">
-                  {!sidebarCollapsed && (
-                    <span className="text-[17px] font-bold tracking-tight text-slate-900">Unibox</span>
-                  )}
+              {/* 1. LEFT FOLDER SIDEBAR */}
+              <aside className="w-56 shrink-0 border-r border-slate-200 bg-white flex flex-col">
+                <div className="h-14 px-4 flex items-center justify-between border-b border-slate-200">
+                  <span className="text-[17px] font-bold tracking-tight text-slate-900">Unibox</span>
                   <button
-                    onClick={() => setSidebarCollapsed((v: boolean) => !v)}
-                    title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-                    className="p-1.5 rounded-md text-slate-500 hover:text-slate-800 hover:bg-slate-100 transition ml-auto cursor-pointer"
+                    onClick={handleSyncUnibox}
+                    disabled={isSyncingUnibox}
+                    className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-600 font-semibold text-xs flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                   >
-                    {sidebarCollapsed ? (
-                      <PanelLeftOpen className="w-4 h-4" />
-                    ) : (
-                      <PanelLeftClose className="w-4 h-4" />
-                    )}
+                    <RefreshCw className={`w-3.5 h-3.5 ${isSyncingUnibox ? 'animate-spin' : ''}`} />
+                    <span>{isSyncingUnibox ? 'Syncing...' : 'Sync Now'}</span>
                   </button>
                 </div>
 
-                {/* Navigation Links */}
+                <div className="p-3 border-b border-slate-100">
+                  <label className="text-[11px] font-semibold text-slate-400 block mb-1">Mailbox Account</label>
+                  <select
+                    value={uniboxAccount}
+                    onChange={(e) => setUniboxAccount(e.target.value)}
+                    className="w-full text-xs border border-slate-200 rounded-lg p-1.5 bg-white text-slate-700 outline-none font-medium"
+                  >
+                    <option value="All Mailboxes">All Mailboxes</option>
+                    <option value="edward@myclass.website">edward@myclass.website</option>
+                    <option value="sara@myclass.website">sara@myclass.website</option>
+                    <option value="daniel@myclass.website">daniel@myclass.website</option>
+                  </select>
+                </div>
+
                 <nav className="flex-1 px-2.5 py-2 space-y-1 overflow-y-auto">
-                  {[
-                    { id: 'replies', label: 'Replies', icon: Mail },
-                    { id: 'unknown', label: 'Unknown senders', icon: MailQuestion },
-                    { id: 'sent', label: 'Sent', icon: Send },
-                    { id: 'scheduled', label: 'Scheduled', icon: Clock, indented: true },
-                    { id: 'divider_1', divider: true },
-                    { id: 'pipeline', label: 'Pipeline', icon: Columns },
-                    { id: 'leads', label: 'Leads', icon: Users },
-                    { id: 'tasks', label: 'Tasks', icon: CheckSquare }
-                  ].map((item) => {
-                    if (item.divider) {
-                      return <div key={item.id} className="my-3 border-t border-slate-100" />;
-                    }
-                    const Icon = item.icon as any;
-                    const isActive = activeNav === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        onClick={() => setActiveNav(item.id)}
-                        className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
-                          item.indented && !sidebarCollapsed ? 'pl-7' : ''
-                        } ${
-                          isActive
-                            ? 'bg-blue-50 text-blue-600'
-                            : 'text-slate-700 hover:bg-slate-100/80 hover:text-slate-900'
-                        }`}
-                      >
-                        <Icon
-                          className={`w-4 h-4 shrink-0 ${
-                            isActive ? 'text-blue-600' : 'text-slate-500'
-                          }`}
-                        />
-                        {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
-                      </button>
-                    );
-                  })}
+                  <button
+                    onClick={() => setUniboxFolder('inbox')}
+                    className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
+                      uniboxFolder === 'inbox' ? 'bg-blue-50 text-blue-600' : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <Mail className="w-4 h-4" />
+                      <span>Inbox (Received)</span>
+                    </div>
+                  </button>
+                  <button
+                    onClick={() => setUniboxFolder('sent')}
+                    className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
+                      uniboxFolder === 'sent' ? 'bg-blue-50 text-blue-600' : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <Send className="w-4 h-4" />
+                      <span>Sent</span>
+                    </div>
+                  </button>
+                  <button
+                    onClick={() => setUniboxFolder('all')}
+                    className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
+                      uniboxFolder === 'all' ? 'bg-blue-50 text-blue-600' : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <Inbox className="w-4 h-4" />
+                      <span>All Messages</span>
+                    </div>
+                  </button>
                 </nav>
               </aside>
 
-              {/* 2. RIGHT MAIN SHELL */}
-              <div className="flex-1 flex flex-col min-w-0 bg-white">
-                {/* Top Header Bar */}
-                <header className="h-14 border-b border-slate-200 px-5 flex items-center justify-between gap-4 shrink-0">
-                  <div className="flex items-center gap-6 h-full">
-                    {['Email'].map((channel) => {
-                      const active = activeChannel === channel;
+              {/* 2. MIDDLE PANE - MESSAGE LIST */}
+              <section className="w-80 shrink-0 border-r border-slate-200 flex flex-col bg-white">
+                <div className="h-14 px-4 border-b border-slate-200 flex items-center justify-between">
+                  <h3 className="font-bold text-sm capitalize text-slate-800">{uniboxFolder} Messages ({uniboxMessages.length})</h3>
+                </div>
+                <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+                  {uniboxMessages.length === 0 ? (
+                    <div className="p-8 text-center text-slate-400 text-xs">
+                      No messages found in {uniboxFolder}. Click "Sync Now" above to fetch from Stalwart IMAP.
+                    </div>
+                  ) : (
+                    uniboxMessages.map((msg) => {
+                      const isSelected = selectedUniboxMsg?.id === msg.id;
                       return (
-                        <button
-                          key={channel}
-                          onClick={() => setActiveChannel(channel)}
-                          className={`relative h-full flex items-center text-[13.5px] font-medium transition whitespace-nowrap cursor-pointer ${
-                            active ? 'text-blue-600' : 'text-slate-600 hover:text-slate-900'
+                        <div
+                          key={msg.id}
+                          onClick={() => setSelectedUniboxMsg(msg)}
+                          className={`p-3.5 cursor-pointer transition hover:bg-slate-50 ${
+                            isSelected ? 'bg-blue-50/60 border-l-4 border-blue-600' : ''
                           }`}
                         >
-                          {channel}
-                          {active && (
-                            <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-blue-600 rounded-t" />
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </header>
-
-                {/* 3. SPLIT WORKSPACE */}
-                <div className="flex-1 flex min-h-0 overflow-hidden">
-                  {/* MIDDLE PANE */}
-                  <section className="w-full md:w-[340px] lg:w-[360px] shrink-0 border-r border-slate-200 flex flex-col bg-white">
-                    <div className="p-3.5 pb-2.5">
-                      <div className="relative flex items-center">
-                        <Search className="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none" />
-                        <input
-                          type="text"
-                          value={searchQuery}
-                          onChange={(e) => setSearchQuery(e.target.value)}
-                          placeholder="Search"
-                          className="w-full pl-9 pr-12 py-1.5 text-[13px] rounded-lg border border-slate-200 bg-white placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 transition"
-                        />
-                        <kbd className="absolute right-2.5 px-1.5 py-0.5 text-[10px] font-medium text-slate-400 bg-slate-100 border border-slate-200 rounded">
-                          ⌘K
-                        </kbd>
-                      </div>
-                    </div>
-
-                    <div className="px-3.5 py-2 flex items-center justify-between text-xs border-b border-slate-100 relative">
-                      <div className="flex items-center gap-1.5 text-slate-600">
-                        <span className="capitalize font-medium text-slate-500">
-                          {activeNav === 'unknown' ? 'Unknown' : activeNav}
-                        </span>
-                        <span className="text-slate-300">•</span>
-                        <div className="relative">
-                          <button
-                            onClick={() => setShowCampaignDropdown((v: boolean) => !v)}
-                            className="inline-flex items-center gap-1 font-semibold text-slate-800 hover:text-blue-600 transition cursor-pointer"
-                          >
-                            <span>{selectedCampaign}</span>
-                            <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
-                          </button>
-
-                          {showCampaignDropdown && (
-                            <div className="absolute left-0 mt-1.5 w-48 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-30">
-                              {['All campaigns'].map((cmp) => (
-                                <button
-                                  key={cmp}
-                                  onClick={() => {
-                                    setSelectedCampaign(cmp);
-                                    setShowCampaignDropdown(false);
-                                  }}
-                                  className="w-full text-left px-3 py-1.5 text-xs text-blue-600 font-semibold hover:bg-slate-50 cursor-pointer"
-                                >
-                                  {cmp}
-                                </button>
-                              ))}
-                            </div>
-                          )}
+                          <div className="flex justify-between items-center mb-1">
+                            <span className="text-xs font-bold text-slate-900 truncate">
+                              {msg.direction === 'inbound' ? msg.sender_email : `To: ${msg.recipient_email}`}
+                            </span>
+                            <span className="text-[10px] text-slate-400">
+                              {new Date(msg.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                            </span>
+                          </div>
+                          <p className="text-xs font-medium text-slate-800 truncate mb-1">{msg.subject || 'No Subject'}</p>
+                          <p className="text-[11px] text-slate-500 truncate">{msg.body_text || msg.subject}</p>
                         </div>
-                      </div>
+                      );
+                    })
+                  )}
+                </div>
+              </section>
 
-                      <button
-                        onClick={() => setShowFiltersBar((v: boolean) => !v)}
-                        className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md font-medium transition cursor-pointer ${
-                          showFiltersBar ? 'bg-blue-50 text-blue-600' : 'text-slate-600 hover:bg-slate-100'
-                        }`}
-                      >
-                        <SlidersHorizontal className="w-3.5 h-3.5" />
-                        <span>Filters</span>
-                      </button>
+              {/* 3. RIGHT PANE - CONVERSATION & REPLY */}
+              <section className="flex-1 flex flex-col bg-slate-50/30 min-w-0">
+                {selectedUniboxMsg ? (
+                  <div className="flex-1 flex flex-col h-full overflow-hidden">
+                    <div className="p-5 border-b border-slate-200 bg-white">
+                      <h2 className="text-base font-bold text-slate-900 mb-1">{selectedUniboxMsg.subject || 'No Subject'}</h2>
+                      <div className="flex items-center gap-2 text-xs text-slate-500">
+                        <span>From: <strong className="text-slate-800">{selectedUniboxMsg.sender_email}</strong></span>
+                        <span>•</span>
+                        <span>To: <strong className="text-slate-800">{selectedUniboxMsg.recipient_email}</strong></span>
+                        <span>•</span>
+                        <span className="capitalize px-2 py-0.5 rounded bg-slate-100 text-[10px] font-semibold text-slate-600">{selectedUniboxMsg.folder}</span>
+                      </div>
                     </div>
 
-                    {showFiltersBar && (
-                      <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-[11px] text-slate-500">
-                        No active filters
+                    <div className="flex-1 p-6 overflow-y-auto bg-white mb-3">
+                      <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 text-sm text-slate-800 leading-relaxed">
+                        <div dangerouslySetInnerHTML={{ __html: selectedUniboxMsg.body_html || `<p>${selectedUniboxMsg.body_text}</p>` }} />
                       </div>
-                    )}
+                    </div>
 
-                    <div className="flex-1 overflow-y-auto">
-                      <div className="px-6 pt-12 pb-8 flex flex-col items-center text-center">
-                        <p className="text-[13px] font-medium text-slate-500 mb-3.5">No emails found</p>
+                    <div className="p-4 border-t border-slate-200 bg-white flex flex-col gap-3">
+                      <textarea
+                        rows={3}
+                        value={replyText}
+                        onChange={(e) => setReplyText(e.target.value)}
+                        placeholder={`Reply as ${selectedUniboxMsg.account_email || 'edward@myclass.website'}...`}
+                        className="w-full border border-slate-200 rounded-xl p-3 text-xs outline-none focus:border-blue-500"
+                      />
+                      <div className="flex justify-end">
                         <button
-                          type="button"
-                          onClick={() => navigateTo('/campaigns')}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[13px] font-semibold shadow-xs transition cursor-pointer"
+                          onClick={handleSendReply}
+                          className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-5 py-2.5 rounded-xl text-xs flex items-center gap-1.5 cursor-pointer shadow-xs transition"
                         >
-                          <Plus className="w-4 h-4" />
-                          <span>New campaign</span>
+                          <Send className="w-3.5 h-3.5" /> Send Reply
                         </button>
                       </div>
                     </div>
-                  </section>
-
-                  {/* RIGHT PANE */}
-                  <section className="flex-1 flex flex-col items-center justify-center min-w-0 bg-slate-50/30 p-6 text-center">
+                  </div>
+                ) : (
+                  <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
                     <div className="w-11 h-11 rounded-full bg-slate-100 flex items-center justify-center text-slate-400 mb-3">
                       <Inbox className="w-5 h-5" />
                     </div>
                     <p className="text-[13.5px] font-medium text-slate-600">No conversation selected</p>
                     <p className="text-xs text-slate-400 mt-1 max-w-xs">
-                      Select a message from the list or start a new campaign to view activity here.
+                      Select a message from the list or click "Sync Now" to load incoming mail from Stalwart IMAP.
                     </p>
-                  </section>
-                </div>
-              </div>
+                  </div>
+                )}
+              </section>
             </div>
           )}
 
