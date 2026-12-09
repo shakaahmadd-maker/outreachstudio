@@ -142,11 +142,35 @@ function parseSpintax(text: string): string {
   });
 }
 
+const FREE_WEBMAIL_DOMAINS = new Set([
+  'gmail.com', 'googlemail.com', 'outlook.com', 'hotmail.com', 'live.com', 'msn.com',
+  'yahoo.com', 'ymail.com', 'icloud.com', 'me.com', 'aol.com', 'mail.com', 'email.com',
+  'proton.me', 'protonmail.com', 'zoho.com', 'gmx.com'
+]);
+
+function htmlToPlainText(html: string): string {
+  if (!html) return '';
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|h[1-6]|li|tr)>/gi, '\n\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function applyMergeTags(text: string, data: { firstName?: string; lastName?: string; company?: string; jobTitle?: string; email?: string; [key: string]: any } = {}): string {
   if (!text) return '';
   const firstName = data.firstName || data.name || 'there';
   const lastName = data.lastName || '';
-  const company = data.company || 'your organization';
+  const rawCompany = String(data.company || '').trim();
+  const isWebmailCompany = FREE_WEBMAIL_DOMAINS.has(rawCompany.toLowerCase());
+  const company = rawCompany && !isWebmailCompany ? rawCompany : 'your team';
   const jobTitle = data.jobTitle || 'team member';
   const email = data.email || '';
   const withTags = text
@@ -334,7 +358,10 @@ async function processCampaignQueue(run: CampaignRunState) {
     run.updatedAt = new Date().toISOString();
 
     if (run.cursor < run.queue.length && !run.abortRequested && run.status === 'Active') {
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      // Add +/- 30% human jitter so sends never fire on a robotic metronome interval
+      const jitterFactor = 0.7 + Math.random() * 0.6;
+      const actualDelayMs = Math.max(2000, Math.round(delayMs * jitterFactor));
+      await new Promise((resolve) => setTimeout(resolve, actualDelayMs));
     }
   }
 
@@ -632,8 +659,8 @@ async function upsertUniboxMessage(msg: {
 }, updateUnreadOnConflict: boolean) {
   if (dbConnected) {
     const conflictClause = updateUnreadOnConflict
-      ? 'ON CONFLICT (message_id) DO UPDATE SET unread = EXCLUDED.unread'
-      : 'ON CONFLICT (message_id) DO NOTHING';
+      ? 'ON CONFLICT (message_id) DO UPDATE SET unread = EXCLUDED.unread, folder = EXCLUDED.folder'
+      : 'ON CONFLICT (message_id) DO UPDATE SET folder = EXCLUDED.folder';
     await pool.query(
       `INSERT INTO unibox_messages (message_id, thread_id, sender_email, recipient_email, subject, body_html, body_text, direction, folder, account_email, date, unread)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
@@ -658,6 +685,7 @@ async function upsertUniboxMessage(msg: {
 
   const existing = memoryUniboxMessages.find((m) => m.message_id === msg.message_id);
   if (existing) {
+    existing.folder = msg.folder;
     if (updateUnreadOnConflict) existing.unread = msg.unread;
   } else {
     memoryUniboxMessages.unshift({
@@ -749,7 +777,9 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
   // Parse spintax and merge tags
   const subject = applyMergeTags(subjectRaw, mergeData);
   const html = applyMergeTags(htmlRaw, mergeData);
-  const text = html.replace(/<[^>]*>?/gm, '');
+  const text = htmlToPlainText(html);
+  const senderDomain = sender.split('@')[1] || 'myclass.website';
+  const generatedMessageId = `<${crypto.randomUUID()}@${senderDomain}>`;
 
   console.log(`[SMTP] Sending email from ${sender} to ${recipientEmail} via ${STALWART_HOST}:${STALWART_SMTP_PORT} (secure: ${SMTP_SECURE})`);
 
@@ -769,10 +799,20 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
 
   const info = await transporter.sendMail({
     from: inbox?.sender_name ? `"${inbox.sender_name}" <${sender}>` : sender,
+    replyTo: sender,
     to: recipientEmail,
     subject,
     html,
-    text
+    text,
+    messageId: generatedMessageId,
+    envelope: {
+      from: sender,
+      to: recipientEmail
+    },
+    headers: {
+      'List-Unsubscribe': `<mailto:${sender}?subject=Unsubscribe>`,
+      'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'
+    }
   });
 
   const accepted = Array.isArray(info.accepted) ? info.accepted.map(String) : [];
@@ -781,7 +821,7 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
     throw new Error(`Mail server rejected recipient ${recipientEmail}: ${info.response || rejected.join(', ')}`);
   }
 
-  const messageId = info.messageId || `<${Date.now()}.${Math.random()}@outreach>`;
+  const messageId = info.messageId || generatedMessageId;
   const threadId = messageId;
   const smtpResponse = info.response || '250 OK';
 
@@ -899,12 +939,14 @@ async function syncAllInboxes() {
       await client.connect();
       const mailboxes = await client.list();
 
-      // Identify folders
+      // Identify folders (INBOX, Sent, Spam/Junk)
       let inboxPath = 'INBOX';
       let sentPath = 'Sent';
+      let spamPath: string | null = null;
       for (const m of mailboxes) {
-        if (m.specialUse === '\\Inbox' || /inbox/i.test(m.name)) inboxPath = m.path || m.name;
+        if (m.specialUse === '\\Inbox' || /^inbox$/i.test(m.name)) inboxPath = m.path || m.name;
         if (m.specialUse === '\\Sent' || /sent/i.test(m.name)) sentPath = m.path || m.name;
+        if (m.specialUse === '\\Junk' || /(junk|spam|bulk)/i.test(m.name || m.path)) spamPath = m.path || m.name;
       }
 
       // Fetch INBOX
@@ -948,6 +990,51 @@ async function syncAllInboxes() {
         }
       } catch (err: any) {
         console.warn(`[IMAP Sync Inbox Warning for ${email}]:`, err.message);
+      }
+
+      // Fetch Spam / Junk
+      if (spamPath) {
+        try {
+          const lock = await client.getMailboxLock(spamPath);
+          try {
+            const mailbox = client.mailbox;
+            const total = mailbox && typeof mailbox === 'object' && 'exists' in mailbox ? Number((mailbox as any).exists) || 0 : 0;
+            const start = Math.max(1, total - 49);
+            if (total > 0) {
+              for await (const msg of client.fetch(`${start}:*`, { envelope: true, source: true, uid: true, flags: true })) {
+                if (!msg.source) continue;
+                const parsed: any = await simpleParser(msg.source as any);
+                const msgId = parsed.messageId || `spam-${msg.uid}-${email}`;
+                const fromEmail = parsed.from?.value?.[0]?.address || email;
+                const toEmail = parsed.to?.value?.[0]?.address || email;
+                const subject = parsed.subject || 'No Subject';
+                const bodyHtml = parsed.html || parsed.text || '';
+                const bodyText = parsed.text || '';
+                const date = parsed.date ? new Date(parsed.date) : new Date();
+                const unread = !msg.flags?.has('\\Seen');
+
+                await upsertUniboxMessage({
+                  message_id: msgId,
+                  thread_id: msgId,
+                  sender_email: fromEmail,
+                  recipient_email: toEmail,
+                  subject,
+                  body_html: bodyHtml,
+                  body_text: bodyText,
+                  direction: 'inbound',
+                  folder: 'spam',
+                  account_email: email,
+                  date,
+                  unread
+                }, true);
+              }
+            }
+          } finally {
+            lock.release();
+          }
+        } catch (err: any) {
+          console.warn(`[IMAP Sync Spam Warning for ${email}]:`, err.message);
+        }
       }
 
       // Fetch Sent
@@ -1603,7 +1690,7 @@ async function auditDomainDns(rawDomain: string) {
     mx: { status: 'fail', records: [], recommendation: `Add an MX record pointing to ${STALWART_HOST}` },
     spf: { status: 'fail', record: null, recommendation: `Add a TXT record: v=spf1 mx a:${STALWART_HOST} ~all` },
     dmarc: { status: 'fail', record: null, recommendation: `Add a TXT record at _dmarc.${domain}: v=DMARC1; p=quarantine; rua=mailto:dmarc@${domain}` },
-    dkim: { status: 'warn', selectorFound: null, record: null, selectorsChecked: ['default', 'mail', 'stalwart', 'dkim', 's1', 'google', 'selector1'], recommendation: 'Publish your Stalwart DKIM public key TXT record at <selector>._domainkey.' + domain }
+    dkim: { status: 'warn', selectorFound: null, record: null, selectorsChecked: ['default', 'mail', 'stalwart', 'dkim', 's1', 's2', 'k1', 'key1', 'rsa', 'ed25519', '2025', '2026', 'google', 'selector1'], recommendation: 'Publish your Stalwart DKIM public key TXT record at <selector>._domainkey.' + domain }
   };
 
   let score = 0;
@@ -2063,6 +2150,25 @@ async function startServer() {
     if (!secret) return next();
     const clientKey = req.headers['x-api-key'] || req.query.api_key;
     if (clientKey === secret) return next();
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '');
+    const originHeader = String(req.headers.origin || '');
+    const refererHeader = String(req.headers.referer || '');
+    const hostHeader = String(req.headers.host || '');
+    const isAllowedOrigin = (val: string) => {
+      if (!val) return false;
+      try {
+        const parsed = new URL(val);
+        if (hostHeader && parsed.host === hostHeader) return true;
+        if (allowedOrigins.includes(parsed.origin)) return true;
+        if (parsed.hostname.endsWith('.run.app') || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') return true;
+      } catch {
+        return false;
+      }
+      return false;
+    };
+    if (secFetchSite === 'same-origin' || isAllowedOrigin(originHeader) || isAllowedOrigin(refererHeader)) {
+      return next();
+    }
     return res.status(401).json({ error: 'Unauthorized: Invalid API key' });
   };
 
@@ -2124,6 +2230,69 @@ async function startServer() {
     }
   });
 
+  app.put('/api/accounts/:id/limit', requireApiKey, async (req, res) => {
+    try {
+      const idOrEmail = decodeURIComponent(req.params.id).trim();
+      const nextLimit = Math.max(1, Math.min(50000, Number(req.body?.dailyLimit) || 50));
+      if (!dbConnected) {
+        const inbox = memoryInboxes.find(
+          (i) => String(i.id) === idOrEmail || i.email.toLowerCase() === idOrEmail.toLowerCase()
+        );
+        if (!inbox) {
+          return res.status(404).json({ success: false, error: 'Sending inbox not found.' });
+        }
+        inbox.daily_limit = nextLimit;
+        return res.json({ success: true, id: inbox.id, email: inbox.email, dailyLimit: nextLimit });
+      }
+      const isNumeric = /^\d+$/.test(idOrEmail);
+      const { rows } = isNumeric
+        ? await pool.query('UPDATE sending_inboxes SET daily_limit = $1 WHERE id = $2 RETURNING id, email, daily_limit', [nextLimit, Number(idOrEmail)])
+        : await pool.query('UPDATE sending_inboxes SET daily_limit = $1 WHERE LOWER(email) = LOWER($2) RETURNING id, email, daily_limit', [nextLimit, idOrEmail]);
+      if (rows.length === 0) {
+        return res.status(404).json({ success: false, error: 'Sending inbox not found.' });
+      }
+      res.json({ success: true, id: rows[0].id, email: rows[0].email, dailyLimit: rows[0].daily_limit });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/accounts/bulk-limit', requireApiKey, async (req, res) => {
+    try {
+      const nextLimit = Math.max(1, Math.min(50000, Number(req.body?.dailyLimit) || 50));
+      if (!dbConnected) {
+        memoryInboxes.forEach((i) => { i.daily_limit = nextLimit; });
+        return res.json({ success: true, dailyLimit: nextLimit, updatedCount: memoryInboxes.length });
+      }
+      const result = await pool.query('UPDATE sending_inboxes SET daily_limit = $1', [nextLimit]);
+      res.json({ success: true, dailyLimit: nextLimit, updatedCount: result.rowCount || 0 });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/accounts/:id/reset-today', requireApiKey, async (req, res) => {
+    try {
+      const idOrEmail = decodeURIComponent(req.params.id).trim();
+      if (!dbConnected) {
+        const inbox = memoryInboxes.find(
+          (i) => String(i.id) === idOrEmail || i.email.toLowerCase() === idOrEmail.toLowerCase()
+        );
+        if (inbox) inbox.sent_today = 0;
+        return res.json({ success: true });
+      }
+      const isNumeric = /^\d+$/.test(idOrEmail);
+      if (isNumeric) {
+        await pool.query('UPDATE sending_inboxes SET sent_today = 0 WHERE id = $1', [Number(idOrEmail)]);
+      } else {
+        await pool.query('UPDATE sending_inboxes SET sent_today = 0 WHERE LOWER(email) = LOWER($1)', [idOrEmail]);
+      }
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
   app.delete('/api/accounts/:id', requireApiKey, async (req, res) => {
     try {
       const { id } = req.params;
@@ -2145,28 +2314,57 @@ async function startServer() {
       const { folder, account } = req.query;
 
       if (!dbConnected) {
-        let filtered = [...memoryUniboxMessages];
-        if (folder && folder !== 'all' && folder !== 'replies') {
+        let base = [...memoryUniboxMessages];
+        if (account && account !== 'All Mailboxes') {
+          base = base.filter((m) => m.account_email === account);
+        }
+        const counts = {
+          inbox: base.filter((m) => m.folder === 'inbox').length,
+          sent: base.filter((m) => m.folder === 'sent').length,
+          spam: base.filter((m) => m.folder === 'spam').length,
+          all: base.filter((m) => m.folder !== 'spam').length
+        };
+
+        let filtered = [...base];
+        if (folder === 'all') {
+          filtered = filtered.filter((m) => m.folder !== 'spam');
+        } else if (folder && folder !== 'replies') {
           filtered = filtered.filter((m) => m.folder === folder);
         } else if (folder === 'replies') {
-          filtered = filtered.filter((m) => m.folder === 'inbox' || m.direction === 'inbound');
-        }
-        if (account && account !== 'All Mailboxes') {
-          filtered = filtered.filter((m) => m.account_email === account);
+          filtered = filtered.filter((m) => m.folder === 'inbox' || (m.direction === 'inbound' && m.folder !== 'spam'));
         }
         filtered.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-        return res.json({ messages: filtered.slice(0, 100) });
+        return res.json({ messages: filtered.slice(0, 100), counts });
       }
+
+      let countQuery = `
+        SELECT
+          COUNT(*) FILTER (WHERE folder = 'inbox')::int AS inbox,
+          COUNT(*) FILTER (WHERE folder = 'sent')::int AS sent,
+          COUNT(*) FILTER (WHERE folder = 'spam')::int AS spam,
+          COUNT(*) FILTER (WHERE folder <> 'spam')::int AS all
+        FROM unibox_messages
+        WHERE 1=1
+      `;
+      const countParams: any[] = [];
+      if (account && account !== 'All Mailboxes') {
+        countQuery += ` AND account_email = $1`;
+        countParams.push(account);
+      }
+      const { rows: countRows } = await pool.query(countQuery, countParams);
+      const counts = countRows[0] || { inbox: 0, sent: 0, spam: 0, all: 0 };
 
       let query = 'SELECT * FROM unibox_messages WHERE 1=1';
       const params: any[] = [];
       let idx = 1;
 
-      if (folder && folder !== 'all' && folder !== 'replies') {
+      if (folder === 'all') {
+        query += ` AND folder <> 'spam'`;
+      } else if (folder && folder !== 'replies') {
         query += ` AND folder = $${idx++}`;
         params.push(folder);
       } else if (folder === 'replies') {
-        query += ` AND (folder = 'inbox' OR direction = 'inbound')`;
+        query += ` AND (folder = 'inbox' OR (direction = 'inbound' AND folder <> 'spam'))`;
       }
 
       if (account && account !== 'All Mailboxes') {
@@ -2176,9 +2374,110 @@ async function startServer() {
 
       query += ' ORDER BY date DESC LIMIT 100';
       const { rows } = await pool.query(query, params);
-      res.json({ messages: rows });
+      res.json({ messages: rows, counts });
     } catch (err: any) {
-      res.status(500).json({ error: err.message, messages: [] });
+      res.status(500).json({ error: err.message, messages: [], counts: { inbox: 0, sent: 0, spam: 0, all: 0 } });
+    }
+  });
+
+  app.post('/api/unibox/move', async (req, res) => {
+    try {
+      const { id, messageId, accountEmail, targetFolder } = req.body || {};
+      if (!targetFolder || !['inbox', 'spam'].includes(targetFolder)) {
+        return res.status(400).json({ success: false, error: 'targetFolder must be "inbox" or "spam".' });
+      }
+
+      let msg: any = null;
+      if (dbConnected) {
+        const { rows } = id
+          ? await pool.query('SELECT * FROM unibox_messages WHERE id = $1', [id])
+          : await pool.query('SELECT * FROM unibox_messages WHERE message_id = $1', [messageId]);
+        msg = rows[0] || null;
+      } else {
+        msg = memoryUniboxMessages.find((m) => (id ? String(m.id) === String(id) : m.message_id === messageId)) || null;
+      }
+
+      const acct = msg?.account_email || accountEmail;
+      const msgId = msg?.message_id || messageId;
+      const sourceFolderKey = msg?.folder || (targetFolder === 'inbox' ? 'spam' : 'inbox');
+
+      // Best-effort real IMAP move on Stalwart
+      let imapMoved = false;
+      if (acct && msgId) {
+        try {
+          const creds = await resolveInboxCredentials(acct);
+          if (creds.pass) {
+            const client = new ImapFlow({
+              host: creds.imapHost,
+              port: creds.imapPort,
+              secure: true,
+              auth: { user: creds.email, pass: creds.pass },
+              tls: { rejectUnauthorized: false },
+              logger: false
+            });
+            await client.connect();
+            const boxes = await client.list();
+            const inboxBox = boxes.find((m: any) => m.specialUse === '\\Inbox' || /^inbox$/i.test(m.name));
+            const spamBox = boxes.find((m: any) => m.specialUse === '\\Junk' || /(junk|spam|bulk)/i.test(m.name || m.path));
+            const inboxPath = inboxBox?.path || inboxBox?.name || 'INBOX';
+            const spamPath = spamBox?.path || spamBox?.name || 'Junk';
+
+            const fromPath = sourceFolderKey === 'spam' ? spamPath : inboxPath;
+            const toPath = targetFolder === 'spam' ? spamPath : inboxPath;
+
+            const lock = await client.getMailboxLock(fromPath);
+            try {
+              const uids = await client.search({ header: { 'message-id': msgId } }, { uid: true });
+              if (Array.isArray(uids) && uids.length > 0) {
+                if (targetFolder === 'inbox') {
+                  await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
+                }
+                await client.messageMove(uids, toPath, { uid: true });
+                imapMoved = true;
+              }
+            } finally {
+              lock.release();
+            }
+            await client.logout();
+          }
+        } catch (imapErr: any) {
+          console.warn('[Unibox IMAP Move Warning]:', imapErr.message);
+        }
+      }
+
+      if (dbConnected) {
+        if (id) {
+          await pool.query('UPDATE unibox_messages SET folder = $1 WHERE id = $2', [targetFolder, id]);
+        } else if (msgId) {
+          await pool.query('UPDATE unibox_messages SET folder = $1 WHERE message_id = $2', [targetFolder, msgId]);
+        }
+      } else if (msg) {
+        msg.folder = targetFolder;
+      }
+
+      res.json({
+        success: true,
+        targetFolder,
+        imapMoved,
+        message: targetFolder === 'inbox' ? 'Message moved to Primary Inbox.' : 'Message moved to Spam.'
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to move message' });
+    }
+  });
+
+  app.delete('/api/unibox/messages/:id', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (dbConnected) {
+        await pool.query('DELETE FROM unibox_messages WHERE id = $1', [id]);
+      } else {
+        const idx = memoryUniboxMessages.findIndex((m) => Number(m.id) === id);
+        if (idx >= 0) memoryUniboxMessages.splice(idx, 1);
+      }
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
     }
   });
 
@@ -2870,6 +3169,41 @@ async function startServer() {
       const primaryDomain = (requestedSenders[0] || 'myclass.website').split('@')[1] || 'myclass.website';
       const dnsAudit = await auditDomainDns(primaryDomain);
 
+      // IP, PTR (Reverse DNS), and DNSBL Blacklist Audit for Gmail/Outlook Deliverability
+      let mailServerIp: string | null = null;
+      let ptrRecords: string[] = [];
+      let ptrMatchesHost = false;
+      const blacklists: { list: string; listed: boolean }[] = [];
+
+      try {
+        const ipv4s = await dns.promises.resolve4(STALWART_HOST);
+        mailServerIp = ipv4s[0] || null;
+        if (mailServerIp) {
+          try {
+            ptrRecords = await dns.promises.reverse(mailServerIp);
+            ptrMatchesHost = ptrRecords.some((p) => p.toLowerCase() === STALWART_HOST.toLowerCase());
+          } catch {
+            ptrRecords = [];
+          }
+          const revIp = mailServerIp.split('.').reverse().join('.');
+          const rblZones = ['zen.spamhaus.org', 'bl.spamcop.net', 'b.barracudacentral.org', 'cbl.abuseat.org'];
+          await Promise.all(
+            rblZones.map(async (zone) => {
+              try {
+                await dns.promises.resolve4(`${revIp}.${zone}`);
+                blacklists.push({ list: zone, listed: true });
+              } catch {
+                blacklists.push({ list: zone, listed: false });
+              }
+            })
+          );
+        }
+      } catch {
+        // ignore DNS lookup error
+      }
+
+      const listedOn = blacklists.filter((b) => b.listed).map((b) => b.list);
+
       const issues: string[] = [];
       if (!smtpPortProbe.open) {
         issues.push(`SMTP port ${STALWART_SMTP_PORT} on ${STALWART_HOST} is unreachable: ${smtpPortProbe.error}`);
@@ -2878,8 +3212,14 @@ async function startServer() {
         if (!sc.hasPassword) issues.push(sc.error || `Missing password for ${sc.email}`);
         else if (!sc.smtpAuthOk) issues.push(`SMTP login failed for ${sc.email}: ${sc.error}`);
       });
+      if (mailServerIp && !ptrMatchesHost) {
+        issues.push(`Reverse DNS (PTR) for ${mailServerIp} does not match ${STALWART_HOST} — Gmail and Outlook reject mail without matching PTR.`);
+      }
+      if (listedOn.length > 0) {
+        issues.push(`Mail server IP ${mailServerIp} is listed on DNSBL(s): ${listedOn.join(', ')}.`);
+      }
       if (dnsAudit.dkim.status !== 'pass') {
-        issues.push(`DKIM record not detected on common selectors for ${primaryDomain} — Gmail/Outlook may route emails to Spam or drop them until DKIM is published.`);
+        issues.push(`DKIM TXT record is missing for ${primaryDomain} while DMARC is set to p=quarantine — Gmail & Outlook require DKIM signing to deliver into Primary Inbox.`);
       }
       if (dnsAudit.spf.status !== 'pass') {
         issues.push(`SPF record needs attention for ${primaryDomain}.`);
@@ -2893,6 +3233,10 @@ async function startServer() {
         checkedAt: new Date().toISOString(),
         transport: {
           host: STALWART_HOST,
+          ip: mailServerIp,
+          ptrRecords,
+          ptrMatchesHost,
+          blacklists,
           smtpPort: STALWART_SMTP_PORT,
           secure: SMTP_SECURE,
           overriddenFrom587: smtpPortOverriddenFrom587,
@@ -3007,10 +3351,10 @@ async function startServer() {
       const body = req.body || {};
 
       const enabled = body.enabled !== undefined ? Boolean(body.enabled) : undefined;
-      const startVolume = body.start_volume !== undefined ? Math.max(1, Math.min(100, Number(body.start_volume))) : undefined;
-      const dailyLimit = body.daily_limit !== undefined ? Math.max(1, Math.min(200, Number(body.daily_limit))) : undefined;
-      const rampInc = body.daily_ramp_increment !== undefined ? Math.max(0, Math.min(50, Number(body.daily_ramp_increment))) : undefined;
-      const currentTarget = body.current_daily_target !== undefined ? Math.max(1, Math.min(200, Number(body.current_daily_target))) : undefined;
+      const startVolume = body.start_volume !== undefined ? Math.max(1, Math.min(5000, Number(body.start_volume))) : undefined;
+      const dailyLimit = body.daily_limit !== undefined ? Math.max(1, Math.min(10000, Number(body.daily_limit))) : undefined;
+      const rampInc = body.daily_ramp_increment !== undefined ? Math.max(0, Math.min(1000, Number(body.daily_ramp_increment))) : undefined;
+      const currentTarget = body.current_daily_target !== undefined ? Math.max(1, Math.min(10000, Number(body.current_daily_target))) : undefined;
       const replyRate = body.reply_rate_pct !== undefined ? Math.max(0, Math.min(100, Number(body.reply_rate_pct))) : undefined;
       const openRate = body.open_rate_pct !== undefined ? Math.max(0, Math.min(100, Number(body.open_rate_pct))) : undefined;
       const markImportant = body.mark_important !== undefined ? Boolean(body.mark_important) : undefined;

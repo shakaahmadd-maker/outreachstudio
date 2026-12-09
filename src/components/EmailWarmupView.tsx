@@ -1729,7 +1729,7 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
                     <input
                       type="number"
                       min={1}
-                      max={100}
+                      max={5000}
                       value={editingInbox.start_volume}
                       onChange={(e) => setEditingInbox({ ...editingInbox, start_volume: Number(e.target.value) })}
                       className="w-full border border-slate-300 rounded-xl px-3 py-2 tabular-nums text-slate-900"
@@ -1740,7 +1740,7 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
                     <input
                       type="number"
                       min={0}
-                      max={50}
+                      max={1000}
                       value={editingInbox.daily_ramp_increment}
                       onChange={(e) => setEditingInbox({ ...editingInbox, daily_ramp_increment: Number(e.target.value) })}
                       className="w-full border border-slate-300 rounded-xl px-3 py-2 tabular-nums text-slate-900"
@@ -1751,7 +1751,7 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
                     <input
                       type="number"
                       min={1}
-                      max={200}
+                      max={10000}
                       value={editingInbox.current_daily_target}
                       onChange={(e) => setEditingInbox({ ...editingInbox, current_daily_target: Number(e.target.value) })}
                       className="w-full border border-slate-300 rounded-xl px-3 py-2 tabular-nums text-slate-900"
@@ -1762,7 +1762,7 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
                     <input
                       type="number"
                       min={1}
-                      max={200}
+                      max={10000}
                       value={editingInbox.daily_limit}
                       onChange={(e) => setEditingInbox({ ...editingInbox, daily_limit: Number(e.target.value) })}
                       className="w-full border border-slate-300 rounded-xl px-3 py-2 tabular-nums text-slate-900"

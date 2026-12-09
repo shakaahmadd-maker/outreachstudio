@@ -245,11 +245,21 @@ export default function App() {
     setCurrentPath(path);
   };
 
+  const FREE_WEBMAIL_DOMAINS = new Set([
+    'gmail.com', 'googlemail.com', 'outlook.com', 'hotmail.com', 'live.com', 'msn.com',
+    'yahoo.com', 'ymail.com', 'icloud.com', 'me.com', 'aol.com', 'mail.com', 'email.com',
+    'proton.me', 'protonmail.com', 'zoho.com', 'gmx.com'
+  ]);
+  const getSafeCompanyFromDomain = (domain: string) => {
+    const clean = (domain || '').trim().toLowerCase();
+    return clean && !FREE_WEBMAIL_DOMAINS.has(clean) ? clean : '';
+  };
+
   // Default Campaign Settings
   const DEFAULT_CAMPAIGN_SETTINGS = {
-    senderEmails: ['edward@myclass.website'],
+    senderEmails: ['edward@myclass.website', 'sara@myclass.website', 'daniel@myclass.website'],
     dailyLimit: 50,
-    delaySeconds: 4,
+    delaySeconds: 20,
     stopOnReply: true,
     trackOpens: true,
     skipAlreadySent: true,
@@ -393,29 +403,133 @@ export default function App() {
     { id: 'inbox-3', senderName: 'Daniel | Outreach Studio', email: 'daniel@myclass.website', host: 'mail.myclass.website', port: 465, sentToday: 0, dailyLimit: 50 }
   ]);
   const [activeAccountEmail, setActiveAccountEmail] = useState<string>('edward@myclass.website');
+  const [bulkInboxDailyLimit, setBulkInboxDailyLimit] = useState<number>(200);
+  const [savingInboxLimitId, setSavingInboxLimitId] = useState<string | number | null>(null);
+  const [showAddInboxForm, setShowAddInboxForm] = useState<boolean>(false);
+  const [newInboxName, setNewInboxName] = useState<string>('');
+  const [newInboxEmail, setNewInboxEmail] = useState<string>('');
+  const [newInboxPass, setNewInboxPass] = useState<string>('');
+  const [newInboxDailyLimit, setNewInboxDailyLimit] = useState<number>(200);
+
+  const loadAccountsFromBackend = async () => {
+    try {
+      const res = await fetch('/api/accounts');
+      const data = await res.json();
+      if (Array.isArray(data.accounts) && data.accounts.length > 0) {
+        setInboxes(
+          data.accounts.map((acc: any) => ({
+            id: acc.id,
+            senderName: acc.sender_name || acc.email,
+            email: acc.email,
+            host: acc.host || 'mail.myclass.website',
+            port: acc.port || 465,
+            sentToday: acc.sent_today || 0,
+            dailyLimit: acc.daily_limit || 50
+          }))
+        );
+      }
+    } catch {
+      // keep existing state
+    }
+  };
 
   useEffect(() => {
-    fetch('/api/accounts')
-      .then((res) => res.json())
-      .then((data) => {
-        if (Array.isArray(data.accounts) && data.accounts.length > 0) {
-          setInboxes(
-            data.accounts.map((acc: any) => ({
-              id: acc.id,
-              senderName: acc.sender_name || acc.email,
-              email: acc.email,
-              host: acc.host || 'mail.myclass.website',
-              port: acc.port || 465,
-              sentToday: acc.sent_today || 0,
-              dailyLimit: acc.daily_limit || 50
-            }))
-          );
-        }
-      })
-      .catch(() => {
-        // keep defaults
-      });
+    loadAccountsFromBackend();
   }, []);
+
+  const handleSaveInboxDailyLimit = async (inbox: any, customLimit?: number) => {
+    const targetLimit = Math.max(1, Math.min(50000, Number(customLimit ?? inbox.dailyLimit) || 50));
+    setSavingInboxLimitId(inbox.id);
+    try {
+      const identifier = encodeURIComponent(String(inbox.email || inbox.id));
+      const res = await fetch(`/api/accounts/${identifier}/limit`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dailyLimit: targetLimit })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to update daily limit');
+      }
+      setInboxes((prev) =>
+        prev.map((item) => (item.email === inbox.email ? { ...item, dailyLimit: data.dailyLimit } : item))
+      );
+      triggerToast(`Updated daily limit for ${inbox.email} to ${data.dailyLimit.toLocaleString()} emails/day`, 'success');
+    } catch (err: any) {
+      triggerToast(err.message || 'Could not save daily limit', 'error');
+    } finally {
+      setSavingInboxLimitId(null);
+    }
+  };
+
+  const handleBulkUpdateInboxLimits = async (limitVal?: number) => {
+    const targetLimit = Math.max(1, Math.min(50000, Number(limitVal ?? bulkInboxDailyLimit) || 50));
+    setBulkInboxDailyLimit(targetLimit);
+    setSavingInboxLimitId('bulk');
+    try {
+      const res = await fetch('/api/accounts/bulk-limit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dailyLimit: targetLimit })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Bulk limit update failed');
+      }
+      setInboxes((prev) => prev.map((item) => ({ ...item, dailyLimit: targetLimit })));
+      triggerToast(`Set all ${inboxes.length} inboxes to ${targetLimit.toLocaleString()} emails/day`, 'success');
+    } catch (err: any) {
+      triggerToast(err.message || 'Could not update all inbox limits', 'error');
+    } finally {
+      setSavingInboxLimitId(null);
+    }
+  };
+
+  const handleResetInboxTodayCount = async (inbox: any) => {
+    try {
+      const identifier = encodeURIComponent(String(inbox.email || inbox.id));
+      await fetch(`/api/accounts/${identifier}/reset-today`, { method: 'POST' });
+      setInboxes((prev) => prev.map((item) => (item.email === inbox.email ? { ...item, sentToday: 0 } : item)));
+      triggerToast(`Reset today's sent counter for ${inbox.email}`, 'info');
+    } catch (err: any) {
+      triggerToast(err.message || 'Failed to reset counter', 'error');
+    }
+  };
+
+  const handleCreateSendingInbox = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const email = newInboxEmail.trim();
+    if (!email || !newInboxPass.trim()) {
+      triggerToast('Email and mailbox password are required.', 'warning');
+      return;
+    }
+    try {
+      const res = await fetch('/api/accounts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          senderName: newInboxName.trim() || email.split('@')[0],
+          email,
+          user: email,
+          pass: newInboxPass,
+          dailyLimit: Math.max(1, Math.min(50000, Number(newInboxDailyLimit) || 100))
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Could not add inbox');
+      }
+      setNewInboxName('');
+      setNewInboxEmail('');
+      setNewInboxPass('');
+      setNewInboxDailyLimit(200);
+      setShowAddInboxForm(false);
+      await loadAccountsFromBackend();
+      triggerToast(`Connected ${email} with ${newInboxDailyLimit} emails/day limit!`, 'success');
+    } catch (err: any) {
+      triggerToast(err.message || 'Failed to add sending account', 'error');
+    }
+  };
 
   // Code Composer state
   const [studioSubject, setStudioSubject] = useState<string>(TEMPLATE_PRESETS[0].subject);
@@ -476,17 +590,27 @@ export default function App() {
   const [isDispatching, setIsDispatching] = useState<boolean>(false);
 
   // Unibox state
-  const [uniboxFolder, setUniboxFolder] = useState<'inbox' | 'sent' | 'all'>('inbox');
+  const [uniboxFolder, setUniboxFolder] = useState<'inbox' | 'sent' | 'spam' | 'all'>('inbox');
   const [uniboxAccount, setUniboxAccount] = useState<string>('All Mailboxes');
   const [uniboxMessages, setUniboxMessages] = useState<any[]>([]);
+  const [uniboxCounts, setUniboxCounts] = useState<{ inbox: number; sent: number; spam: number; all: number }>({
+    inbox: 0,
+    sent: 0,
+    spam: 0,
+    all: 0
+  });
   const [selectedUniboxMsg, setSelectedUniboxMsg] = useState<any>(null);
   const [isSyncingUnibox, setIsSyncingUnibox] = useState<boolean>(false);
+  const [isMovingUniboxMsg, setIsMovingUniboxMsg] = useState<boolean>(false);
   const [replyText, setReplyText] = useState<string>('');
 
   const fetchUniboxMessages = async () => {
     try {
       const res = await fetch(`/api/unibox/messages?folder=${uniboxFolder}&account=${encodeURIComponent(uniboxAccount)}`);
       const data = await res.json();
+      if (data.counts) {
+        setUniboxCounts(data.counts);
+      }
       if (data.messages) {
         setUniboxMessages(data.messages);
         if (data.messages.length > 0 && (!selectedUniboxMsg || !data.messages.some((m: any) => m.id === selectedUniboxMsg.id))) {
@@ -512,7 +636,7 @@ export default function App() {
       const res = await fetch('/api/unibox/sync', { method: 'POST' });
       const data = await res.json();
       if (data.success) {
-        triggerToast('Unibox synced successfully from IMAP mailboxes!', 'success');
+        triggerToast('Unibox synced successfully from IMAP mailboxes (Inbox, Sent & Spam)!', 'success');
         fetchUniboxMessages();
       } else {
         triggerToast(`Sync failed: ${data.error || 'Unknown error'}`, 'error');
@@ -521,6 +645,56 @@ export default function App() {
       triggerToast(`Sync error: ${err.message}`, 'error');
     } finally {
       setIsSyncingUnibox(false);
+    }
+  };
+
+  const handleMoveUniboxMessage = async (msg: any, targetFolder: 'inbox' | 'spam') => {
+    if (!msg) return;
+    setIsMovingUniboxMsg(true);
+    try {
+      const res = await fetch('/api/unibox/move', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: msg.id,
+          messageId: msg.message_id,
+          accountEmail: msg.account_email,
+          targetFolder
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        triggerToast(
+          targetFolder === 'inbox' ? 'Moved to Primary Inbox (Not Spam).' : 'Moved message to Spam / Junk.',
+          'success'
+        );
+        await fetchUniboxMessages();
+      } else {
+        triggerToast(data.error || 'Could not move message', 'error');
+      }
+    } catch (err: any) {
+      triggerToast(`Move error: ${err.message}`, 'error');
+    } finally {
+      setIsMovingUniboxMsg(false);
+    }
+  };
+
+  const handleDeleteUniboxMessage = async (msg: any) => {
+    if (!msg) return;
+    setIsMovingUniboxMsg(true);
+    try {
+      const res = await fetch(`/api/unibox/messages/${msg.id}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (data.success) {
+        triggerToast('Message removed from Unibox.', 'info');
+        await fetchUniboxMessages();
+      } else {
+        triggerToast(data.error || 'Could not delete message', 'error');
+      }
+    } catch (err: any) {
+      triggerToast(`Delete error: ${err.message}`, 'error');
+    } finally {
+      setIsMovingUniboxMsg(false);
     }
   };
 
@@ -908,9 +1082,9 @@ export default function App() {
       lastName: newLeadLast.trim(),
       email: trimmedEmail,
       jobTitle: '',
-      company: newLeadCompany.trim() || (trimmedEmail.includes('@') ? trimmedEmail.split('@')[1] : ''),
+      company: newLeadCompany.trim() || (trimmedEmail.includes('@') ? getSafeCompanyFromDomain(trimmedEmail.split('@')[1]) : ''),
       location: '',
-      website: trimmedEmail.includes('@') ? trimmedEmail.split('@')[1] : '',
+      website: trimmedEmail.includes('@') ? getSafeCompanyFromDomain(trimmedEmail.split('@')[1]) : '',
       status: 'verified' as const,
       enriched: false
     };
@@ -2175,37 +2349,117 @@ export default function App() {
 
                     {/* Sending Speed & Limits */}
                     <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4">
-                      <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                        <Zap className="w-4 h-4 text-orange-500" /> Sending Limits &amp; Throttling
-                      </h3>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                          <Zap className="w-4 h-4 text-orange-500" /> Sending Limits &amp; Throttling
+                        </h3>
+                        {(() => {
+                          const combinedCapacity = inboxes
+                            .filter((acc) => campaignSettings.senderEmails.includes(acc.email))
+                            .reduce((sum, acc) => sum + (Number(acc.dailyLimit) || 50), 0);
+                          return (
+                            <div className="flex items-center gap-2 text-xs text-slate-500">
+                              <span>Selected inbox capacity: <strong className="text-slate-900 tabular-nums">{combinedCapacity.toLocaleString()}/day</strong></span>
+                              <button
+                                type="button"
+                                onClick={() => navigateTo('/sending-inboxes')}
+                                className="text-blue-600 hover:underline font-semibold cursor-pointer"
+                              >
+                                Adjust Inboxes
+                              </button>
+                            </div>
+                          );
+                        })()}
+                      </div>
+
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div className="flex flex-col gap-1.5">
-                          <label className="text-xs font-semibold text-slate-700">Max Emails Per Day</label>
-                          <input
-                            type="number"
-                            min={1}
-                            max={1000}
-                            value={campaignSettings.dailyLimit}
-                            onChange={(e) => {
-                              setCampaignSettings((prev) => ({ ...prev, dailyLimit: Math.max(1, Number(e.target.value) || 1) }));
-                              setSaveState('Saved just now');
-                            }}
-                            className="px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm font-semibold text-slate-900 outline-none focus:border-blue-500"
-                          />
+                        <div className="flex flex-col gap-2">
+                          <label className="text-xs font-semibold text-slate-700">Max Emails Per Day (Custom Limit)</label>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCampaignSettings((prev) => ({ ...prev, dailyLimit: Math.max(1, prev.dailyLimit - 50) }));
+                                setSaveState('Saved just now');
+                              }}
+                              className="px-3 py-2.5 border border-slate-200 hover:bg-slate-50 rounded-xl text-xs font-bold text-slate-700 cursor-pointer"
+                            >
+                              -50
+                            </button>
+                            <input
+                              type="number"
+                              min={1}
+                              max={50000}
+                              value={campaignSettings.dailyLimit}
+                              onChange={(e) => {
+                                setCampaignSettings((prev) => ({ ...prev, dailyLimit: Math.max(1, Math.min(50000, Number(e.target.value) || 1)) }));
+                                setSaveState('Saved just now');
+                              }}
+                              className="flex-1 px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm font-semibold text-slate-900 tabular-nums outline-none focus:border-blue-500"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCampaignSettings((prev) => ({ ...prev, dailyLimit: Math.min(50000, prev.dailyLimit + 50) }));
+                                setSaveState('Saved just now');
+                              }}
+                              className="px-3 py-2.5 border border-slate-200 hover:bg-slate-50 rounded-xl text-xs font-bold text-slate-700 cursor-pointer"
+                            >
+                              +50
+                            </button>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {[50, 100, 250, 500, 1000, 2500].map((preset) => (
+                              <button
+                                key={preset}
+                                type="button"
+                                onClick={() => {
+                                  setCampaignSettings((prev) => ({ ...prev, dailyLimit: preset }));
+                                  setSaveState('Saved just now');
+                                }}
+                                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition-colors tabular-nums ${
+                                  campaignSettings.dailyLimit === preset
+                                    ? 'bg-blue-600 text-white border-blue-600'
+                                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                                }`}
+                              >
+                                {preset.toLocaleString()}/day
+                              </button>
+                            ))}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const combined = inboxes
+                                  .filter((acc) => campaignSettings.senderEmails.includes(acc.email))
+                                  .reduce((sum, acc) => sum + (Number(acc.dailyLimit) || 50), 0);
+                                if (combined > 0) {
+                                  setCampaignSettings((prev) => ({ ...prev, dailyLimit: combined }));
+                                  setSaveState('Saved just now');
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100 cursor-pointer"
+                            >
+                              Match Inbox Capacity
+                            </button>
+                          </div>
                         </div>
-                        <div className="flex flex-col gap-1.5">
+
+                        <div className="flex flex-col gap-2">
                           <label className="text-xs font-semibold text-slate-700">Delay Between Emails (seconds)</label>
                           <input
                             type="number"
                             min={1}
-                            max={60}
+                            max={600}
                             value={campaignSettings.delaySeconds}
                             onChange={(e) => {
-                              setCampaignSettings((prev) => ({ ...prev, delaySeconds: Math.max(1, Number(e.target.value) || 1) }));
+                              setCampaignSettings((prev) => ({ ...prev, delaySeconds: Math.max(1, Math.min(600, Number(e.target.value) || 1)) }));
                               setSaveState('Saved just now');
                             }}
-                            className="px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm font-semibold text-slate-900 outline-none focus:border-blue-500"
+                            className="px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm font-semibold text-slate-900 tabular-nums outline-none focus:border-blue-500"
                           />
+                          <div className="text-[11px] text-slate-500">
+                            Randomized +/-30% human jitter is applied automatically. Recommended: 15–30s for Gmail &amp; Outlook deliverability.
+                          </div>
                         </div>
                       </div>
                     </div>
@@ -2468,6 +2722,28 @@ export default function App() {
                             </div>
                           </div>
                         </div>
+
+                        {campaignDiagnostics.transport?.ip && (
+                          <div className="border border-slate-200 rounded-xl p-3 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <span className="text-slate-500 font-medium">Mail Server IP &amp; Reverse DNS (PTR): </span>
+                              <span className="font-mono font-bold text-slate-900">{campaignDiagnostics.transport.ip}</span>
+                              <span className="text-slate-500"> &rarr; </span>
+                              <span className={`font-mono font-semibold ${campaignDiagnostics.transport.ptrMatchesHost ? 'text-emerald-700' : 'text-rose-600'}`}>
+                                {campaignDiagnostics.transport.ptrRecords?.length > 0 ? campaignDiagnostics.transport.ptrRecords.join(', ') : 'No PTR record'}
+                              </span>
+                            </div>
+                            <div className="font-semibold">
+                              {(campaignDiagnostics.transport.blacklists || []).some((b: any) => b.listed) ? (
+                                <span className="text-rose-600">
+                                  Listed on RBL: {(campaignDiagnostics.transport.blacklists || []).filter((b: any) => b.listed).map((b: any) => b.list).join(', ')}
+                                </span>
+                              ) : (
+                                <span className="text-emerald-700">Clean on all 4 major RBL blacklists</span>
+                              )}
+                            </div>
+                          </div>
+                        )}
 
                         <div className="border border-slate-200 rounded-xl overflow-hidden">
                           <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 font-semibold text-slate-700">
@@ -2785,6 +3061,7 @@ export default function App() {
                       <Mail className="w-4 h-4" />
                       <span>Inbox (Received)</span>
                     </div>
+                    <span className="text-xs font-mono tabular-nums text-slate-400">{uniboxCounts.inbox}</span>
                   </button>
                   <button
                     onClick={() => setUniboxFolder('sent')}
@@ -2796,6 +3073,21 @@ export default function App() {
                       <Send className="w-4 h-4" />
                       <span>Sent</span>
                     </div>
+                    <span className="text-xs font-mono tabular-nums text-slate-400">{uniboxCounts.sent}</span>
+                  </button>
+                  <button
+                    onClick={() => setUniboxFolder('spam')}
+                    className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
+                      uniboxFolder === 'spam' ? 'bg-rose-50 text-rose-700' : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <AlertCircle className="w-4 h-4" />
+                      <span>Spam / Junk</span>
+                    </div>
+                    <span className={`text-xs font-mono tabular-nums ${uniboxCounts.spam > 0 ? 'text-rose-600 font-bold' : 'text-slate-400'}`}>
+                      {uniboxCounts.spam}
+                    </span>
                   </button>
                   <button
                     onClick={() => setUniboxFolder('all')}
@@ -2807,6 +3099,7 @@ export default function App() {
                       <Inbox className="w-4 h-4" />
                       <span>All Messages</span>
                     </div>
+                    <span className="text-xs font-mono tabular-nums text-slate-400">{uniboxCounts.all}</span>
                   </button>
                 </nav>
               </aside>
@@ -2814,12 +3107,14 @@ export default function App() {
               {/* 2. MIDDLE PANE - MESSAGE LIST */}
               <section className="w-80 shrink-0 border-r border-slate-200 flex flex-col bg-white">
                 <div className="h-14 px-4 border-b border-slate-200 flex items-center justify-between">
-                  <h3 className="font-bold text-sm capitalize text-slate-800">{uniboxFolder} Messages ({uniboxMessages.length})</h3>
+                  <h3 className="font-bold text-sm capitalize text-slate-800">
+                    {uniboxFolder === 'spam' ? 'Spam / Junk' : uniboxFolder} Messages ({uniboxMessages.length})
+                  </h3>
                 </div>
                 <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
                   {uniboxMessages.length === 0 ? (
                     <div className="p-8 text-center text-slate-400 text-xs">
-                      No messages found in {uniboxFolder}. Click "Sync Now" above to fetch from Stalwart IMAP.
+                      No messages found in {uniboxFolder === 'spam' ? 'Spam / Junk' : uniboxFolder}. Click "Sync Now" above to fetch from Stalwart IMAP.
                     </div>
                   ) : (
                     uniboxMessages.map((msg) => {
@@ -2836,7 +3131,7 @@ export default function App() {
                             <span className="text-xs font-bold text-slate-900 truncate">
                               {msg.direction === 'inbound' ? msg.sender_email : `To: ${msg.recipient_email}`}
                             </span>
-                            <span className="text-[10px] text-slate-400">
+                            <span className="text-[10px] text-slate-400 tabular-nums">
                               {new Date(msg.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                             </span>
                           </div>
@@ -2853,14 +3148,50 @@ export default function App() {
               <section className="flex-1 flex flex-col bg-slate-50/30 min-w-0">
                 {selectedUniboxMsg ? (
                   <div className="flex-1 flex flex-col h-full overflow-hidden">
-                    <div className="p-5 border-b border-slate-200 bg-white">
-                      <h2 className="text-base font-bold text-slate-900 mb-1">{selectedUniboxMsg.subject || 'No Subject'}</h2>
-                      <div className="flex items-center gap-2 text-xs text-slate-500">
-                        <span>From: <strong className="text-slate-800">{selectedUniboxMsg.sender_email}</strong></span>
-                        <span>•</span>
-                        <span>To: <strong className="text-slate-800">{selectedUniboxMsg.recipient_email}</strong></span>
-                        <span>•</span>
-                        <span className="capitalize px-2 py-0.5 rounded bg-slate-100 text-[10px] font-semibold text-slate-600">{selectedUniboxMsg.folder}</span>
+                    <div className="p-5 border-b border-slate-200 bg-white flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <h2 className="text-base font-bold text-slate-900 mb-1">{selectedUniboxMsg.subject || 'No Subject'}</h2>
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                          <span>From: <strong className="text-slate-800">{selectedUniboxMsg.sender_email}</strong></span>
+                          <span>·</span>
+                          <span>To: <strong className="text-slate-800">{selectedUniboxMsg.recipient_email}</strong></span>
+                          <span>·</span>
+                          <span className={`capitalize font-semibold ${selectedUniboxMsg.folder === 'spam' ? 'text-rose-600' : 'text-slate-600'}`}>
+                            {selectedUniboxMsg.folder === 'spam' ? 'Spam / Junk' : selectedUniboxMsg.folder}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {selectedUniboxMsg.folder === 'spam' ? (
+                          <button
+                            onClick={() => handleMoveUniboxMessage(selectedUniboxMsg, 'inbox')}
+                            disabled={isMovingUniboxMsg}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5" />
+                            Not Spam (Move to Inbox)
+                          </button>
+                        ) : selectedUniboxMsg.folder === 'inbox' ? (
+                          <button
+                            onClick={() => handleMoveUniboxMessage(selectedUniboxMsg, 'spam')}
+                            disabled={isMovingUniboxMsg}
+                            className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <AlertCircle className="w-3.5 h-3.5" />
+                            Mark as Spam
+                          </button>
+                        ) : null}
+                        {selectedUniboxMsg.folder === 'spam' && (
+                          <button
+                            onClick={() => handleDeleteUniboxMessage(selectedUniboxMsg)}
+                            disabled={isMovingUniboxMsg}
+                            className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-rose-50 text-rose-600 text-xs font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -2907,54 +3238,236 @@ export default function App() {
           {/* ROUTE: /sending-inboxes */}
           {/* ======================================================== */}
           {currentPath === '/sending-inboxes' && (
-            <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-6">
-              <div className="flex justify-between items-center">
-                <h3 className="text-lg font-bold text-slate-900">/sending-inboxes Page ({inboxes.length})</h3>
-                <button
-                  onClick={() => {
-                    const email = prompt('Enter new mailbox email:', 'advisor@myclass.website');
-                    if (!email) return;
-                    setInboxes([...inboxes, {
-                      id: 'inbox-' + Math.random().toString(36).substring(2, 9),
-                      senderName: 'Academic Advisor',
-                      email: email.trim(),
-                      host: 'mail.myclass.website',
-                      port: 465,
-                      sentToday: 0,
-                      dailyLimit: 50
-                    }]);
-                    triggerToast('New inbox connected!', 'success');
-                  }}
-                  className="bg-blue-600 text-white font-bold px-4 py-2 rounded-xl text-xs cursor-pointer flex items-center gap-1.5"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Add Sending Account
-                </button>
-              </div>
-              <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 text-slate-600 text-xs uppercase border-b border-slate-200">
-                      <th className="p-3.5">Email</th>
-                      <th className="p-3.5">Host</th>
-                      <th className="p-3.5">Sent Today</th>
-                      <th className="p-3.5 text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="text-xs divide-y divide-slate-100">
-                    {inboxes.map(i => (
-                      <tr key={i.id} className="hover:bg-slate-50">
-                        <td className="p-3.5 font-bold font-mono text-slate-900">{i.email}</td>
-                        <td className="p-3.5 font-mono text-slate-600">{i.host}:{i.port}</td>
-                        <td className="p-3.5 font-semibold">{i.sentToday} / {i.dailyLimit}</td>
-                        <td className="p-3.5 text-right">
-                          <button onClick={() => setInboxes(inboxes.filter(x => x.id !== i.id))} className="text-rose-500 hover:text-rose-700 cursor-pointer">
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </td>
-                      </tr>
+            <div className="max-w-7xl mx-auto w-full flex flex-col gap-6 pb-12">
+              <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-5">
+                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+                  <div>
+                    <h3 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+                      <Server className="w-5 h-5 text-blue-600" />
+                      Sending Accounts &amp; Daily Email Limits ({inboxes.length})
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-1 tabular-nums">
+                      Combined daily sending capacity:{' '}
+                      <strong className="text-slate-900">
+                        {inboxes.reduce((sum, i) => sum + (Number(i.dailyLimit) || 50), 0).toLocaleString()} emails/day
+                      </strong>{' '}
+                      · Sent today:{' '}
+                      <strong className="text-slate-900">
+                        {inboxes.reduce((sum, i) => sum + (Number(i.sentToday) || 0), 0).toLocaleString()}
+                      </strong>
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => setShowAddInboxForm((v) => !v)}
+                    className="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-xl text-xs cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> {showAddInboxForm ? 'Close Form' : 'Add Sending Account'}
+                  </button>
+                </div>
+
+                {/* Add Sending Account Inline Form */}
+                {showAddInboxForm && (
+                  <form onSubmit={handleCreateSendingInbox} className="border border-slate-200 rounded-xl p-4 bg-slate-50 flex flex-col gap-3">
+                    <div className="text-xs font-bold text-slate-900">Connect New Sending Mailbox</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                      <input
+                        type="text"
+                        value={newInboxName}
+                        onChange={(e) => setNewInboxName(e.target.value)}
+                        placeholder="Sender Name (e.g. Alex)"
+                        className="px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white text-slate-900"
+                      />
+                      <input
+                        type="email"
+                        required
+                        value={newInboxEmail}
+                        onChange={(e) => setNewInboxEmail(e.target.value)}
+                        placeholder="advisor@myclass.website"
+                        className="px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white font-mono text-slate-900"
+                      />
+                      <input
+                        type="password"
+                        required
+                        value={newInboxPass}
+                        onChange={(e) => setNewInboxPass(e.target.value)}
+                        placeholder="Mailbox SMTP Password"
+                        className="px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white text-slate-900"
+                      />
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min={1}
+                          max={50000}
+                          value={newInboxDailyLimit}
+                          onChange={(e) => setNewInboxDailyLimit(Math.max(1, Number(e.target.value) || 50))}
+                          placeholder="Daily Limit"
+                          className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white tabular-nums text-slate-900"
+                        />
+                        <button
+                          type="submit"
+                          className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold cursor-pointer whitespace-nowrap"
+                        >
+                          Connect
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                )}
+
+                {/* Bulk Daily Limit Setter */}
+                <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/80 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-slate-900">Set Daily Sending Limit for All Inboxes</div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Pick a preset or enter any custom number (up to 50,000 emails/day per inbox).
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {[50, 100, 250, 500, 1000, 2500].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => handleBulkUpdateInboxLimits(preset)}
+                        disabled={savingInboxLimitId === 'bulk'}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer tabular-nums transition-colors ${
+                          bulkInboxDailyLimit === preset
+                            ? 'bg-blue-600 text-white border-blue-600'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {preset.toLocaleString()}/day
+                      </button>
                     ))}
-                  </tbody>
-                </table>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        min={1}
+                        max={50000}
+                        value={bulkInboxDailyLimit}
+                        onChange={(e) => setBulkInboxDailyLimit(Math.max(1, Math.min(50000, Number(e.target.value) || 1)))}
+                        className="w-24 px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold tabular-nums bg-white text-slate-900"
+                        aria-label="Custom daily limit for all inboxes"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleBulkUpdateInboxLimits()}
+                        disabled={savingInboxLimitId === 'bulk'}
+                        className="px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      >
+                        {savingInboxLimitId === 'bulk' ? 'Applying...' : 'Apply to All'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Per-Inbox Table with Custom Daily Limit Editor */}
+                <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 text-slate-600 text-xs font-semibold border-b border-slate-200">
+                        <th className="p-3.5">Mailbox</th>
+                        <th className="p-3.5">SMTP Server</th>
+                        <th className="p-3.5">Sent Today</th>
+                        <th className="p-3.5">Custom Daily Limit (Emails / Day)</th>
+                        <th className="p-3.5 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="text-xs divide-y divide-slate-100">
+                      {inboxes.map((i) => {
+                        const pct = Math.min(100, Math.round(((i.sentToday || 0) / Math.max(1, i.dailyLimit || 50)) * 100));
+                        return (
+                          <tr key={i.id} className="hover:bg-slate-50/70">
+                            <td className="p-3.5">
+                              <div className="font-bold font-mono text-slate-900">{i.email}</div>
+                              <div className="text-slate-500 mt-0.5">{i.senderName}</div>
+                            </td>
+                            <td className="p-3.5 font-mono text-slate-600">{i.host}:{i.port}</td>
+                            <td className="p-3.5 min-w-[150px]">
+                              <div className="font-semibold text-slate-800 tabular-nums">
+                                {i.sentToday} / {Number(i.dailyLimit).toLocaleString()}
+                              </div>
+                              <div className="mt-1.5 h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
+                                <div className="h-full bg-blue-600 rounded-full" style={{ width: `${pct}%` }} />
+                              </div>
+                            </td>
+                            <td className="p-3.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = Math.max(1, (Number(i.dailyLimit) || 50) - 25);
+                                    setInboxes((prev) => prev.map((x) => (x.email === i.email ? { ...x, dailyLimit: next } : x)));
+                                  }}
+                                  className="px-2 py-1 border border-slate-200 hover:bg-slate-100 rounded-lg font-bold text-slate-700 cursor-pointer"
+                                >
+                                  -25
+                                </button>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={50000}
+                                  value={i.dailyLimit}
+                                  onChange={(e) => {
+                                    const next = Math.max(1, Math.min(50000, Number(e.target.value) || 1));
+                                    setInboxes((prev) => prev.map((x) => (x.email === i.email ? { ...x, dailyLimit: next } : x)));
+                                  }}
+                                  className="w-24 px-2.5 py-1 border border-slate-300 rounded-lg font-mono font-semibold text-slate-900 tabular-nums bg-white"
+                                  aria-label={`Daily limit for ${i.email}`}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = Math.min(50000, (Number(i.dailyLimit) || 50) + 50);
+                                    setInboxes((prev) => prev.map((x) => (x.email === i.email ? { ...x, dailyLimit: next } : x)));
+                                  }}
+                                  className="px-2 py-1 border border-slate-200 hover:bg-slate-100 rounded-lg font-bold text-slate-700 cursor-pointer"
+                                >
+                                  +50
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveInboxDailyLimit(i)}
+                                  disabled={savingInboxLimitId === i.id}
+                                  className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-semibold cursor-pointer disabled:opacity-50"
+                                >
+                                  {savingInboxLimitId === i.id ? 'Saving...' : 'Save'}
+                                </button>
+                              </div>
+                            </td>
+                            <td className="p-3.5 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-2">
+                                {i.sentToday > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleResetInboxTodayCount(i)}
+                                    className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg hover:bg-slate-100 cursor-pointer"
+                                  >
+                                    Reset Today
+                                  </button>
+                                )}
+                                <button
+                                  onClick={async () => {
+                                    try {
+                                      await fetch(`/api/accounts/${i.id}`, { method: 'DELETE' });
+                                    } catch {
+                                      // ignore
+                                    }
+                                    setInboxes(inboxes.filter((x) => x.id !== i.id));
+                                    triggerToast(`Removed ${i.email}`, 'info');
+                                  }}
+                                  className="text-rose-500 hover:text-rose-700 p-1 cursor-pointer"
+                                  title="Remove inbox"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
           )}
@@ -3720,18 +4233,21 @@ export default function App() {
                       const existingEmails = new Set(leads.map((l) => l.email.toLowerCase()));
                       const fresh = raw.filter((email) => !existingEmails.has(email.toLowerCase()));
                       const now = Date.now();
-                      const newBulk = fresh.map((email, idx) => ({
-                        id: now + idx,
-                        firstName: email.split('@')[0],
-                        lastName: '',
-                        email,
-                        jobTitle: 'Lead',
-                        company: email.split('@')[1] || 'Domain',
-                        location: 'Global',
-                        website: email.split('@')[1] || '',
-                        status: 'verified' as const,
-                        enriched: false
-                      }));
+                      const newBulk = fresh.map((email, idx) => {
+                        const dom = email.split('@')[1] || '';
+                        return {
+                          id: now + idx,
+                          firstName: email.split('@')[0],
+                          lastName: '',
+                          email,
+                          jobTitle: '',
+                          company: getSafeCompanyFromDomain(dom),
+                          location: '',
+                          website: getSafeCompanyFromDomain(dom),
+                          status: 'verified' as const,
+                          enriched: false
+                        };
+                      });
                       setLeads((prev) => [...newBulk, ...prev]);
                       setShowAddLeadModal(false);
                       setAddLeadMode('finder');
@@ -3811,10 +4327,10 @@ export default function App() {
                             firstName: (firstIdx >= 0 && cols[firstIdx]) || email.split('@')[0],
                             lastName: (lastIdx >= 0 && cols[lastIdx]) || '',
                             email,
-                            jobTitle: (titleIdx >= 0 && cols[titleIdx]) || 'Lead',
-                            company: (companyIdx >= 0 && cols[companyIdx]) || domain,
+                            jobTitle: (titleIdx >= 0 && cols[titleIdx]) || '',
+                            company: (companyIdx >= 0 && cols[companyIdx]) || getSafeCompanyFromDomain(domain),
                             location: '',
-                            website: domain,
+                            website: getSafeCompanyFromDomain(domain),
                             status: 'verified' as const,
                             enriched: false
                           });
