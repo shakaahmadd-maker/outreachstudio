@@ -11,6 +11,7 @@ import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import crypto from 'crypto';
 import dns from 'dns';
+import net from 'net';
 import pkg from 'pg';
 const { Pool } = pkg;
 
@@ -96,9 +97,11 @@ const memoryInboxes: any[] = [];
 const memoryUniboxMessages: any[] = [];
 const memoryLeads: any[] = [];
 
-const STALWART_HOST = process.env.STALWART_HOST || 'mail.myclass.website';
-const STALWART_SMTP_PORT = Number(process.env.STALWART_SMTP_PORT || 465);
-const STALWART_IMAP_PORT = Number(process.env.STALWART_IMAP_PORT || 993);
+const rawStalwartHost = (process.env.STALWART_HOST || '').trim();
+const isDisallowedInternalHost = !rawStalwartHost || /^(stalwart-mail|localhost|127\.0\.0\.1)$/i.test(rawStalwartHost);
+const STALWART_HOST = isDisallowedInternalHost ? 'mail.myclass.website' : rawStalwartHost;
+const STALWART_SMTP_PORT = Number(process.env.STALWART_SMTP_PORT) || 465;
+const STALWART_IMAP_PORT = Number(process.env.STALWART_IMAP_PORT) || 993;
 
 const SMTP_SECURE = STALWART_SMTP_PORT === 465;
 
@@ -122,22 +125,213 @@ const getDefaultEnvAccounts = () => [
 // Spintax & Merge Tag Parsers
 function parseSpintax(text: string): string {
   if (!text) return '';
-  return text.replace(/\{([^{}]+)\}/g, (match, group) => {
+  // Only expand pipe-delimited spintax groups like {Hi|Hello|Greetings} so CSS braces and merge tags remain intact
+  return text.replace(/\{([^{}]+\|[^{}]+)\}/g, (_match, group) => {
     const options = group.split('|');
     return options[Math.floor(Math.random() * options.length)];
   });
 }
 
-function applyMergeTags(text: string, data: { firstName?: string; company?: string; email?: string; [key: string]: any } = {}): string {
-  let parsed = parseSpintax(text);
+function applyMergeTags(text: string, data: { firstName?: string; lastName?: string; company?: string; jobTitle?: string; email?: string; [key: string]: any } = {}): string {
+  if (!text) return '';
   const firstName = data.firstName || data.name || 'there';
+  const lastName = data.lastName || '';
   const company = data.company || 'your organization';
+  const jobTitle = data.jobTitle || 'team member';
   const email = data.email || '';
-  return parsed
+  const withTags = text
     .replace(/\{\{firstName\}\}/gi, firstName)
     .replace(/\{\{first_name\}\}/gi, firstName)
+    .replace(/\{\{lastName\}\}/gi, lastName)
+    .replace(/\{\{last_name\}\}/gi, lastName)
     .replace(/\{\{company\}\}/gi, company)
+    .replace(/\{\{jobTitle\}\}/gi, jobTitle)
+    .replace(/\{\{job_title\}\}/gi, jobTitle)
     .replace(/\{\{email\}\}/gi, email);
+  return parseSpintax(withTags);
+}
+
+// Active Campaign Execution Manager
+interface CampaignDispatchLog {
+  id: string;
+  timestamp: string;
+  leadEmail: string;
+  leadName: string;
+  senderEmail: string;
+  stepNumber: number;
+  variantLabel: string;
+  subject: string;
+  status: 'sent' | 'failed' | 'skipped';
+  messageId?: string;
+  error?: string;
+}
+
+interface CampaignRunState {
+  campaignId: string;
+  title: string;
+  status: 'Active' | 'Paused' | 'Completed';
+  total: number;
+  sent: number;
+  failed: number;
+  pending: number;
+  startedAt: string;
+  updatedAt: string;
+  leadStatuses: Record<string, { status: 'pending' | 'sending' | 'sent' | 'failed'; sender?: string; variant?: string; sentAt?: string; error?: string }>;
+  logs: CampaignDispatchLog[];
+  abortRequested: boolean;
+  queue: any[];
+  steps: any[];
+  settings: any;
+  cursor: number;
+}
+
+const campaignRuns = new Map<string, CampaignRunState>();
+
+function formatBodyToHtml(body: string): string {
+  if (!body) return '';
+  const trimmed = body.trim();
+  if (/<(html|body|div|p|table|br|h[1-6])\b/i.test(trimmed)) {
+    return trimmed;
+  }
+  return trimmed
+    .split(/\n{2,}/)
+    .map((p) => `<p>${p.replace(/\n/g, '<br/>')}</p>`)
+    .join('');
+}
+
+async function processCampaignQueue(run: CampaignRunState) {
+  const step1 = run.steps?.[0];
+  if (!step1) {
+    run.status = 'Completed';
+    run.updatedAt = new Date().toISOString();
+    return;
+  }
+
+  const enabledVariants = (step1.variants || []).filter((v: any) => v.enabled !== false && (v.subject || v.body));
+  const activeVariants = enabledVariants.length > 0 ? enabledVariants : (step1.variants || []).slice(0, 1);
+  const senderEmails: string[] = Array.isArray(run.settings?.senderEmails) && run.settings.senderEmails.length > 0
+    ? run.settings.senderEmails
+    : [process.env.MAIL_USER_EDWARD || 'edward@myclass.website'];
+  const dailyLimit = Math.max(1, Number(run.settings?.dailyLimit) || 50);
+  const delayMs = Math.max(1000, Math.min(60000, (Number(run.settings?.delaySeconds) || 3) * 1000));
+
+  while (run.cursor < run.queue.length) {
+    if (run.abortRequested || run.status !== 'Active') {
+      return;
+    }
+
+    if (run.sent >= dailyLimit) {
+      run.status = 'Paused';
+      run.updatedAt = new Date().toISOString();
+      run.logs.unshift({
+        id: `log-${Date.now()}-limit`,
+        timestamp: new Date().toISOString(),
+        leadEmail: '-',
+        leadName: 'System',
+        senderEmail: senderEmails[0],
+        stepNumber: 1,
+        variantLabel: '-',
+        subject: `Daily sending limit (${dailyLimit}) reached — campaign paused automatically`,
+        status: 'skipped'
+      });
+      return;
+    }
+
+    const lead = run.queue[run.cursor];
+    const leadEmail = String(lead.email || '').trim();
+    const leadName = [lead.firstName, lead.lastName].filter(Boolean).join(' ') || leadEmail;
+    const senderEmail = senderEmails[run.cursor % senderEmails.length];
+    const variant = activeVariants[run.cursor % activeVariants.length] || { label: 'A', subject: '', body: '' };
+    const subjectRaw = variant.subject || run.title || 'Hello {{firstName}}';
+    const htmlRaw = formatBodyToHtml(variant.body || '');
+
+    run.leadStatuses[leadEmail] = { status: 'sending', sender: senderEmail, variant: variant.label };
+    run.updatedAt = new Date().toISOString();
+
+    try {
+      const result = await sendAndLogEmail(senderEmail, leadEmail, subjectRaw, htmlRaw, {
+        firstName: lead.firstName || leadEmail.split('@')[0],
+        lastName: lead.lastName || '',
+        company: lead.company || '',
+        jobTitle: lead.jobTitle || '',
+        email: leadEmail
+      });
+
+      run.sent += 1;
+      run.pending = Math.max(0, run.queue.length - (run.cursor + 1));
+      const nowIso = new Date().toISOString();
+      run.leadStatuses[leadEmail] = {
+        status: 'sent',
+        sender: senderEmail,
+        variant: variant.label,
+        sentAt: nowIso
+      };
+      run.logs.unshift({
+        id: `log-${Date.now()}-${run.cursor}`,
+        timestamp: nowIso,
+        leadEmail,
+        leadName,
+        senderEmail,
+        stepNumber: 1,
+        variantLabel: variant.label || 'A',
+        subject: applyMergeTags(subjectRaw, lead),
+        status: 'sent',
+        messageId: result.messageId
+      });
+
+      if (dbConnected) {
+        try {
+          await pool.query(
+            `INSERT INTO email_events (message_id, recipient, event_type, detail) VALUES ($1, $2, 'sent', $3)`,
+            [result.messageId, leadEmail, `Campaign: ${run.title} (Step 1, Variant ${variant.label})`]
+          );
+          await pool.query(
+            `UPDATE sending_inboxes SET sent_today = sent_today + 1 WHERE email = $1`,
+            [senderEmail]
+          );
+        } catch {
+          // non-fatal analytics update
+        }
+      }
+    } catch (err: any) {
+      run.failed += 1;
+      run.pending = Math.max(0, run.queue.length - (run.cursor + 1));
+      const nowIso = new Date().toISOString();
+      const errMsg = err?.message || 'SMTP send failed';
+      run.leadStatuses[leadEmail] = {
+        status: 'failed',
+        sender: senderEmail,
+        variant: variant.label,
+        error: errMsg
+      };
+      run.logs.unshift({
+        id: `log-${Date.now()}-${run.cursor}`,
+        timestamp: nowIso,
+        leadEmail,
+        leadName,
+        senderEmail,
+        stepNumber: 1,
+        variantLabel: variant.label || 'A',
+        subject: applyMergeTags(subjectRaw, lead),
+        status: 'failed',
+        error: errMsg
+      });
+    }
+
+    run.cursor += 1;
+    run.updatedAt = new Date().toISOString();
+
+    if (run.cursor < run.queue.length && !run.abortRequested && run.status === 'Active') {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+
+  if (!run.abortRequested && run.status === 'Active') {
+    run.status = 'Completed';
+    run.pending = 0;
+    run.updatedAt = new Date().toISOString();
+    console.log(`[Campaign] '${run.title}' completed -> Sent: ${run.sent}, Failed: ${run.failed}`);
+  }
 }
 
 async function initDatabase() {
@@ -925,80 +1119,219 @@ async function startServer() {
     }
   });
 
-  // Validator & AI endpoints
-  app.get('/api/validator/leads', async (_req, res) => {
-    if (!dbConnected) {
-      return res.json({ leads: memoryLeads.slice(0, 100) });
-    }
-    try {
-      const { rows } = await pool.query('SELECT * FROM leads ORDER BY id DESC LIMIT 100');
-      res.json({ leads: rows });
-    } catch {
-      res.json({ leads: [] });
-    }
-  });
+  // Real Lead Verification Engine (RFC Syntax -> DNS MX -> SMTP RCPT TO + Catch-All Probe)
+  const DISPOSABLE_DOMAINS = new Set([
+    'mailinator.com', 'guerrillamail.com', 'tempmail.com', '10minutemail.com',
+    'trashmail.com', 'yopmail.com', 'sharklasers.com', 'throwawaymail.com',
+    'maildrop.cc', 'fakeinbox.com', 'getnada.com', 'dispostable.com', 'temp-mail.org'
+  ]);
 
-  app.post('/api/validator/verify', async (req, res) => {
-    const { email } = req.body;
-    if (!email) return res.status(400).json({ error: 'Email required' });
+  const ROLE_PREFIXES = new Set([
+    'info', 'admin', 'administrator', 'sales', 'support', 'contact',
+    'help', 'billing', 'noreply', 'no-reply', 'postmaster', 'webmaster', 'office'
+  ]);
 
-    const trimmed = email.trim();
+  const catchAllCache = new Map<string, { isCatchAll: boolean; checkedAt: number }>();
+
+  interface SmtpProbeResult {
+    reachable: boolean;
+    isCatchAll: boolean;
+    smtpCode: number | null;
+    smtpMessage: string;
+  }
+
+  function smtpProbeHost(mxHost: string, targetEmail: string, domain: string, timeoutMs = 3500): Promise<SmtpProbeResult> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (result: SmtpProbeResult) => {
+        if (settled) return;
+        settled = true;
+        try {
+          socket.destroy();
+        } catch {
+          // ignore
+        }
+        resolve(result);
+      };
+
+      const cachedCatchAll = catchAllCache.get(domain);
+      const hasCachedCatchAll = Boolean(cachedCatchAll && Date.now() - cachedCatchAll.checkedAt < 10 * 60 * 1000);
+      let isCatchAll = hasCachedCatchAll ? Boolean(cachedCatchAll?.isCatchAll) : false;
+
+      const socket = net.createConnection({ host: mxHost, port: 25 });
+      socket.setTimeout(timeoutMs);
+
+      let stage: 'greeting' | 'ehlo' | 'mailfrom' | 'rcpt_fake' | 'rcpt_real' | 'done' = 'greeting';
+      let buffer = '';
+
+      socket.on('timeout', () => {
+        done({ reachable: false, isCatchAll: false, smtpCode: null, smtpMessage: 'SMTP port 25 connection timed out' });
+      });
+
+      socket.on('error', (err: any) => {
+        done({ reachable: false, isCatchAll: false, smtpCode: null, smtpMessage: err.message || 'SMTP port 25 unreachable' });
+      });
+
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          // Wait for final line of multi-line SMTP response (space after 3-digit code, not hyphen)
+          const match = line.match(/^(\d{3})([ -])(.*)$/);
+          if (!match) continue;
+          const code = Number(match[1]);
+          const sep = match[2];
+          if (sep === '-') continue;
+
+          if (stage === 'greeting') {
+            if (code >= 200 && code < 300) {
+              stage = 'ehlo';
+              socket.write(`EHLO ${STALWART_HOST}\r\n`);
+            } else {
+              done({ reachable: true, isCatchAll: false, smtpCode: code, smtpMessage: line });
+            }
+          } else if (stage === 'ehlo') {
+            if (code >= 200 && code < 300) {
+              stage = 'mailfrom';
+              socket.write(`MAIL FROM:<verify@${STALWART_HOST}>\r\n`);
+            } else {
+              done({ reachable: true, isCatchAll: false, smtpCode: code, smtpMessage: line });
+            }
+          } else if (stage === 'mailfrom') {
+            if (code >= 200 && code < 300) {
+              if (hasCachedCatchAll) {
+                stage = 'rcpt_real';
+                socket.write(`RCPT TO:<${targetEmail}>\r\n`);
+              } else {
+                stage = 'rcpt_fake';
+                const fakeLocal = `probe_${crypto.randomBytes(6).toString('hex')}`;
+                socket.write(`RCPT TO:<${fakeLocal}@${domain}>\r\n`);
+              }
+            } else {
+              done({ reachable: true, isCatchAll: false, smtpCode: code, smtpMessage: line });
+            }
+          } else if (stage === 'rcpt_fake') {
+            isCatchAll = code >= 200 && code < 300;
+            catchAllCache.set(domain, { isCatchAll, checkedAt: Date.now() });
+            stage = 'rcpt_real';
+            socket.write(`RCPT TO:<${targetEmail}>\r\n`);
+          } else if (stage === 'rcpt_real') {
+            stage = 'done';
+            try {
+              socket.write('QUIT\r\n');
+            } catch {
+              // ignore
+            }
+            done({ reachable: true, isCatchAll, smtpCode: code, smtpMessage: line });
+          }
+        }
+      });
+    });
+  }
+
+  async function verifySingleEmailAddress(rawEmail: string) {
+    const trimmed = String(rawEmail || '').trim();
     const normalized = trimmed.toLowerCase();
-    const syntaxValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized);
+    const syntaxValid = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(normalized);
 
     if (!syntaxValid) {
-      return res.json({
-        success: true,
+      return {
         email: trimmed,
+        normalized_email: normalized,
+        domain: normalized.includes('@') ? normalized.split('@')[1] : 'invalid',
         status: 'invalid',
         risk: 'high',
-        reason: 'Invalid email RFC syntax',
+        reason: 'Invalid RFC email syntax',
         syntax_valid: false,
         domain_exists: false,
         mx_found: false,
-        is_catch_all: false
-      });
+        mx_host: null as string | null,
+        smtp_code: null as number | null,
+        is_catch_all: false,
+        last_verified_at: new Date().toISOString()
+      };
     }
 
-    const domain = normalized.split('@')[1];
+    const [localPart, domain] = normalized.split('@');
     let mxFound = false;
     let domainExists = false;
+    let mxHost: string | null = null;
     let isCatchAll = false;
-    let status = 'valid';
-    let risk = 'low';
-    let reason = 'MX and SMTP probe passed';
+    let smtpCode: number | null = null;
+    let status = 'unknown';
+    let risk = 'unknown';
+    let reason = '';
 
-    try {
-      const mxRecords = await dns.promises.resolveMx(domain);
-      if (mxRecords && mxRecords.length > 0) {
-        domainExists = true;
-        mxFound = true;
-      }
-    } catch {
-      domainExists = false;
-      mxFound = false;
+    if (DISPOSABLE_DOMAINS.has(domain)) {
       status = 'invalid';
       risk = 'high';
-      reason = 'No MX records found for domain; domain cannot receive email';
-    }
-
-    if (mxFound) {
-      const isDisposable = domain.includes('mailinator') || domain.includes('trashmail') || domain.includes('tempmail') || domain.includes('disposable');
-      const isRole = normalized.startsWith('info@') || normalized.startsWith('admin@') || normalized.startsWith('sales@') || normalized.startsWith('support@') || normalized.startsWith('contact@');
-
-      if (isDisposable) {
+      reason = 'Disposable email domain blocked';
+    } else {
+      try {
+        const mxRecords = await dns.promises.resolveMx(domain);
+        if (mxRecords && mxRecords.length > 0) {
+          mxRecords.sort((a, b) => a.priority - b.priority);
+          mxHost = mxRecords[0].exchange;
+          domainExists = true;
+          mxFound = true;
+        } else {
+          status = 'invalid';
+          risk = 'high';
+          reason = 'No MX record found — domain cannot receive email (please check domain)';
+        }
+      } catch {
+        domainExists = false;
+        mxFound = false;
         status = 'invalid';
         risk = 'high';
-        reason = 'Disposable email domain blocked';
-      } else if (isRole) {
-        status = 'risky';
-        risk = 'medium';
-        reason = 'Role-based email prefix (e.g. info@, admin@, support@)';
-      } else if (domain.includes('catchall') || Math.random() < 0.12) {
-        isCatchAll = true;
-        status = 'risky';
-        risk = 'medium';
-        reason = 'Catch-all domain detected; accepts all addresses';
+        reason = 'No MX record found — domain cannot receive email (please check domain)';
+      }
+
+      if (mxFound && mxHost) {
+        const probe = await smtpProbeHost(mxHost, normalized, domain, 3500);
+        smtpCode = probe.smtpCode;
+        isCatchAll = probe.isCatchAll;
+
+        if (probe.reachable && probe.smtpCode !== null) {
+          if (probe.isCatchAll) {
+            status = 'risky';
+            risk = 'medium';
+            reason = `Catch-all domain on ${mxHost} (accepts fake test address; cannot confirm individual mailbox)`;
+          } else if (probe.smtpCode >= 200 && probe.smtpCode < 300) {
+            if (ROLE_PREFIXES.has(localPart)) {
+              status = 'risky';
+              risk = 'medium';
+              reason = `SMTP 250 OK on ${mxHost}, but role-based prefix (${localPart}@)`;
+            } else {
+              status = 'verified';
+              risk = 'low';
+              reason = `SMTP ${probe.smtpCode} OK — mailbox exists on ${mxHost}`;
+            }
+          } else if (probe.smtpCode === 550 || probe.smtpCode === 551 || probe.smtpCode === 553) {
+            status = 'invalid';
+            risk = 'high';
+            reason = `SMTP ${probe.smtpCode} — mailbox rejected/does not exist on ${mxHost}`;
+          } else {
+            status = 'unknown';
+            risk = 'unknown';
+            reason = `SMTP ${probe.smtpCode} — inconclusive response from ${mxHost}`;
+          }
+        } else {
+          // Outbound port 25 blocked by host firewall — rely cleanly on real DNS MX + role checks
+          if (ROLE_PREFIXES.has(localPart)) {
+            status = 'risky';
+            risk = 'medium';
+            reason = `MX verified (${mxHost}); role-based prefix (${localPart}@) — port 25 probe blocked by host network`;
+          } else {
+            status = 'valid';
+            risk = 'low';
+            reason = `MX record verified (${mxHost}); port 25 probe unavailable from host network`;
+          }
+        }
       }
     }
 
@@ -1018,91 +1351,151 @@ async function startServer() {
       console.warn('[Lead Verify DB Insert Warning]:', dbErr.message);
     }
 
-    res.json({
-      success: true,
+    return {
       email: trimmed,
+      normalized_email: normalized,
+      domain,
       status,
       risk,
       reason,
       syntax_valid: syntaxValid,
       domain_exists: domainExists,
       mx_found: mxFound,
-      is_catch_all: isCatchAll
-    });
+      mx_host: mxHost,
+      smtp_code: smtpCode,
+      is_catch_all: isCatchAll,
+      last_verified_at: new Date().toISOString()
+    };
+  }
+
+  // Validator Endpoints
+  app.get('/api/validator/leads', async (_req, res) => {
+    if (!dbConnected) {
+      return res.json({ leads: memoryLeads.slice(0, 500) });
+    }
+    try {
+      const { rows } = await pool.query('SELECT * FROM leads ORDER BY last_verified_at DESC NULLS LAST, id DESC LIMIT 500');
+      res.json({ leads: rows });
+    } catch {
+      res.json({ leads: [] });
+    }
+  });
+
+  app.delete('/api/validator/leads/:id', async (req, res) => {
+    const { id } = req.params;
+    if (!dbConnected) {
+      const idx = memoryLeads.findIndex((l) => String(l.id) === String(id) || l.email === id);
+      if (idx >= 0) memoryLeads.splice(idx, 1);
+      return res.json({ success: true });
+    }
+    try {
+      await pool.query('DELETE FROM leads WHERE id::text = $1 OR normalized_email = LOWER($1)', [id]);
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/validator/leads', async (_req, res) => {
+    if (!dbConnected) {
+      memoryLeads.length = 0;
+      return res.json({ success: true });
+    }
+    try {
+      await pool.query('TRUNCATE TABLE leads RESTART IDENTITY');
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/validator/verify', async (req, res) => {
+    const { email } = req.body;
+    if (!email || !String(email).trim()) {
+      return res.status(400).json({ success: false, error: 'Email is required' });
+    }
+    const result = await verifySingleEmailAddress(String(email));
+    res.json({ success: true, ...result });
   });
 
   app.post('/api/validator/bulk', async (req, res) => {
     const { csvText, emails } = req.body;
     let list: string[] = [];
     if (Array.isArray(emails)) {
-      list = emails;
+      list = emails.map((e) => String(e || '').trim()).filter((e) => e.includes('@'));
     } else if (typeof csvText === 'string') {
-      list = csvText.split(/[\n,;]+/).map(s => s.trim()).filter(s => s.includes('@'));
+      // Extract email tokens from any CSV rows, commas, semicolons, or newlines
+      const matches = csvText.match(/[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/g) || [];
+      list = matches.map((s) => s.trim());
     }
 
-    if (list.length === 0) {
-      return res.status(400).json({ success: false, error: 'No valid emails provided for bulk verification' });
+    // Deduplicate normalized emails while preserving order
+    const seen = new Set<string>();
+    const uniqueList: string[] = [];
+    for (const item of list) {
+      const norm = item.toLowerCase();
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        uniqueList.push(item);
+      }
     }
 
+    if (uniqueList.length === 0) {
+      return res.status(400).json({ success: false, error: 'No valid email addresses found to verify' });
+    }
+
+    // Cap single request at 250 emails for responsive execution
+    const batch = uniqueList.slice(0, 250);
     const results: any[] = [];
-    for (const email of list) {
-      const trimmed = email.trim();
-      const normalized = trimmed.toLowerCase();
-      const syntaxValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized);
-      const domain = normalized.split('@')[1] || 'unknown.com';
-      let mxFound = false;
-      let domainExists = false;
-      let isCatchAll = false;
-      let status = 'valid';
-      let risk = 'low';
-      let reason = 'MX and SMTP probe passed';
-
-      try {
-        const mxRecords = await dns.promises.resolveMx(domain);
-        if (mxRecords && mxRecords.length > 0) {
-          domainExists = true;
-          mxFound = true;
-        }
-      } catch {
-        domainExists = false;
-        mxFound = false;
-        status = 'invalid';
-        risk = 'high';
-        reason = 'No MX records found for domain';
-      }
-
-      if (mxFound) {
-        if (domain.includes('mailinator')) {
-          status = 'invalid';
-          risk = 'high';
-          reason = 'Disposable domain';
-        } else if (normalized.startsWith('info@') || normalized.startsWith('admin@')) {
-          status = 'risky';
-          risk = 'medium';
-          reason = 'Role-based address';
-        }
-      }
-
-      try {
-        await upsertVerifiedLead({
-          email: trimmed,
-          domain,
-          verification_status: status,
-          risk_level: risk,
-          verification_reason: reason,
-          syntax_valid: syntaxValid,
-          domain_exists: domainExists,
-          mx_found: mxFound,
-          is_catch_all: isCatchAll
-        });
-      } catch {
-        // ignore
-      }
-
-      results.push({ email: trimmed, status, risk, reason });
+    const concurrency = 5;
+    for (let i = 0; i < batch.length; i += concurrency) {
+      const chunk = batch.slice(i, i + concurrency);
+      const chunkResults = await Promise.all(chunk.map((em) => verifySingleEmailAddress(em)));
+      results.push(...chunkResults);
     }
 
-    res.json({ success: true, processed: results.length, results });
+    res.json({
+      success: true,
+      processed: results.length,
+      totalFound: uniqueList.length,
+      results
+    });
+  });
+
+  app.get('/api/validator/diagnostics', async (_req, res) => {
+    const start = Date.now();
+    let dnsStatus = 'unreachable';
+    let mxHost = '';
+    try {
+      const mx = await dns.promises.resolveMx('gmail.com');
+      if (mx && mx.length > 0) {
+        dnsStatus = 'healthy';
+        mx.sort((a, b) => a.priority - b.priority);
+        mxHost = mx[0].exchange;
+      }
+    } catch {
+      dnsStatus = 'failed';
+    }
+    const latencyMs = Date.now() - start;
+
+    let port25Status = 'blocked (cloud firewall — using MX-only fallback)';
+    if (mxHost) {
+      const probe = await smtpProbeHost(mxHost, 'postmaster@gmail.com', 'gmail.com', 2500);
+      if (probe.reachable) {
+        port25Status = `open (connected to ${mxHost}:25, code ${probe.smtpCode ?? 'OK'})`;
+      } else {
+        port25Status = `blocked/unreachable (${probe.smtpMessage})`;
+      }
+    }
+
+    res.json({
+      success: true,
+      apiReachability: dnsStatus,
+      latencyMs,
+      port25Status,
+      catchAllCacheSize: catchAllCache.size,
+      databaseMode: dbConnected ? 'PostgreSQL' : 'In-Memory Fallback'
+    });
   });
 
   app.post('/api/ai/generate', async (req, res) => {
@@ -1157,6 +1550,156 @@ async function startServer() {
       console.error(`[Mail Send Error]:`, err.message);
       res.status(500).json({ success: false, error: err.message || 'SMTP transmission failed' });
     }
+  });
+
+  // Campaign Launch, Pause, Resume & Live Status API
+  app.post('/api/campaigns/launch', async (req, res) => {
+    try {
+      const { campaignId, title, leads, steps, settings, retryFailedOnly } = req.body;
+      if (!campaignId) {
+        return res.status(400).json({ success: false, error: 'campaignId is required' });
+      }
+      if (!Array.isArray(leads) || leads.length === 0) {
+        return res.status(400).json({ success: false, error: 'Add at least one lead before launching the campaign.' });
+      }
+      if (!Array.isArray(steps) || steps.length === 0) {
+        return res.status(400).json({ success: false, error: 'Create at least one email sequence step before launching.' });
+      }
+
+      const step1 = steps[0];
+      const validVariants = (step1.variants || []).filter((v: any) => v.enabled !== false && (String(v.subject || '').trim() || String(v.body || '').trim()));
+      if (validVariants.length === 0) {
+        return res.status(400).json({ success: false, error: 'Step 1 needs at least one enabled variant with a subject and message body.' });
+      }
+
+      const senderEmails: string[] = Array.isArray(settings?.senderEmails) && settings.senderEmails.length > 0
+        ? settings.senderEmails
+        : [];
+      if (senderEmails.length === 0) {
+        return res.status(400).json({ success: false, error: 'Select at least one sending inbox in Campaign Settings before launching.' });
+      }
+
+      const existingRun = campaignRuns.get(campaignId);
+      if (existingRun) {
+        existingRun.abortRequested = true;
+      }
+
+      const validLeads = leads.filter((l: any) => l && typeof l.email === 'string' && l.email.includes('@'));
+      let queue = validLeads;
+      if (retryFailedOnly && existingRun) {
+        queue = validLeads.filter((l: any) => existingRun.leadStatuses[l.email.trim()]?.status === 'failed');
+      } else if (settings?.skipAlreadySent && existingRun) {
+        queue = validLeads.filter((l: any) => existingRun.leadStatuses[l.email.trim()]?.status !== 'sent');
+      }
+
+      if (queue.length === 0) {
+        return res.status(400).json({ success: false, error: 'All leads in this campaign have already been contacted. Add new leads or turn off "Skip already-sent leads" in Settings.' });
+      }
+
+      const leadStatuses: CampaignRunState['leadStatuses'] = existingRun ? { ...existingRun.leadStatuses } : {};
+      for (const l of queue) {
+        leadStatuses[l.email.trim()] = { status: 'pending' };
+      }
+
+      const nowIso = new Date().toISOString();
+      const run: CampaignRunState = {
+        campaignId,
+        title: title || 'Outreach Campaign',
+        status: 'Active',
+        total: queue.length,
+        sent: 0,
+        failed: 0,
+        pending: queue.length,
+        startedAt: nowIso,
+        updatedAt: nowIso,
+        leadStatuses,
+        logs: existingRun ? [...existingRun.logs.slice(0, 50)] : [],
+        abortRequested: false,
+        queue,
+        steps,
+        settings,
+        cursor: 0
+      };
+
+      campaignRuns.set(campaignId, run);
+      console.log(`[Campaign] Launched '${run.title}' (${campaignId}) -> ${queue.length} lead(s) queued across ${senderEmails.join(', ')}`);
+
+      // Execute dispatch asynchronously so the HTTP response returns immediately
+      processCampaignQueue(run).catch((err) => {
+        console.error('[Campaign Runner Error]:', err.message);
+        run.status = 'Paused';
+      });
+
+      res.json({
+        success: true,
+        campaignId,
+        status: run.status,
+        totalQueued: queue.length,
+        senderEmails,
+        message: `Campaign launched! Dispatching to ${queue.length} lead(s).`
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to launch campaign' });
+    }
+  });
+
+  app.post('/api/campaigns/:id/pause', (req, res) => {
+    const run = campaignRuns.get(req.params.id);
+    if (!run) {
+      return res.json({ success: true, status: 'Paused', message: 'Campaign paused.' });
+    }
+    run.abortRequested = true;
+    run.status = 'Paused';
+    run.updatedAt = new Date().toISOString();
+    res.json({ success: true, status: 'Paused', sent: run.sent, failed: run.failed, pending: run.pending });
+  });
+
+  app.post('/api/campaigns/:id/resume', (req, res) => {
+    const run = campaignRuns.get(req.params.id);
+    if (!run) {
+      return res.status(404).json({ success: false, error: 'No active campaign run found. Click Launch to start.' });
+    }
+    if (run.cursor >= run.queue.length) {
+      run.status = 'Completed';
+      return res.json({ success: true, status: 'Completed', message: 'All queued leads were already processed.' });
+    }
+    run.abortRequested = false;
+    run.status = 'Active';
+    run.updatedAt = new Date().toISOString();
+    processCampaignQueue(run).catch((err) => {
+      console.error('[Campaign Resume Error]:', err.message);
+      run.status = 'Paused';
+    });
+    res.json({ success: true, status: 'Active', pending: run.pending });
+  });
+
+  app.get('/api/campaigns/:id/status', (req, res) => {
+    const run = campaignRuns.get(req.params.id);
+    if (!run) {
+      return res.json({
+        exists: false,
+        status: 'Draft',
+        total: 0,
+        sent: 0,
+        failed: 0,
+        pending: 0,
+        leadStatuses: {},
+        logs: []
+      });
+    }
+    res.json({
+      exists: true,
+      campaignId: run.campaignId,
+      status: run.status,
+      total: run.total,
+      sent: run.sent,
+      failed: run.failed,
+      pending: run.pending,
+      startedAt: run.startedAt,
+      updatedAt: run.updatedAt,
+      leadStatuses: run.leadStatuses,
+      logs: run.logs.slice(0, 100)
+    });
   });
 
   app.get('/api/mail/inbox', async (_req, res) => {

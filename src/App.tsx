@@ -244,11 +244,46 @@ export default function App() {
     setCurrentPath(path);
   };
 
+  // Default Campaign Settings
+  const DEFAULT_CAMPAIGN_SETTINGS = {
+    senderEmails: ['edward@myclass.website'],
+    dailyLimit: 50,
+    delaySeconds: 4,
+    stopOnReply: true,
+    trackOpens: true,
+    skipAlreadySent: true,
+    scheduleDays: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
+    startHour: '09:00',
+    endHour: '17:00',
+    timezone: 'America/New_York'
+  };
+
   // Campaign Builder / Tab State for /campaigns
-  const [activeTab, setActiveTab] = useState('leads'); // 'leads' | 'editor' | 'analytics'
+  const [activeTab, setActiveTab] = useState('leads'); // 'leads' | 'editor' | 'settings' | 'analytics'
   const [campaignTitle, setCampaignTitle] = useState('Untitled Campaign');
   const [isEditingTitle, setIsEditingTitle] = useState(false);
-  const [campaignStatus, setCampaignStatus] = useState('Draft'); // 'Draft' | 'Active' | 'Paused'
+  const [campaignStatus, setCampaignStatus] = useState('Draft'); // 'Draft' | 'Active' | 'Paused' | 'Completed'
+  const [campaignSettings, setCampaignSettings] = useState(DEFAULT_CAMPAIGN_SETTINGS);
+  const [isLaunching, setIsLaunching] = useState(false);
+  const [campaignRunStatus, setCampaignRunStatus] = useState<{
+    exists: boolean;
+    status: string;
+    total: number;
+    sent: number;
+    failed: number;
+    pending: number;
+    leadStatuses: Record<string, { status: string; sender?: string; variant?: string; sentAt?: string; error?: string }>;
+    logs: any[];
+  }>({
+    exists: false,
+    status: 'Draft',
+    total: 0,
+    sent: 0,
+    failed: 0,
+    pending: 0,
+    leadStatuses: {},
+    logs: []
+  });
   const [saveState, setSaveState] = useState('Saved just now');
   const [toast, setToast] = useState<{ message: string; type: string } | null>(null);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
@@ -256,6 +291,8 @@ export default function App() {
   // Leads State
   const [leads, setLeads] = useState(INITIAL_LEADS);
   const [searchQuery, setSearchQuery] = useState('');
+  const [leadFilter, setLeadFilter] = useState<'all' | 'verified' | 'sent' | 'failed' | 'pending' | 'enriched'>('all');
+  const [showLeadFilters, setShowLeadFilters] = useState(false);
   const [selectedLeadIds, setSelectedLeadIds] = useState<number[]>([]);
   const [isEnriching, setIsEnriching] = useState(false);
   const [showAddLeadModal, setShowAddLeadModal] = useState(false);
@@ -275,35 +312,58 @@ export default function App() {
 
   const handleDeleteLead = (leadId: number | string, e: React.MouseEvent) => {
     e.stopPropagation();
-    setLeads(leads.filter(l => l.id !== leadId));
+    setLeads(prev => prev.filter(l => l.id !== leadId));
+    setSelectedLeadIds(prev => prev.filter(id => id !== Number(leadId)));
     triggerToast('Lead deleted successfully', 'success');
   };
 
   // Sequence Editor State
   const [steps, setSteps] = useState(INITIAL_STEPS);
   const [showPreviewModal, setShowPreviewModal] = useState(false);
-  const [previewContent, setPreviewContent] = useState({ subject: '', body: '' });
+  const [previewContent, setPreviewContent] = useState({ subject: '', body: '', recipientName: '', recipientEmail: '' });
+  const [stepPreviewDevice, setStepPreviewDevice] = useState<'desktop' | 'mobile'>('desktop');
 
-  // Multi-campaign state
-  const [campaigns, setCampaigns] = useState<any[]>([
-    {
-      id: 'camp-1',
-      title: 'University Deans Outreach #1',
-      status: 'Active',
-      leads: INITIAL_LEADS,
-      steps: INITIAL_STEPS,
-      activeTab: 'leads'
-    },
-    {
-      id: 'camp-2',
-      title: 'Student Support Follow-ups #2',
-      status: 'Draft',
-      leads: [INITIAL_LEADS[0]],
-      steps: INITIAL_STEPS,
-      activeTab: 'leads'
+  // Multi-campaign state (persisted in localStorage)
+  const [campaigns, setCampaigns] = useState<any[]>(() => {
+    try {
+      const saved = localStorage.getItem('outreach_studio_campaigns_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {
+      // ignore storage errors
     }
-  ]);
+    return [
+      {
+        id: 'camp-1',
+        title: 'University Deans Outreach #1',
+        status: 'Draft',
+        leads: INITIAL_LEADS,
+        steps: INITIAL_STEPS,
+        settings: DEFAULT_CAMPAIGN_SETTINGS,
+        activeTab: 'leads'
+      },
+      {
+        id: 'camp-2',
+        title: 'Student Support Follow-ups #2',
+        status: 'Draft',
+        leads: [INITIAL_LEADS[0]],
+        steps: INITIAL_STEPS,
+        settings: DEFAULT_CAMPAIGN_SETTINGS,
+        activeTab: 'leads'
+      }
+    ];
+  });
   const [activeCampaignId, setActiveCampaignId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('outreach_studio_campaigns_v1', JSON.stringify(campaigns));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [campaigns]);
 
   useEffect(() => {
     if (activeCampaignId) {
@@ -312,22 +372,47 @@ export default function App() {
         title: campaignTitle,
         status: campaignStatus,
         leads,
-        steps
+        steps,
+        settings: campaignSettings
       } : c));
     }
-  }, [campaignTitle, campaignStatus, leads, steps]);
+  }, [campaignTitle, campaignStatus, leads, steps, campaignSettings]);
 
   // Analytics State
   const [dateRange, setDateRange] = useState('Last 4 weeks');
   const [analyticsSubTab, setAnalyticsSubTab] = useState('step'); // 'step' | 'activity' | 'bounces'
   const [showSampleMetrics, setShowSampleMetrics] = useState(false);
 
-  // Inboxes & Other pages state
+  // Inboxes & Other pages state (hydrated from backend /api/accounts)
   const [inboxes, setInboxes] = useState<any[]>([
-    { id: 'inbox-1', senderName: 'Edward | Academic Advisor', email: 'edward@myclass.website', host: 'mail.myclass.website', port: 465, sentToday: 12, dailyLimit: 50 },
-    { id: 'inbox-2', senderName: 'Sara | Student Support', email: 'sara@myclass.website', host: 'mail.myclass.website', port: 465, sentToday: 8, dailyLimit: 50 }
+    { id: 'inbox-1', senderName: 'Edward | Academic Advisor', email: 'edward@myclass.website', host: 'mail.myclass.website', port: 465, sentToday: 0, dailyLimit: 50 },
+    { id: 'inbox-2', senderName: 'Sara | Student Support', email: 'sara@myclass.website', host: 'mail.myclass.website', port: 465, sentToday: 0, dailyLimit: 50 },
+    { id: 'inbox-3', senderName: 'Daniel | Outreach Studio', email: 'daniel@myclass.website', host: 'mail.myclass.website', port: 465, sentToday: 0, dailyLimit: 50 }
   ]);
   const [activeAccountEmail, setActiveAccountEmail] = useState<string>('edward@myclass.website');
+
+  useEffect(() => {
+    fetch('/api/accounts')
+      .then((res) => res.json())
+      .then((data) => {
+        if (Array.isArray(data.accounts) && data.accounts.length > 0) {
+          setInboxes(
+            data.accounts.map((acc: any) => ({
+              id: acc.id,
+              senderName: acc.sender_name || acc.email,
+              email: acc.email,
+              host: acc.host || 'mail.myclass.website',
+              port: acc.port || 465,
+              sentToday: acc.sent_today || 0,
+              dailyLimit: acc.daily_limit || 50
+            }))
+          );
+        }
+      })
+      .catch(() => {
+        // keep defaults
+      });
+  }, []);
 
   // Code Composer state
   const [studioSubject, setStudioSubject] = useState<string>(TEMPLATE_PRESETS[0].subject);
@@ -474,32 +559,236 @@ export default function App() {
   const [showCampaignDropdown, setShowCampaignDropdown] = useState(false);
   const [showFiltersBar, setShowFiltersBar] = useState(false);
 
-  // Lead Validator & Compliance State
-  const [validatorLeads, setValidatorLeads] = useState<any[]>([
-    { id: 'vl-1', email: 'kmchaney@purdue.edu', domain: 'purdue.edu', status: 'valid', risk: 'low', reason: 'MX and SMTP probe passed', lastVerifiedAt: '2026-12-08 04:00' },
-    { id: 'vl-2', email: 'marcus.vance@csuglobal.edu', domain: 'csuglobal.edu', status: 'verified', risk: 'low', reason: 'Manually verified & enriched', lastVerifiedAt: '2026-12-08 04:01' },
-    { id: 'vl-3', email: 'spam-trap@mailinator.com', domain: 'mailinator.com', status: 'invalid', risk: 'high', reason: 'Disposable domain blocked', lastVerifiedAt: '2026-12-08 03:30' },
-    { id: 'vl-4', email: 'support@fullsail.edu', domain: 'fullsail.edu', status: 'risky', risk: 'medium', reason: 'Role-based prefix (support@)', lastVerifiedAt: '2026-12-08 03:45' },
-    { id: 'vl-5', email: 'unknown.user@obscure-domain-9988.org', domain: 'obscure-domain-9988.org', status: 'unknown', risk: 'unknown', reason: 'Temporary DNS timeout; marked unknown', lastVerifiedAt: '2026-12-08 02:15' },
-    { id: 'vl-6', email: 'bounced.lead@oldcollege.edu', domain: 'oldcollege.edu', status: 'bounced', risk: 'high', reason: 'Hard bounce (550 5.1.1 User unknown)', lastVerifiedAt: '2026-12-07 14:20' },
-    { id: 'vl-7', email: 'unsub.student@university.edu', domain: 'university.edu', status: 'unsubscribed', risk: 'medium', reason: 'RFC 8058 unsubscribe requested', lastVerifiedAt: '2026-12-07 16:10' },
-    { id: 'vl-8', email: 'blocked.user@spamdomain.com', domain: 'spamdomain.com', status: 'blocked', risk: 'high', reason: 'Manually blocked in suppression list', lastVerifiedAt: '2026-12-06 10:00' }
-  ]);
-  const [suppressionList, setSuppressionList] = useState<any[]>([
-    { id: 'sup-1', email: 'bounced.lead@oldcollege.edu', reasonType: 'hard_bounce', source: 'SMTP feedback loop', details: '550 5.1.1 mailbox unavailable' },
-    { id: 'sup-2', email: 'unsub.student@university.edu', reasonType: 'unsubscribed', source: 'One-click RFC 8058', details: 'User opted out' },
-    { id: 'sup-3', email: 'blocked.user@spamdomain.com', reasonType: 'manual_block', source: 'Admin dashboard', details: 'Blocked due to spam report' }
-  ]);
+  // Lead Validator & Compliance State (Zero dummy data — hydrated from backend & localStorage)
+  const [validatorLeads, setValidatorLeads] = useState<any[]>(() => {
+    try {
+      const saved = localStorage.getItem('outreach_studio_validator_leads_v2');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const [suppressionList, setSuppressionList] = useState<any[]>(() => {
+    try {
+      const saved = localStorage.getItem('outreach_studio_suppression_v2');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
   const [validatorFilterStatus, setValidatorFilterStatus] = useState<string>('all');
   const [validatorSearch, setValidatorSearch] = useState<string>('');
   const [selectedValidatorLeadIds, setSelectedValidatorLeadIds] = useState<string[]>([]);
   const [showEnrollModal, setShowEnrollModal] = useState<boolean>(false);
   const [selectedCampaignIdsForEnroll, setSelectedCampaignIdsForEnroll] = useState<string[]>([]);
   const [isVerifyingBatch, setIsVerifyingBatch] = useState<boolean>(false);
+  const [validatorProgress, setValidatorProgress] = useState<string>('');
+  const [singleVerifyEmail, setSingleVerifyEmail] = useState<string>('');
+  const [bulkValidatorText, setBulkValidatorText] = useState<string>('');
+  const [showValidatorBulkPaste, setShowValidatorBulkPaste] = useState<boolean>(false);
+  const [newSuppressEmail, setNewSuppressEmail] = useState<string>('');
+  const [newSuppressReason, setNewSuppressReason] = useState<string>('manual_block');
 
   // Validator diagnostics
   const [validatorDiagnostics, setValidatorDiagnostics] = useState<any | null>(null);
   const [isLoadingDiagnostics, setIsLoadingDiagnostics] = useState<boolean>(false);
+
+  const normalizeBackendLead = (row: any) => ({
+    id: String(row.id ?? row.normalized_email ?? row.email),
+    email: row.email,
+    domain: row.domain || (String(row.email || '').split('@')[1] || ''),
+    status: row.verification_status || row.status || 'unknown',
+    risk: row.risk_level || row.risk || 'unknown',
+    reason: row.verification_reason || row.reason || '',
+    mxFound: Boolean(row.mx_found),
+    mxHost: row.mx_host || '',
+    isCatchAll: Boolean(row.is_catch_all),
+    lastVerifiedAt: row.last_verified_at
+      ? new Date(row.last_verified_at).toISOString().replace('T', ' ').substring(0, 16)
+      : new Date().toISOString().replace('T', ' ').substring(0, 16)
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('outreach_studio_validator_leads_v2', JSON.stringify(validatorLeads));
+    } catch {
+      // ignore
+    }
+  }, [validatorLeads]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('outreach_studio_suppression_v2', JSON.stringify(suppressionList));
+    } catch {
+      // ignore
+    }
+  }, [suppressionList]);
+
+  const fetchValidatorLeads = async () => {
+    try {
+      const res = await fetch('/api/validator/leads');
+      const data = await res.json();
+      if (Array.isArray(data.leads) && data.leads.length > 0) {
+        setValidatorLeads(data.leads.map(normalizeBackendLead));
+      }
+    } catch {
+      // keep local state
+    }
+  };
+
+  useEffect(() => {
+    if (currentPath === '/lead-validator') {
+      fetchValidatorLeads();
+    }
+  }, [currentPath]);
+
+  const mergeVerifiedResults = (results: any[]) => {
+    const normalizedResults = results.map(normalizeBackendLead);
+    setValidatorLeads((prev) => {
+      const byEmail = new Map<string, any>();
+      for (const item of normalizedResults) {
+        byEmail.set(item.email.toLowerCase(), item);
+      }
+      for (const existing of prev) {
+        const key = String(existing.email || '').toLowerCase();
+        if (!byEmail.has(key)) {
+          byEmail.set(key, existing);
+        }
+      }
+      return Array.from(byEmail.values());
+    });
+  };
+
+  const handleVerifySingleEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const target = singleVerifyEmail.trim();
+    if (!target) return;
+    setIsVerifyingBatch(true);
+    setValidatorProgress(`Verifying ${target}...`);
+    try {
+      const res = await fetch('/api/validator/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: target })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        mergeVerifiedResults([data]);
+        setSingleVerifyEmail('');
+        triggerToast(`Verified ${data.email}: ${String(data.status).toUpperCase()}`, data.status === 'invalid' ? 'error' : 'success');
+      } else {
+        triggerToast(data.error || 'Verification failed', 'error');
+      }
+    } catch (err: any) {
+      triggerToast(`Verification error: ${err.message}`, 'error');
+    } finally {
+      setIsVerifyingBatch(false);
+      setValidatorProgress('');
+    }
+  };
+
+  const runBulkEmailVerification = async (emailsToVerify: string[], sourceLabel: string) => {
+    const unique = Array.from(
+      new Set(emailsToVerify.map((e) => e.trim()).filter((e) => e.includes('@')))
+    );
+    if (unique.length === 0) {
+      triggerToast('No valid email addresses found to verify', 'error');
+      return;
+    }
+
+    setIsVerifyingBatch(true);
+    const chunkSize = 25;
+    let totalProcessed = 0;
+    try {
+      for (let i = 0; i < unique.length; i += chunkSize) {
+        const chunk = unique.slice(i, i + chunkSize);
+        setValidatorProgress(`Verifying ${Math.min(i + chunk.length, unique.length)} / ${unique.length} emails (${sourceLabel})...`);
+        const res = await fetch('/api/validator/bulk', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ emails: chunk })
+        });
+        const data = await res.json();
+        if (res.ok && data.success && Array.isArray(data.results)) {
+          mergeVerifiedResults(data.results);
+          totalProcessed += data.results.length;
+        } else {
+          triggerToast(data.error || 'Batch verification failed', 'error');
+          break;
+        }
+      }
+      if (totalProcessed > 0) {
+        triggerToast(`Verified ${totalProcessed} email(s) via live MX & SMTP checks!`, 'success');
+      }
+    } catch (err: any) {
+      triggerToast(`Verification error: ${err.message}`, 'error');
+    } finally {
+      setIsVerifyingBatch(false);
+      setValidatorProgress('');
+    }
+  };
+
+  const handleUploadValidatorCsv = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      const text = String(event.target?.result || '');
+      if (!text.trim()) {
+        triggerToast('Uploaded CSV file is empty', 'error');
+        return;
+      }
+      const matches = text.match(/[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/g) || [];
+      if (matches.length === 0) {
+        triggerToast('No email addresses found inside that CSV file', 'error');
+        return;
+      }
+      await runBulkEmailVerification(matches, file.name);
+    };
+    reader.readAsText(file);
+  };
+
+  const handleDeleteValidatorLead = async (lead: any) => {
+    setValidatorLeads((prev) => prev.filter((l) => l.id !== lead.id));
+    setSelectedValidatorLeadIds((prev) => prev.filter((id) => id !== lead.id));
+    try {
+      await fetch(`/api/validator/leads/${encodeURIComponent(lead.email || lead.id)}`, { method: 'DELETE' });
+    } catch {
+      // ignore
+    }
+    triggerToast(`Removed ${lead.email}`, 'info');
+  };
+
+  const handleClearAllValidatorLeads = async () => {
+    setValidatorLeads([]);
+    setSelectedValidatorLeadIds([]);
+    try {
+      await fetch('/api/validator/leads', { method: 'DELETE' });
+    } catch {
+      // ignore
+    }
+    triggerToast('Cleared all verified leads', 'info');
+  };
+
+  const handleRunDiagnostics = async () => {
+    setIsLoadingDiagnostics(true);
+    try {
+      const res = await fetch('/api/validator/diagnostics');
+      const data = await res.json();
+      setValidatorDiagnostics(data);
+      triggerToast('Live DNS & SMTP port 25 diagnostics completed!', 'success');
+    } catch (err: any) {
+      triggerToast(`Diagnostics failed: ${err.message}`, 'error');
+    } finally {
+      setIsLoadingDiagnostics(false);
+    }
+  };
 
   const triggerToast = (message: string, type = 'info') => {
     setToast({ message, type });
@@ -525,13 +814,22 @@ export default function App() {
     return leads
       .filter((lead) => {
         const q = searchQuery.toLowerCase();
-        return (
+        const matchesQuery =
+          !q ||
           lead.email.toLowerCase().includes(q) ||
-          lead.firstName.toLowerCase().includes(q) ||
-          lead.lastName.toLowerCase().includes(q) ||
-          lead.company.toLowerCase().includes(q) ||
-          lead.jobTitle?.toLowerCase().includes(q)
-        );
+          (lead.firstName || '').toLowerCase().includes(q) ||
+          (lead.lastName || '').toLowerCase().includes(q) ||
+          (lead.company || '').toLowerCase().includes(q) ||
+          (lead.jobTitle || '').toLowerCase().includes(q);
+        if (!matchesQuery) return false;
+
+        const runDelivery = campaignRunStatus.leadStatuses?.[lead.email.trim()]?.status;
+        if (leadFilter === 'sent') return runDelivery === 'sent';
+        if (leadFilter === 'failed') return runDelivery === 'failed';
+        if (leadFilter === 'pending') return !runDelivery || runDelivery === 'pending' || runDelivery === 'sending';
+        if (leadFilter === 'verified') return lead.status === 'verified';
+        if (leadFilter === 'enriched') return Boolean(lead.enriched);
+        return true;
       })
       .sort((a: any, b: any) => {
         const valA = String(a[sortField] || '').toLowerCase();
@@ -540,7 +838,7 @@ export default function App() {
         if (valA > valB) return sortAsc ? 1 : -1;
         return 0;
       });
-  }, [leads, searchQuery, sortField, sortAsc]);
+  }, [leads, searchQuery, leadFilter, campaignRunStatus.leadStatuses, sortField, sortAsc]);
 
   const toggleSelectAllLeads = () => {
     if (selectedLeadIds.length === filteredLeads.length) {
@@ -595,20 +893,25 @@ export default function App() {
 
   const handleAddLead = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newLeadEmail.trim()) return;
+    const trimmedEmail = newLeadEmail.trim();
+    if (!trimmedEmail) return;
+    if (leads.some((l) => l.email.toLowerCase() === trimmedEmail.toLowerCase())) {
+      triggerToast('This email is already in the campaign', 'warning');
+      return;
+    }
     const newEntry = {
-      id: leads.length + 1,
-      firstName: newLeadFirst.trim(),
+      id: Date.now(),
+      firstName: newLeadFirst.trim() || trimmedEmail.split('@')[0],
       lastName: newLeadLast.trim(),
-      email: newLeadEmail.trim(),
+      email: trimmedEmail,
       jobTitle: '',
-      company: newLeadCompany.trim(),
+      company: newLeadCompany.trim() || (trimmedEmail.includes('@') ? trimmedEmail.split('@')[1] : ''),
       location: '',
-      website: newLeadEmail.includes('@') ? newLeadEmail.split('@')[1] : '',
+      website: trimmedEmail.includes('@') ? trimmedEmail.split('@')[1] : '',
       status: 'verified' as const,
       enriched: false
     };
-    setLeads([...leads, newEntry]);
+    setLeads((prev) => [newEntry, ...prev]);
     setNewLeadEmail('');
     setNewLeadFirst('');
     setNewLeadLast('');
@@ -731,21 +1034,198 @@ export default function App() {
     triggerToast(`Step ${nextNum} added to sequence`, 'success');
   };
 
+  const deleteStep = (stepId: string) => {
+    if (steps.length <= 1) {
+      triggerToast('Campaign must have at least one step', 'warning');
+      return;
+    }
+    setSteps((prev) =>
+      prev
+        .filter((s) => s.id !== stepId)
+        .map((s, idx) => ({ ...s, stepNumber: idx + 1 }))
+    );
+    triggerToast('Follow-up step removed', 'info');
+  };
+
+  const updateStepWait = (stepId: string, waitDays: number, waitUnit: string) => {
+    setSteps((prev) =>
+      prev.map((s) =>
+        s.id === stepId ? { ...s, waitDays: Math.max(1, waitDays || 1), waitUnit } : s
+      )
+    );
+    setSaveState('Saved just now');
+  };
+
   const insertVariable = (stepId: string, variantId: string, variableTag: string) => {
     const step = steps.find((s) => s.id === stepId);
     const variant = step?.variants.find((v) => v.id === variantId);
     if (!variant) return;
-    updateVariantField(stepId, variantId, 'body', `${variant.body} {{${variableTag}}}`);
+    const token = variableTag.startsWith('{') ? variableTag : `{{${variableTag}}}`;
+    updateVariantField(stepId, variantId, 'body', `${variant.body}${variant.body.endsWith(' ') || !variant.body ? '' : ' '}${token}`);
   };
 
-  const handleLaunchToggle = () => {
-    if (campaignStatus === 'Draft' || campaignStatus === 'Paused') {
-      setCampaignStatus('Active');
-      triggerToast('Campaign launched! Outbound queue initialized.', 'success');
-    } else {
-      setCampaignStatus('Paused');
-      triggerToast('Campaign paused.', 'info');
+  const applyTemplateToVariant = (stepId: string, variantId: string, templateId: string) => {
+    const tpl = templates.find((t) => t.id === templateId);
+    if (!tpl) return;
+    setSteps((prev) =>
+      prev.map((step) => {
+        if (step.id !== stepId) return step;
+        return {
+          ...step,
+          variants: step.variants.map((v) =>
+            v.id === variantId ? { ...v, subject: tpl.subject, body: tpl.body } : v
+          )
+        };
+      })
+    );
+    triggerToast(`Loaded template "${tpl.name}" into step`, 'success');
+  };
+
+  const resolvePreviewText = (text: string, lead: any) => {
+    if (!text) return '';
+    const first = lead?.firstName || 'Alex';
+    const last = lead?.lastName || 'Morgan';
+    const company = lead?.company || 'Purdue University';
+    const jobTitle = lead?.jobTitle || 'Director of Research';
+    const email = lead?.email || 'alex@purdue.edu';
+    const replaced = text
+      .replace(/\{\{firstName\}\}/gi, first)
+      .replace(/\{\{first_name\}\}/gi, first)
+      .replace(/\{\{lastName\}\}/gi, last)
+      .replace(/\{\{last_name\}\}/gi, last)
+      .replace(/\{\{company\}\}/gi, company)
+      .replace(/\{\{jobTitle\}\}/gi, jobTitle)
+      .replace(/\{\{job_title\}\}/gi, jobTitle)
+      .replace(/\{\{email\}\}/gi, email);
+    return replaced.replace(/\{([^{}]+\|[^{}]+)\}/g, (_m, group) => group.split('|')[0]);
+  };
+
+  const openStepPreview = (variant: any) => {
+    const sampleLead = leads[0] || INITIAL_LEADS[0];
+    setPreviewContent({
+      subject: resolvePreviewText(variant.subject || campaignTitle, sampleLead),
+      body: resolvePreviewText(variant.body || '', sampleLead),
+      recipientName: [sampleLead.firstName, sampleLead.lastName].filter(Boolean).join(' ') || sampleLead.email,
+      recipientEmail: sampleLead.email
+    });
+    setShowPreviewModal(true);
+  };
+
+  // Poll live backend campaign dispatch status
+  const fetchCampaignRunStatus = async (campId: string) => {
+    try {
+      const res = await fetch(`/api/campaigns/${encodeURIComponent(campId)}/status`);
+      const data = await res.json();
+      setCampaignRunStatus(data);
+      if (data.exists && data.status) {
+        setCampaignStatus(data.status);
+      }
+    } catch {
+      // ignore transient network errors
     }
+  };
+
+  useEffect(() => {
+    if (!activeCampaignId) return;
+    fetchCampaignRunStatus(activeCampaignId);
+  }, [activeCampaignId]);
+
+  useEffect(() => {
+    if (!activeCampaignId || campaignStatus !== 'Active') return;
+    const interval = setInterval(() => {
+      fetchCampaignRunStatus(activeCampaignId);
+    }, 2000);
+    return () => clearInterval(interval);
+  }, [activeCampaignId, campaignStatus]);
+
+  const launchCampaignNow = async (retryFailedOnly = false) => {
+    if (!activeCampaignId) return;
+
+    // Step-by-step pre-flight validation with automatic tab guidance
+    if (!leads || leads.length === 0) {
+      setActiveTab('leads');
+      triggerToast('Step 1 needed: Add at least 1 lead before launching.', 'warning');
+      return;
+    }
+
+    const step1 = steps[0];
+    const enabledVariants = (step1?.variants || []).filter(
+      (v) => v.enabled !== false && (v.subject.trim() || v.body.trim())
+    );
+    if (!step1 || enabledVariants.length === 0) {
+      setActiveTab('editor');
+      triggerToast('Step 2 needed: Add a subject and body to an active variant in Step 1.', 'warning');
+      return;
+    }
+
+    if (!campaignSettings.senderEmails || campaignSettings.senderEmails.length === 0) {
+      setActiveTab('settings');
+      triggerToast('Step 3 needed: Select at least 1 sending inbox in Campaign Settings.', 'warning');
+      return;
+    }
+
+    setIsLaunching(true);
+    try {
+      const res = await fetch('/api/campaigns/launch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          campaignId: activeCampaignId,
+          title: campaignTitle,
+          leads,
+          steps,
+          settings: campaignSettings,
+          retryFailedOnly
+        })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setCampaignStatus('Active');
+        triggerToast(data.message || `Campaign launched to ${data.totalQueued} lead(s)!`, 'success');
+        await fetchCampaignRunStatus(activeCampaignId);
+      } else {
+        triggerToast(data.error || 'Could not launch campaign', 'error');
+      }
+    } catch (err: any) {
+      triggerToast(`Launch failed: ${err.message}`, 'error');
+    } finally {
+      setIsLaunching(false);
+    }
+  };
+
+  const handleLaunchToggle = async () => {
+    if (!activeCampaignId) return;
+    if (campaignStatus === 'Active') {
+      try {
+        await fetch(`/api/campaigns/${encodeURIComponent(activeCampaignId)}/pause`, { method: 'POST' });
+        setCampaignStatus('Paused');
+        triggerToast('Campaign paused immediately.', 'info');
+        fetchCampaignRunStatus(activeCampaignId);
+      } catch (err: any) {
+        triggerToast(`Failed to pause: ${err.message}`, 'error');
+      }
+      return;
+    }
+
+    if (campaignStatus === 'Paused' && campaignRunStatus.exists && campaignRunStatus.pending > 0) {
+      setIsLaunching(true);
+      try {
+        const res = await fetch(`/api/campaigns/${encodeURIComponent(activeCampaignId)}/resume`, { method: 'POST' });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          setCampaignStatus(data.status || 'Active');
+          triggerToast('Campaign resumed!', 'success');
+          fetchCampaignRunStatus(activeCampaignId);
+          return;
+        }
+      } catch {
+        // fall through to fresh launch
+      } finally {
+        setIsLaunching(false);
+      }
+    }
+
+    await launchCampaignNow(false);
   };
 
   return (
@@ -902,7 +1382,8 @@ export default function App() {
               {[
                 { id: 'leads', label: 'Leads', count: leads.length },
                 { id: 'editor', label: 'Editor', count: steps.length },
-                { id: 'analytics', label: 'Analytics' }
+                { id: 'settings', label: 'Settings', count: campaignSettings.senderEmails.length },
+                { id: 'analytics', label: 'Analytics', count: campaignRunStatus.sent > 0 ? campaignRunStatus.sent : undefined }
               ].map((tab) => {
                 const isActive = activeTab === tab.id;
                 return (
@@ -942,6 +1423,8 @@ export default function App() {
                   className={`w-2 h-2 rounded-full ${
                     campaignStatus === 'Active'
                       ? 'bg-emerald-500 animate-pulse'
+                      : campaignStatus === 'Completed'
+                      ? 'bg-blue-500'
                       : campaignStatus === 'Paused'
                       ? 'bg-amber-500'
                       : 'bg-slate-400'
@@ -954,21 +1437,38 @@ export default function App() {
 
               <button
                 onClick={handleLaunchToggle}
-                className={`inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-lg text-sm font-medium shadow-xs transition-all cursor-pointer ${
+                disabled={isLaunching}
+                className={`inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-lg text-sm font-medium shadow-xs transition-all cursor-pointer disabled:opacity-60 ${
                   campaignStatus === 'Active'
+                    ? 'bg-amber-500 hover:bg-amber-600 text-white'
+                    : campaignStatus === 'Completed'
                     ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
                     : 'bg-blue-600 hover:bg-blue-700 text-white shadow-blue-600/15'
                 }`}
               >
-                <Rocket className="w-4 h-4" />
-                <span>{campaignStatus === 'Active' ? 'Active' : 'Launch'}</span>
+                <Rocket className={`w-4 h-4 ${isLaunching ? 'animate-bounce' : ''}`} />
+                <span>
+                  {isLaunching
+                    ? 'Launching...'
+                    : campaignStatus === 'Active'
+                    ? 'Pause'
+                    : campaignStatus === 'Paused' && campaignRunStatus.pending > 0
+                    ? 'Resume'
+                    : campaignStatus === 'Completed'
+                    ? 'Relaunch'
+                    : 'Launch'}
+                </span>
               </button>
 
               <button
-                onClick={() => triggerToast('Opened campaign schedule & sending limits')}
-                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 hover:border-slate-300 transition-colors cursor-pointer"
+                onClick={() => setActiveTab('settings')}
+                className={`hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium border transition-colors cursor-pointer ${
+                  activeTab === 'settings'
+                    ? 'bg-blue-50 border-blue-300 text-blue-700'
+                    : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50 hover:border-slate-300'
+                }`}
               >
-                <Settings className="w-4 h-4 text-slate-500" />
+                <Settings className="w-4 h-4" />
                 <span>Settings</span>
               </button>
             </div>
@@ -1004,7 +1504,7 @@ export default function App() {
               <div className="flex justify-between items-center bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
                 <div>
                   <h2 className="text-xl font-bold text-slate-900">Campaigns Management</h2>
-                  <p className="text-xs text-slate-500 mt-0.5">Create multiple outreach campaigns, manage sequences, and monitor performance.</p>
+                  <p className="text-xs text-slate-500 mt-0.5">Create multiple outreach campaigns, configure sending schedules, and launch sequences.</p>
                 </div>
                 <button
                   onClick={() => {
@@ -1015,6 +1515,7 @@ export default function App() {
                       status: 'Draft',
                       leads: INITIAL_LEADS,
                       steps: INITIAL_STEPS,
+                      settings: DEFAULT_CAMPAIGN_SETTINGS,
                       activeTab: 'leads'
                     };
                     setCampaigns([...campaigns, newCamp]);
@@ -1023,6 +1524,8 @@ export default function App() {
                     setCampaignStatus(newCamp.status);
                     setLeads(newCamp.leads);
                     setSteps(newCamp.steps);
+                    setCampaignSettings(newCamp.settings);
+                    setActiveTab('leads');
                     triggerToast('New campaign created successfully!', 'success');
                   }}
                   className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-2 cursor-pointer shadow-sm"
@@ -1041,12 +1544,22 @@ export default function App() {
                       setCampaignStatus(camp.status || 'Draft');
                       setLeads(camp.leads || INITIAL_LEADS);
                       setSteps(camp.steps || INITIAL_STEPS);
+                      setCampaignSettings({ ...DEFAULT_CAMPAIGN_SETTINGS, ...(camp.settings || {}) });
+                      setActiveTab('leads');
                     }}
                     className="bg-white border border-slate-200 hover:border-blue-400 rounded-2xl p-5 shadow-xs cursor-pointer transition-all flex flex-col gap-4 group"
                   >
                     <div className="flex justify-between items-start">
                       <div>
-                        <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded ${camp.status === 'Active' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'}`}>
+                        <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded ${
+                          camp.status === 'Active'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : camp.status === 'Completed'
+                            ? 'bg-blue-50 text-blue-700'
+                            : camp.status === 'Paused'
+                            ? 'bg-amber-50 text-amber-700'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}>
                           {camp.status || 'Draft'}
                         </span>
                         <h3 className="text-base font-bold text-slate-900 mt-2 group-hover:text-blue-600 transition-colors">{camp.title}</h3>
@@ -1067,8 +1580,11 @@ export default function App() {
                       </button>
                     </div>
                     <div className="flex items-center gap-4 text-xs text-slate-500 pt-3 border-t border-slate-100">
-                      <span>👥 {camp.leads?.length || 0} Leads</span>
-                      <span>⚡ {camp.steps?.length || 1} Steps</span>
+                      <span>{camp.leads?.length || 0} Leads</span>
+                      <span>·</span>
+                      <span>{camp.steps?.length || 1} Steps</span>
+                      <span>·</span>
+                      <span>{camp.settings?.senderEmails?.length || 1} Sender(s)</span>
                       <span className="ml-auto font-semibold text-blue-600 flex items-center gap-1">Open Builder &rarr;</span>
                     </div>
                   </div>
@@ -1082,76 +1598,154 @@ export default function App() {
           {/* ======================================================== */}
           {currentPath === '/campaigns' && activeCampaignId !== null && (
             <div className="max-w-[1440px] w-full mx-auto flex flex-col gap-5">
+              {/* Live Campaign Dispatch Status Banner */}
+              {campaignRunStatus.exists && (
+                <div className={`rounded-2xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
+                  campaignStatus === 'Active'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : campaignRunStatus.failed > 0 && campaignRunStatus.sent === 0
+                    ? 'bg-rose-50 border-rose-200 text-rose-900'
+                    : 'bg-blue-50 border-blue-200 text-blue-900'
+                }`}>
+                  <div className="flex items-center gap-2.5 font-semibold">
+                    <span className={`w-2.5 h-2.5 rounded-full ${campaignStatus === 'Active' ? 'bg-emerald-500 animate-pulse' : campaignRunStatus.failed > 0 && campaignRunStatus.sent === 0 ? 'bg-rose-500' : 'bg-blue-500'}`} />
+                    <span>
+                      Campaign {campaignStatus}: {campaignRunStatus.sent} Sent · {campaignRunStatus.failed} Failed · {campaignRunStatus.pending} Pending (of {campaignRunStatus.total} queued)
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {campaignRunStatus.failed > 0 && campaignStatus !== 'Active' && (
+                      <button
+                        onClick={() => launchCampaignNow(true)}
+                        className="px-3 py-1.5 rounded-lg bg-white border border-rose-300 text-rose-700 font-semibold hover:bg-rose-50 cursor-pointer"
+                      >
+                        Retry Failed ({campaignRunStatus.failed})
+                      </button>
+                    )}
+                    <button
+                      onClick={() => setActiveTab('analytics')}
+                      className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-800 font-semibold hover:bg-slate-50 cursor-pointer"
+                    >
+                      View Live Log
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Toolbar Row */}
               {activeTab === 'leads' && (
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                  {/* Left: Search, Filters & Sort */}
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <div className="relative w-full sm:w-72">
-                      <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="text"
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        placeholder="Search leads..."
-                        className="w-full pl-10 pr-4 py-2 bg-white border border-slate-200 rounded-xl text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-3 focus:ring-blue-500/10 transition-all shadow-2xs"
-                      />
+                <div className="flex flex-col gap-3">
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                    {/* Left: Search, Filters & Sort */}
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <div className="relative w-full sm:w-72">
+                        <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          placeholder="Search leads..."
+                          className="w-full pl-10 pr-4 py-2 bg-white border border-slate-200 rounded-xl text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-3 focus:ring-blue-500/10 transition-all shadow-2xs"
+                        />
+                      </div>
+
+                      <button
+                        onClick={() => setShowLeadFilters((prev) => !prev)}
+                        className={`inline-flex items-center gap-2 px-3.5 py-2 border rounded-xl text-sm font-medium transition-colors shadow-2xs cursor-pointer ${
+                          showLeadFilters || leadFilter !== 'all'
+                            ? 'bg-blue-50 border-blue-300 text-blue-700'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
+                        }`}
+                      >
+                        <SlidersHorizontal className="w-4 h-4" />
+                        <span>Filters{leadFilter !== 'all' ? `: ${leadFilter}` : ''}</span>
+                      </button>
+
+                      <button
+                        onClick={() => handleSort(sortField === 'email' ? 'firstName' : 'email')}
+                        className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition-colors shadow-2xs cursor-pointer"
+                      >
+                        <ArrowUpDown className="w-4 h-4 text-slate-500" />
+                        <span>Sort: {sortField} {sortAsc ? '↑' : '↓'}</span>
+                      </button>
                     </div>
 
-                    <button
-                      onClick={() => triggerToast('Filter drawer: All verified leads shown')}
-                      className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition-colors shadow-2xs cursor-pointer"
-                    >
-                      <SlidersHorizontal className="w-4 h-4 text-slate-500" />
-                      <span>Filters</span>
-                    </button>
+                    {/* Right: Status Counter Pill, AI Enrichment & Add Leads */}
+                    <div className="flex flex-wrap items-center gap-3">
+                      <div className="inline-flex items-center bg-white border border-slate-200/90 rounded-xl px-2 py-1.5 shadow-2xs divide-x divide-slate-200">
+                        <div className="flex items-center gap-1.5 px-2.5 text-xs font-semibold text-slate-800" title="Total Leads">
+                          <Users className="w-3.5 h-3.5 text-slate-500" />
+                          <span>{leads.length}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 px-2.5 text-xs font-semibold text-emerald-700" title="Emails Sent">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                          <span>{campaignRunStatus.sent}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 px-2.5 text-xs font-semibold text-rose-600" title="Failed Sends">
+                          <AlertCircle className="w-3.5 h-3.5 text-rose-400" />
+                          <span>{campaignRunStatus.failed}</span>
+                        </div>
+                      </div>
 
-                    <button
-                      onClick={() => handleSort('email')}
-                      className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition-colors shadow-2xs cursor-pointer"
-                    >
-                      <ArrowUpDown className="w-4 h-4 text-slate-500" />
-                      <span>Sort</span>
-                    </button>
-                  </div>
+                      <button
+                        onClick={handleAiEnrichment}
+                        disabled={isEnriching}
+                        className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/50 text-slate-800 rounded-xl text-sm font-medium transition-all shadow-2xs cursor-pointer disabled:opacity-60"
+                      >
+                        <Sparkles className={`w-4 h-4 text-indigo-600 ${isEnriching ? 'animate-spin' : ''}`} />
+                        <span>{isEnriching ? 'Enriching...' : 'AI Enrichment'}</span>
+                      </button>
 
-                  {/* Right: Status Counter Pill, AI Enrichment & Add Leads */}
-                  <div className="flex flex-wrap items-center gap-3">
-                    <div className="inline-flex items-center bg-white border border-slate-200/90 rounded-xl px-2 py-1.5 shadow-2xs divide-x divide-slate-200">
-                      <div className="flex items-center gap-1.5 px-2.5 text-xs font-semibold text-slate-800" title="Total Leads">
-                        <Users className="w-3.5 h-3.5 text-slate-500" />
-                        <span>{leads.length}</span>
-                      </div>
-                      <div className="flex items-center gap-1.5 px-2.5 text-xs font-semibold text-slate-600" title="Contacted">
-                        <Handshake className="w-3.5 h-3.5 text-slate-400" />
-                        <span>0</span>
-                      </div>
-                      <div className="flex items-center gap-1.5 px-2.5 text-xs font-semibold text-slate-600" title="Replies">
-                        <Heart className="w-3.5 h-3.5 text-slate-400" />
-                        <span>0</span>
-                      </div>
+                      <button
+                        onClick={() => {
+                          setAddLeadMode('finder');
+                          setShowAddLeadModal(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-sm font-semibold transition-all shadow-2xs cursor-pointer"
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span>Add Leads</span>
+                      </button>
                     </div>
-
-                    <button
-                      onClick={handleAiEnrichment}
-                      disabled={isEnriching}
-                      className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/50 text-slate-800 rounded-xl text-sm font-medium transition-all shadow-2xs cursor-pointer disabled:opacity-60"
-                    >
-                      <Sparkles className={`w-4 h-4 text-indigo-600 ${isEnriching ? 'animate-spin' : ''}`} />
-                      <span>{isEnriching ? 'Enriching...' : 'AI Enrichment'}</span>
-                    </button>
-
-                    <button
-                      onClick={() => {
-                        setAddLeadMode('finder');
-                        setShowAddLeadModal(true);
-                      }}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 bg-white border border-slate-200 hover:border-blue-300 hover:bg-blue-50/40 text-slate-900 rounded-xl text-sm font-semibold transition-all shadow-2xs cursor-pointer"
-                    >
-                      <Plus className="w-4 h-4 text-blue-600" />
-                      <span>Add Leads</span>
-                    </button>
                   </div>
+
+                  {/* Interactive Filter Bar */}
+                  {showLeadFilters && (
+                    <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-slate-500 mr-1">Filter by status:</span>
+                      {[
+                        { id: 'all', label: 'All Leads' },
+                        { id: 'verified', label: 'Verified' },
+                        { id: 'pending', label: 'Ready / Pending' },
+                        { id: 'sent', label: 'Sent' },
+                        { id: 'failed', label: 'Failed' },
+                        { id: 'enriched', label: 'Enriched' }
+                      ].map((f) => (
+                        <button
+                          key={f.id}
+                          onClick={() => setLeadFilter(f.id as any)}
+                          className={`px-3 py-1 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                            leadFilter === f.id
+                              ? 'bg-blue-600 text-white'
+                              : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                      {(leadFilter !== 'all' || searchQuery) && (
+                        <button
+                          onClick={() => {
+                            setLeadFilter('all');
+                            setSearchQuery('');
+                          }}
+                          className="ml-auto text-xs font-semibold text-slate-500 hover:text-slate-900 cursor-pointer"
+                        >
+                          Reset filters
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1219,39 +1813,68 @@ export default function App() {
                               </th>
                             );
                           })}
+                          <th className="py-3.5 px-4 border-l border-slate-200/60">Delivery</th>
                           <th className="py-3.5 px-3 w-16 text-center border-l border-slate-200/60">Action</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 text-sm">
-                        {filteredLeads.map((lead, idx) => {
-                          const isSelected = selectedLeadIds.includes(Number(lead.id));
-                          return (
-                            <tr key={lead.id} className={`transition-colors ${isSelected ? 'bg-blue-50/50' : 'hover:bg-slate-50/90'}`}>
-                              <td className="py-3.5 pl-4 pr-2">
-                                <button onClick={() => toggleSelectLead(Number(lead.id))} className="cursor-pointer text-slate-400 hover:text-blue-600">
-                                  {isSelected ? <CheckSquare className="w-4 h-4 text-blue-600" /> : <Square className="w-4 h-4" />}
-                                </button>
-                              </td>
-                              <td className="py-3.5 px-3 text-center text-xs text-slate-400">{idx + 1}</td>
-                              <td className="py-3.5 px-4 border-l border-slate-100 font-medium text-slate-800">{lead.firstName}</td>
-                              <td className="py-3.5 px-4 border-l border-slate-100 text-slate-700">{lead.lastName}</td>
-                              <td className="py-3.5 px-4 border-l border-slate-100 font-medium text-slate-900">{lead.email}</td>
-                              <td className="py-3.5 px-4 border-l border-slate-100 text-slate-600">{lead.jobTitle}</td>
-                              <td className="py-3.5 px-4 border-l border-slate-100 text-slate-700 font-medium">{lead.company}</td>
-                              <td className="py-3.5 px-4 border-l border-slate-100 text-slate-600">{lead.location}</td>
-                              <td className="py-3.5 px-4 border-l border-slate-100 text-blue-600 text-xs">{lead.website}</td>
-                              <td className="py-3.5 px-3 text-center border-l border-slate-100">
-                                <button
-                                  onClick={(e) => handleDeleteLead(lead.id, e)}
-                                  className="text-slate-400 hover:text-red-600 cursor-pointer p-1.5 rounded-lg transition"
-                                  title="Delete lead"
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </button>
-                              </td>
-                            </tr>
-                          );
-                        })}
+                        {filteredLeads.length === 0 ? (
+                          <tr>
+                            <td colSpan={11} className="py-12 text-center text-slate-500 text-sm">
+                              No leads match the current search or filter. Click <strong>Add Leads</strong> to import contacts.
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredLeads.map((lead, idx) => {
+                            const isSelected = selectedLeadIds.includes(Number(lead.id));
+                            const delivery = campaignRunStatus.leadStatuses?.[lead.email.trim()];
+                            return (
+                              <tr key={lead.id} className={`transition-colors ${isSelected ? 'bg-blue-50/50' : 'hover:bg-slate-50/90'}`}>
+                                <td className="py-3.5 pl-4 pr-2">
+                                  <button onClick={() => toggleSelectLead(Number(lead.id))} className="cursor-pointer text-slate-400 hover:text-blue-600">
+                                    {isSelected ? <CheckSquare className="w-4 h-4 text-blue-600" /> : <Square className="w-4 h-4" />}
+                                  </button>
+                                </td>
+                                <td className="py-3.5 px-3 text-center text-xs text-slate-400">{idx + 1}</td>
+                                <td className="py-3.5 px-4 border-l border-slate-100 font-medium text-slate-800">{lead.firstName}</td>
+                                <td className="py-3.5 px-4 border-l border-slate-100 text-slate-700">{lead.lastName}</td>
+                                <td className="py-3.5 px-4 border-l border-slate-100 font-medium text-slate-900">{lead.email}</td>
+                                <td className="py-3.5 px-4 border-l border-slate-100 text-slate-600">{lead.jobTitle}</td>
+                                <td className="py-3.5 px-4 border-l border-slate-100 text-slate-700 font-medium">{lead.company}</td>
+                                <td className="py-3.5 px-4 border-l border-slate-100 text-slate-600">{lead.location}</td>
+                                <td className="py-3.5 px-4 border-l border-slate-100 text-blue-600 text-xs">{lead.website}</td>
+                                <td className="py-3.5 px-4 border-l border-slate-100">
+                                  {delivery?.status === 'sent' ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-50 text-emerald-700" title={`Sent via ${delivery.sender}`}>
+                                      Sent
+                                    </span>
+                                  ) : delivery?.status === 'sending' ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold bg-blue-50 text-blue-700">
+                                      Sending...
+                                    </span>
+                                  ) : delivery?.status === 'failed' ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold bg-rose-50 text-rose-700" title={delivery.error}>
+                                      Failed
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-100 text-slate-600">
+                                      Ready
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-3.5 px-3 text-center border-l border-slate-100">
+                                  <button
+                                    onClick={(e) => handleDeleteLead(lead.id, e)}
+                                    className="text-slate-400 hover:text-red-600 cursor-pointer p-1.5 rounded-lg transition"
+                                    title="Delete lead"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
                       </tbody>
                     </table>
                   </div>
@@ -1265,35 +1888,121 @@ export default function App() {
                     const activeVariant = step.variants.find((v) => v.id === step.activeVariantId) || step.variants[0];
                     return (
                       <React.Fragment key={step.id}>
-                        <div className="flex flex-col gap-2">
-                          <div className="flex items-center justify-between px-1">
-                            <span className="px-2.5 py-0.5 rounded-md bg-blue-50 text-blue-700 text-xs font-bold uppercase">
-                              Step {step.stepNumber}
-                            </span>
+                        {stepIndex > 0 && (
+                          <div className="flex items-center justify-center">
+                            <div className="inline-flex items-center gap-2 bg-white border border-slate-200 rounded-xl px-4 py-2 text-xs font-semibold text-slate-700 shadow-2xs">
+                              <Clock className="w-3.5 h-3.5 text-blue-600" />
+                              <span>Wait</span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={60}
+                                value={step.waitDays || 2}
+                                onChange={(e) => updateStepWait(step.id, Number(e.target.value), step.waitUnit || 'Days')}
+                                className="w-14 px-2 py-1 border border-slate-200 rounded-lg text-center text-slate-900 font-bold outline-none focus:border-blue-500"
+                              />
+                              <select
+                                value={step.waitUnit || 'Days'}
+                                onChange={(e) => updateStepWait(step.id, step.waitDays || 2, e.target.value)}
+                                className="px-2 py-1 border border-slate-200 rounded-lg bg-white text-slate-800 outline-none cursor-pointer"
+                              >
+                                <option value="Days">Days</option>
+                                <option value="Hours">Hours</option>
+                              </select>
+                              <span className="text-slate-500">before sending Step {step.stepNumber}</span>
+                            </div>
                           </div>
+                        )}
+
+                        <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs flex flex-col gap-4">
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex items-center gap-2">
+                              <span className="px-2.5 py-1 rounded-md bg-blue-50 text-blue-700 text-xs font-bold uppercase">
+                                Step {step.stepNumber}
+                              </span>
+                              <span className="text-xs text-slate-500 font-medium">
+                                {stepIndex === 0 ? 'Initial Outreach Email' : 'Automated Follow-Up'}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <select
+                                defaultValue=""
+                                onChange={(e) => {
+                                  if (e.target.value) {
+                                    applyTemplateToVariant(step.id, activeVariant.id, e.target.value);
+                                    e.target.value = '';
+                                  }
+                                }}
+                                className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-slate-50 font-medium text-slate-700 outline-none cursor-pointer"
+                              >
+                                <option value="">Load Code Composer Template...</option>
+                                {templates.map((t) => (
+                                  <option key={t.id} value={t.id}>{t.name}</option>
+                                ))}
+                              </select>
+                              <button
+                                onClick={() => openStepPreview(activeVariant)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-semibold cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5" /> Preview
+                              </button>
+                              {steps.length > 1 && (
+                                <button
+                                  onClick={() => deleteStep(step.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-lg text-xs font-semibold cursor-pointer"
+                                  title="Delete step"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
                           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
                             <div className="lg:col-span-9 flex flex-col gap-3">
                               <input
                                 type="text"
                                 value={activeVariant.subject}
                                 onChange={(e) => updateVariantField(step.id, activeVariant.id, 'subject', e.target.value)}
-                                placeholder="Subject line"
-                                className="w-full px-4 py-3 bg-white border border-slate-200 rounded-xl text-sm font-medium outline-none focus:border-blue-500"
+                                placeholder={stepIndex === 0 ? 'Subject line (supports {{firstName}}, {{company}}, {Hi|Hello})' : 'Leave blank to reply in same thread, or enter new subject'}
+                                className="w-full px-4 py-3 bg-slate-50/50 border border-slate-200 rounded-xl text-sm font-medium outline-none focus:bg-white focus:border-blue-500"
                               />
                               <textarea
                                 rows={8}
                                 value={activeVariant.body}
                                 onChange={(e) => updateVariantField(step.id, activeVariant.id, 'body', e.target.value)}
-                                placeholder="Email body..."
-                                className="w-full p-4 bg-white border border-slate-200 rounded-2xl text-sm leading-relaxed outline-none focus:border-blue-500"
+                                placeholder="Write your email body or paste HTML..."
+                                className="w-full p-4 bg-slate-50/50 border border-slate-200 rounded-2xl text-sm leading-relaxed outline-none focus:bg-white focus:border-blue-500 font-sans"
                               />
+                              {/* Merge Tags & Spintax Quick Insert Bar */}
+                              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                                <span className="text-[11px] font-semibold text-slate-500 mr-1">Insert variable:</span>
+                                {[
+                                  { label: '+ First Name', tag: 'firstName' },
+                                  { label: '+ Last Name', tag: 'lastName' },
+                                  { label: '+ Company', tag: 'company' },
+                                  { label: '+ Job Title', tag: 'jobTitle' },
+                                  { label: '+ Email', tag: 'email' },
+                                  { label: '+ Spintax Greeting', tag: '{Hi|Hello|Greetings}' }
+                                ].map((item) => (
+                                  <button
+                                    key={item.tag}
+                                    type="button"
+                                    onClick={() => insertVariable(step.id, activeVariant.id, item.tag)}
+                                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-blue-50 hover:text-blue-700 text-slate-700 text-[11px] font-semibold transition-colors cursor-pointer"
+                                  >
+                                    {item.label}
+                                  </button>
+                                ))}
+                              </div>
                             </div>
+
                             <div className="lg:col-span-3 flex flex-col gap-2.5">
                               <button
                                 onClick={() => addVariant(step.id)}
                                 className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl text-sm font-medium text-slate-800 cursor-pointer shadow-2xs"
                               >
-                                <Plus className="w-4 h-4" /> Add variant
+                                <Plus className="w-4 h-4" /> Add A/B variant
                               </button>
                               {step.variants.map((variant) => {
                                 const isSelected = variant.id === activeVariant.id;
@@ -1301,9 +2010,42 @@ export default function App() {
                                   <div
                                     key={variant.id}
                                     onClick={() => selectVariant(step.id, variant.id)}
-                                    className={`p-3 rounded-xl border cursor-pointer ${isSelected ? 'bg-white border-blue-500 ring-2 ring-blue-500/10' : 'bg-white border-slate-200'}`}
+                                    className={`p-3 rounded-xl border cursor-pointer flex items-center justify-between gap-2 transition-all ${
+                                      isSelected
+                                        ? 'bg-blue-50/40 border-blue-500 ring-2 ring-blue-500/10'
+                                        : 'bg-white border-slate-200 hover:border-slate-300'
+                                    } ${!variant.enabled ? 'opacity-55' : ''}`}
                                   >
-                                    <span className="text-sm font-semibold">Variant {variant.label}</span>
+                                    <div className="min-w-0">
+                                      <span className="text-sm font-semibold text-slate-900 block">Variant {variant.label}</span>
+                                      <span className="text-[11px] text-slate-500 truncate block">
+                                        {variant.enabled ? 'Active in rotation' : 'Paused'}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => toggleVariantEnabled(step.id, variant.id, e)}
+                                        className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                                          variant.enabled
+                                            ? 'bg-emerald-100 text-emerald-700'
+                                            : 'bg-slate-200 text-slate-600'
+                                        }`}
+                                        title={variant.enabled ? 'Disable variant' : 'Enable variant'}
+                                      >
+                                        {variant.enabled ? 'ON' : 'OFF'}
+                                      </button>
+                                      {step.variants.length > 1 && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => deleteVariant(step.id, variant.id, e)}
+                                          className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                                          title="Delete variant"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
                                 );
                               })}
@@ -1313,32 +2055,389 @@ export default function App() {
                       </React.Fragment>
                     );
                   })}
-                  <div className="flex justify-center pt-2">
+                  <div className="flex justify-center gap-3 pt-2">
                     <button onClick={addStep} className="px-5 py-2.5 bg-white border border-dashed border-slate-300 hover:border-blue-500 text-slate-700 rounded-xl text-sm font-semibold cursor-pointer">
                       + Add follow-up step
+                    </button>
+                    <button
+                      onClick={() => setActiveTab('settings')}
+                      className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-sm font-semibold cursor-pointer shadow-xs"
+                    >
+                      Next: Configure Settings &amp; Launch &rarr;
                     </button>
                   </div>
                 </div>
               )}
 
-              {/* TAB 3: ANALYTICS */}
+              {/* TAB 3: SETTINGS & SCHEDULE */}
+              {activeTab === 'settings' && (
+                <div className="max-w-5xl mx-auto w-full grid grid-cols-1 lg:grid-cols-12 gap-6 pb-12">
+                  {/* Left Column: Sender Rotation, Limits & Schedule */}
+                  <div className="lg:col-span-8 flex flex-col gap-5">
+                    {/* Sending Inboxes Multi-Select */}
+                    <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4">
+                      <div>
+                        <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                          <Server className="w-4 h-4 text-blue-600" /> Sending Mailboxes (Inbox Rotation)
+                        </h3>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Select one or more Stalwart mailboxes. Emails rotate evenly across all selected senders.
+                        </p>
+                      </div>
+                      <div className="flex flex-col gap-2.5">
+                        {inboxes.map((acc) => {
+                          const isChecked = campaignSettings.senderEmails.includes(acc.email);
+                          return (
+                            <label
+                              key={acc.email}
+                              className={`flex items-center justify-between p-3.5 rounded-xl border cursor-pointer transition-all ${
+                                isChecked
+                                  ? 'bg-blue-50/50 border-blue-400'
+                                  : 'bg-slate-50/40 border-slate-200 hover:border-slate-300'
+                              }`}
+                            >
+                              <div className="flex items-center gap-3">
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  onChange={() => {
+                                    setCampaignSettings((prev) => {
+                                      const exists = prev.senderEmails.includes(acc.email);
+                                      const next = exists
+                                        ? prev.senderEmails.filter((e) => e !== acc.email)
+                                        : [...prev.senderEmails, acc.email];
+                                      return { ...prev, senderEmails: next };
+                                    });
+                                    setSaveState('Saved just now');
+                                  }}
+                                  className="w-4 h-4 accent-blue-600 cursor-pointer"
+                                />
+                                <div>
+                                  <div className="text-sm font-bold text-slate-900">{acc.email}</div>
+                                  <div className="text-xs text-slate-500">{acc.senderName} · {acc.host}:{acc.port}</div>
+                                </div>
+                              </div>
+                              <span className="text-xs font-semibold text-slate-600 bg-white border border-slate-200 px-2.5 py-1 rounded-lg">
+                                Limit: {acc.dailyLimit}/day
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Sending Speed & Limits */}
+                    <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4">
+                      <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                        <Zap className="w-4 h-4 text-orange-500" /> Sending Limits &amp; Throttling
+                      </h3>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div className="flex flex-col gap-1.5">
+                          <label className="text-xs font-semibold text-slate-700">Max Emails Per Day</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={1000}
+                            value={campaignSettings.dailyLimit}
+                            onChange={(e) => {
+                              setCampaignSettings((prev) => ({ ...prev, dailyLimit: Math.max(1, Number(e.target.value) || 1) }));
+                              setSaveState('Saved just now');
+                            }}
+                            className="px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm font-semibold text-slate-900 outline-none focus:border-blue-500"
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1.5">
+                          <label className="text-xs font-semibold text-slate-700">Delay Between Emails (seconds)</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={60}
+                            value={campaignSettings.delaySeconds}
+                            onChange={(e) => {
+                              setCampaignSettings((prev) => ({ ...prev, delaySeconds: Math.max(1, Number(e.target.value) || 1) }));
+                              setSaveState('Saved just now');
+                            }}
+                            className="px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm font-semibold text-slate-900 outline-none focus:border-blue-500"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Schedule Window & Delivery Options */}
+                    <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-5">
+                      <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                        <Calendar className="w-4 h-4 text-blue-600" /> Sending Schedule &amp; Delivery Rules
+                      </h3>
+                      <div>
+                        <label className="text-xs font-semibold text-slate-700 block mb-2">Active Sending Days</label>
+                        <div className="flex flex-wrap gap-2">
+                          {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((day) => {
+                            const active = campaignSettings.scheduleDays.includes(day);
+                            return (
+                              <button
+                                key={day}
+                                type="button"
+                                onClick={() => {
+                                  setCampaignSettings((prev) => ({
+                                    ...prev,
+                                    scheduleDays: active
+                                      ? prev.scheduleDays.filter((d) => d !== day)
+                                      : [...prev.scheduleDays, day]
+                                  }));
+                                  setSaveState('Saved just now');
+                                }}
+                                className={`px-3.5 py-2 rounded-xl text-xs font-bold border cursor-pointer transition-colors ${
+                                  active
+                                    ? 'bg-blue-600 text-white border-blue-600'
+                                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                                }`}
+                              >
+                                {day}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                        <div className="flex flex-col gap-1.5">
+                          <label className="text-xs font-semibold text-slate-700">Start Time</label>
+                          <input
+                            type="time"
+                            value={campaignSettings.startHour}
+                            onChange={(e) => setCampaignSettings((prev) => ({ ...prev, startHour: e.target.value }))}
+                            className="px-3 py-2 border border-slate-200 rounded-xl text-sm font-medium outline-none focus:border-blue-500"
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1.5">
+                          <label className="text-xs font-semibold text-slate-700">End Time</label>
+                          <input
+                            type="time"
+                            value={campaignSettings.endHour}
+                            onChange={(e) => setCampaignSettings((prev) => ({ ...prev, endHour: e.target.value }))}
+                            className="px-3 py-2 border border-slate-200 rounded-xl text-sm font-medium outline-none focus:border-blue-500"
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1.5">
+                          <label className="text-xs font-semibold text-slate-700">Timezone</label>
+                          <select
+                            value={campaignSettings.timezone}
+                            onChange={(e) => setCampaignSettings((prev) => ({ ...prev, timezone: e.target.value }))}
+                            className="px-3 py-2 border border-slate-200 rounded-xl text-sm font-medium bg-white outline-none focus:border-blue-500"
+                          >
+                            <option value="America/New_York">Eastern Time (ET)</option>
+                            <option value="America/Chicago">Central Time (CT)</option>
+                            <option value="America/Los_Angeles">Pacific Time (PT)</option>
+                            <option value="Europe/London">London (GMT/BST)</option>
+                            <option value="UTC">UTC</option>
+                            <option value="Asia/Karachi">Pakistan (PKT)</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col gap-3 pt-2 border-t border-slate-100">
+                        {[
+                          { key: 'stopOnReply', label: 'Stop sequence automatically when lead replies', desc: 'Prevents follow-ups once a prospect responds in Unibox.' },
+                          { key: 'skipAlreadySent', label: 'Skip already-sent leads on relaunch', desc: 'Avoids sending duplicate emails to leads already contacted in this run.' },
+                          { key: 'trackOpens', label: 'Track campaign analytics & Unibox Sent logging', desc: 'Saves every dispatched email to IMAP Sent and Unibox.' }
+                        ].map((opt) => (
+                          <label key={opt.key} className="flex items-start justify-between gap-4 cursor-pointer">
+                            <div>
+                              <div className="text-sm font-semibold text-slate-800">{opt.label}</div>
+                              <div className="text-xs text-slate-500">{opt.desc}</div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={Boolean((campaignSettings as any)[opt.key])}
+                              onChange={(e) => {
+                                setCampaignSettings((prev) => ({ ...prev, [opt.key]: e.target.checked }));
+                                setSaveState('Saved just now');
+                              }}
+                              className="w-4 h-4 mt-1 accent-blue-600 cursor-pointer shrink-0"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Right Column: Launch Readiness Checklist */}
+                  <div className="lg:col-span-4 flex flex-col gap-4">
+                    <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4 sticky top-6">
+                      <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                        <Rocket className="w-4 h-4 text-blue-600" /> Launch Checklist
+                      </h3>
+                      {(() => {
+                        const hasLeads = leads.length > 0;
+                        const step1Valid = Boolean(steps[0]?.variants?.some((v) => v.enabled !== false && (v.subject.trim() || v.body.trim())));
+                        const hasSender = campaignSettings.senderEmails.length > 0;
+                        const allReady = hasLeads && step1Valid && hasSender;
+                        return (
+                          <>
+                            <div className="flex flex-col gap-2.5 text-xs">
+                              <div className={`p-3 rounded-xl border flex items-center justify-between ${hasLeads ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900' : 'bg-amber-50 border-amber-200 text-amber-900'}`}>
+                                <span className="font-semibold">1. Campaign Leads</span>
+                                <span className="font-bold">{hasLeads ? `${leads.length} ready` : 'Add leads'}</span>
+                              </div>
+                              <div className={`p-3 rounded-xl border flex items-center justify-between ${step1Valid ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900' : 'bg-amber-50 border-amber-200 text-amber-900'}`}>
+                                <span className="font-semibold">2. Email Sequence</span>
+                                <span className="font-bold">{step1Valid ? `${steps.length} step(s)` : 'Incomplete'}</span>
+                              </div>
+                              <div className={`p-3 rounded-xl border flex items-center justify-between ${hasSender ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900' : 'bg-amber-50 border-amber-200 text-amber-900'}`}>
+                                <span className="font-semibold">3. Sending Inboxes</span>
+                                <span className="font-bold">{hasSender ? `${campaignSettings.senderEmails.length} selected` : 'Select inbox'}</span>
+                              </div>
+                            </div>
+
+                            <button
+                              onClick={handleLaunchToggle}
+                              disabled={isLaunching}
+                              className={`w-full py-3 px-4 rounded-xl text-sm font-bold flex items-center justify-center gap-2 cursor-pointer transition-all shadow-sm disabled:opacity-60 ${
+                                campaignStatus === 'Active'
+                                  ? 'bg-amber-500 hover:bg-amber-600 text-white'
+                                  : allReady
+                                  ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                                  : 'bg-slate-200 text-slate-600 hover:bg-slate-300'
+                              }`}
+                            >
+                              <Rocket className="w-4 h-4" />
+                              <span>
+                                {isLaunching
+                                  ? 'Launching Campaign...'
+                                  : campaignStatus === 'Active'
+                                  ? 'Pause Campaign'
+                                  : 'Launch Campaign Now'}
+                              </span>
+                            </button>
+
+                            <p className="text-[11px] text-slate-500 leading-relaxed">
+                              Launching dispatches personalized emails with Spintax &amp; Merge Tags via Stalwart SMTP (port 465), appends sent copies to IMAP Sent, and logs live progress in Analytics &amp; Unibox.
+                            </p>
+                          </>
+                        );
+                      })()}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 4: LIVE ANALYTICS & DISPATCH LOG */}
               {activeTab === 'analytics' && (
-                <div className="flex flex-col gap-5">
-                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+                <div className="flex flex-col gap-5 pb-12">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-base font-bold text-slate-900">Live Campaign Performance &amp; Dispatch Log</h3>
+                      <p className="text-xs text-slate-500">Real-time SMTP delivery metrics and per-recipient status for {campaignTitle}.</p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {campaignRunStatus.failed > 0 && campaignStatus !== 'Active' && (
+                        <button
+                          onClick={() => launchCampaignNow(true)}
+                          className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          Retry Failed ({campaignRunStatus.failed})
+                        </button>
+                      )}
+                      <button
+                        onClick={() => activeCampaignId && fetchCampaignRunStatus(activeCampaignId)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" /> Refresh
+                      </button>
+                      <button
+                        onClick={() => navigateTo('/unibox')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        <Inbox className="w-3.5 h-3.5" /> Open Unibox
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
                     {[
-                      { label: 'Sequence started', value: '740' },
-                      { label: 'Total sent', value: '1,420' },
-                      { label: 'Open rate', value: '58.4%' },
-                      { label: 'Click rate', value: '12.1%' },
-                      { label: 'Unique replies', value: '126' },
-                      { label: 'Opportunities', value: '35' },
-                      { label: 'Conversions', value: '11' }
+                      { label: 'Total Leads', value: String(leads.length), color: 'text-slate-900' },
+                      { label: 'Queued / Pending', value: String(campaignRunStatus.pending), color: 'text-blue-600' },
+                      { label: 'Emails Sent', value: String(campaignRunStatus.sent), color: 'text-emerald-600' },
+                      { label: 'Failed', value: String(campaignRunStatus.failed), color: 'text-rose-600' },
+                      {
+                        label: 'Delivery Rate',
+                        value:
+                          campaignRunStatus.sent + campaignRunStatus.failed > 0
+                            ? `${Math.round((campaignRunStatus.sent / (campaignRunStatus.sent + campaignRunStatus.failed)) * 100)}%`
+                            : '0%',
+                        color: 'text-slate-900'
+                      },
+                      { label: 'Active Senders', value: String(campaignSettings.senderEmails.length), color: 'text-indigo-600' }
                     ].map((kpi, idx) => (
                       <div key={idx} className="bg-white border border-slate-200 rounded-2xl p-4 shadow-2xs flex flex-col justify-between">
-                        <span className="text-xs font-medium text-slate-600">{kpi.label}</span>
-                        <span className="text-2xl font-bold text-slate-900 mt-3">{kpi.value}</span>
+                        <span className="text-xs font-medium text-slate-500">{kpi.label}</span>
+                        <span className={`text-2xl font-bold mt-2 ${kpi.color}`}>{kpi.value}</span>
                       </div>
                     ))}
+                  </div>
+
+                  <div className="bg-white border border-slate-200 rounded-2xl shadow-xs overflow-hidden">
+                    <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
+                      <span className="text-sm font-bold text-slate-900">Dispatch Activity Log</span>
+                      <span className="text-xs text-slate-500">{campaignRunStatus.logs.length} event(s)</span>
+                    </div>
+                    {campaignRunStatus.logs.length === 0 ? (
+                      <div className="p-10 text-center text-sm text-slate-500 flex flex-col items-center gap-3">
+                        <p>No emails dispatched yet for this campaign.</p>
+                        <button
+                          onClick={handleLaunchToggle}
+                          className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
+                        >
+                          <Rocket className="w-3.5 h-3.5" /> Launch Campaign Now
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead>
+                            <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase tracking-wider">
+                              <th className="py-3 px-4">Time</th>
+                              <th className="py-3 px-4">Recipient</th>
+                              <th className="py-3 px-4">Sender Inbox</th>
+                              <th className="py-3 px-4">Step / Variant</th>
+                              <th className="py-3 px-4">Subject</th>
+                              <th className="py-3 px-4">Status / Details</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {campaignRunStatus.logs.map((log: any) => (
+                              <tr key={log.id} className="hover:bg-slate-50">
+                                <td className="py-3 px-4 text-slate-500 whitespace-nowrap">
+                                  {new Date(log.timestamp).toLocaleTimeString()}
+                                </td>
+                                <td className="py-3 px-4 font-semibold text-slate-900">{log.leadEmail}</td>
+                                <td className="py-3 px-4 text-slate-600">{log.senderEmail}</td>
+                                <td className="py-3 px-4 text-slate-600">Step {log.stepNumber} · {log.variantLabel}</td>
+                                <td className="py-3 px-4 text-slate-700 max-w-xs truncate">{log.subject}</td>
+                                <td className="py-3 px-4">
+                                  {log.status === 'sent' ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-bold">
+                                      Sent
+                                    </span>
+                                  ) : log.status === 'failed' ? (
+                                    <div className="flex flex-col gap-0.5">
+                                      <span className="inline-flex w-fit items-center gap-1 px-2 py-0.5 rounded bg-rose-50 text-rose-700 font-bold">
+                                        Failed
+                                      </span>
+                                      {log.error && <span className="text-[11px] text-rose-600">{log.error}</span>}
+                                    </div>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 text-amber-700 font-bold">
+                                      Skipped
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -1732,40 +2831,46 @@ export default function App() {
           {/* ROUTE: /lead-validator */}
           {/* ======================================================== */}
           {currentPath === '/lead-validator' && (
-            <div className="max-w-7xl mx-auto w-full flex flex-col gap-6">
-              {/* Top Banner & Stats */}
+            <div className="max-w-7xl mx-auto w-full flex flex-col gap-6 pb-12">
+              {/* Top Banner & Action Controls */}
               <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
                 <div>
                   <h3 className="text-xl font-bold text-slate-900 flex items-center gap-2">
-                    <ShieldCheck className="w-6 h-6 text-blue-600" /> Lead Email Verification & Compliance Module
+                    <ShieldCheck className="w-6 h-6 text-blue-600" /> Lead Email Verification &amp; Compliance
                   </h3>
                   <p className="text-xs text-slate-500 mt-1">
-                    Zero-send verification pipeline checking RFC syntax, DNS MX records, disposable domains, role-based prefixes, and catch-alls.
+                    Live verification pipeline: RFC syntax &rarr; DNS MX lookup &rarr; SMTP RCPT TO + catch-all probe (250 exists, 550 invalid, catch-all detection).
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     onClick={() => {
-                      setIsVerifyingBatch(true);
-                      setTimeout(() => {
-                        setValidatorLeads(prev => prev.map(l => ({
-                          ...l,
-                          status: l.status === 'pending' || l.status === 'unknown' ? 'valid' : l.status,
-                          lastVerifiedAt: new Date().toISOString().replace('T', ' ').substring(0, 16)
-                        })));
-                        setIsVerifyingBatch(false);
-                        triggerToast('Batch verification completed successfully!', 'success');
-                      }, 1000);
+                      const targets =
+                        selectedValidatorLeadIds.length > 0
+                          ? validatorLeads.filter((l) => selectedValidatorLeadIds.includes(l.id)).map((l) => l.email)
+                          : validatorLeads.map((l) => l.email);
+                      if (targets.length === 0) {
+                        triggerToast('Upload a CSV or add emails first to verify.', 'warning');
+                        return;
+                      }
+                      runBulkEmailVerification(targets, 'Re-verify');
                     }}
-                    disabled={isVerifyingBatch}
-                    className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shadow-xs"
+                    disabled={isVerifyingBatch || validatorLeads.length === 0}
+                    className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shadow-xs"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isVerifyingBatch ? 'animate-spin' : ''}`} />
-                    <span>{isVerifyingBatch ? 'Verifying...' : 'Verify All Leads'}</span>
+                    <span>{isVerifyingBatch ? 'Verifying...' : selectedValidatorLeadIds.length > 0 ? `Re-Verify Selected (${selectedValidatorLeadIds.length})` : 'Re-Verify All'}</span>
                   </button>
 
                   <button
-                    onClick={() => setShowEnrollModal(true)}
+                    onClick={() => {
+                      const validCount = validatorLeads.filter((l) => l.status === 'valid' || l.status === 'verified').length;
+                      if (validCount === 0) {
+                        triggerToast('No valid or verified leads to enroll yet.', 'warning');
+                        return;
+                      }
+                      setShowEnrollModal(true);
+                    }}
                     className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-1.5 cursor-pointer shadow-xs"
                   >
                     <Send className="w-3.5 h-3.5" /> Enroll Verified to Campaigns
@@ -1773,49 +2878,168 @@ export default function App() {
 
                   <button
                     onClick={() => {
-                      const emailInput = prompt('Enter email(s) to import into lead validator (comma separated):', 'newlead@university.edu');
-                      if (!emailInput) return;
-                      const newEmails = emailInput.split(',').map(e => e.trim()).filter(Boolean);
-                      const added = newEmails.map((em, idx) => ({
-                        id: 'vl-imp-' + Date.now() + '-' + idx,
-                        email: em,
-                        domain: em.includes('@') ? em.split('@')[1] : 'unknown.com',
-                        status: 'pending',
-                        risk: 'unknown',
-                        reason: 'Newly imported; awaiting verification pipeline',
-                        lastVerifiedAt: new Date().toISOString().replace('T', ' ').substring(0, 16)
-                      }));
-                      setValidatorLeads([...added, ...validatorLeads]);
-                      triggerToast(`Imported ${newEmails.length} leads into verification queue!`, 'success');
-                    }}
-                    className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-1.5 cursor-pointer shadow-xs"
-                  >
-                    <Plus className="w-3.5 h-3.5" /> Import Leads
-                  </button>
-
-                  <button
-                    onClick={() => {
-                      const csvContent = "data:text/csv;charset=utf-8," + ["email,status,risk,reason,last_verified_at", ...validatorLeads.map(l => `${l.email},${l.status},${l.risk},"${l.reason}",${l.lastVerifiedAt}`)].join("\n");
-                      const encodedUri = encodeURI(csvContent);
-                      const link = document.createElement("a");
-                      link.setAttribute("href", encodedUri);
-                      link.setAttribute("download", "lead_verifications_export.csv");
+                      if (validatorLeads.length === 0) {
+                        triggerToast('No verified leads to export yet.', 'warning');
+                        return;
+                      }
+                      const csvRows = [
+                        'email,domain,status,risk,mx_found,is_catch_all,reason,last_verified_at',
+                        ...validatorLeads.map(
+                          (l) =>
+                            `"${l.email}","${l.domain}","${l.status}","${l.risk}",${Boolean(l.mxFound)},${Boolean(l.isCatchAll)},"${String(l.reason || '').replace(/"/g, '""')}","${l.lastVerifiedAt}"`
+                        )
+                      ];
+                      const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+                      const url = URL.createObjectURL(blob);
+                      const link = document.createElement('a');
+                      link.href = url;
+                      link.download = 'verified_leads_export.csv';
                       document.body.appendChild(link);
                       link.click();
                       document.body.removeChild(link);
-                      triggerToast('Exported verified leads CSV', 'success');
+                      URL.revokeObjectURL(url);
+                      triggerToast(`Exported ${validatorLeads.length} lead(s) to CSV`, 'success');
                     }}
                     className="bg-white border border-slate-200 text-slate-700 font-semibold px-4 py-2.5 rounded-xl text-xs flex items-center gap-1.5 hover:bg-slate-50 cursor-pointer"
                   >
                     Export CSV
                   </button>
+
+                  {validatorLeads.length > 0 && (
+                    <button
+                      onClick={handleClearAllValidatorLeads}
+                      className="bg-white border border-rose-200 text-rose-600 font-semibold px-3.5 py-2.5 rounded-xl text-xs hover:bg-rose-50 cursor-pointer"
+                    >
+                      Clear All
+                    </button>
+                  )}
                 </div>
               </div>
+
+              {/* Live Stats Summary Strip */}
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                {[
+                  { label: 'Total Checked', value: validatorLeads.length, tone: 'text-slate-900' },
+                  { label: 'Valid / Verified', value: validatorLeads.filter((l) => l.status === 'valid' || l.status === 'verified').length, tone: 'text-emerald-600' },
+                  { label: 'Risky / Catch-All', value: validatorLeads.filter((l) => l.status === 'risky').length, tone: 'text-amber-600' },
+                  { label: 'Invalid', value: validatorLeads.filter((l) => l.status === 'invalid').length, tone: 'text-rose-600' },
+                  { label: 'Suppressed', value: suppressionList.length, tone: 'text-slate-700' }
+                ].map((stat) => (
+                  <div key={stat.label} className="bg-white border border-slate-200 rounded-2xl p-4 shadow-2xs">
+                    <div className="text-xs font-medium text-slate-500">{stat.label}</div>
+                    <div className={`text-2xl font-bold mt-1.5 ${stat.tone}`}>{stat.value}</div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Input Zone: CSV File Upload + Single Verify + Bulk Paste */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                {/* CSV Upload Dropzone */}
+                <label
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const file = e.dataTransfer.files?.[0];
+                    if (file) handleUploadValidatorCsv(file);
+                  }}
+                  className="lg:col-span-5 bg-white border-2 border-dashed border-slate-300 hover:border-blue-500 hover:bg-blue-50/30 rounded-2xl p-5 flex flex-col items-center justify-center text-center cursor-pointer transition-all"
+                >
+                  <FileText className="w-7 h-7 text-blue-600 mb-2" />
+                  <span className="text-sm font-bold text-slate-900">Upload CSV File to Verify</span>
+                  <span className="text-xs text-slate-500 mt-1">
+                    Click to browse or drag &amp; drop a <strong>.csv</strong> or <strong>.txt</strong> file (automatically extracts &amp; verifies all email addresses)
+                  </span>
+                  <input
+                    type="file"
+                    accept=".csv,.txt,text/csv,text/plain"
+                    className="hidden"
+                    disabled={isVerifyingBatch}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        handleUploadValidatorCsv(file);
+                        e.target.value = '';
+                      }
+                    }}
+                  />
+                </label>
+
+                {/* Single Email + Bulk Paste */}
+                <div className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-5 shadow-2xs flex flex-col justify-between gap-4">
+                  <form onSubmit={handleVerifySingleEmail} className="flex flex-col gap-2">
+                    <label className="text-xs font-bold text-slate-800">Verify Single Email (Live MX + SMTP Probe)</label>
+                    <div className="flex gap-2">
+                      <input
+                        type="email"
+                        required
+                        value={singleVerifyEmail}
+                        onChange={(e) => setSingleVerifyEmail(e.target.value)}
+                        placeholder="Enter email address, e.g. name@university.edu"
+                        className="flex-1 px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:bg-white focus:border-blue-500"
+                      />
+                      <button
+                        type="submit"
+                        disabled={isVerifyingBatch}
+                        className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs cursor-pointer disabled:opacity-60 shrink-0"
+                      >
+                        Verify Email
+                      </button>
+                    </div>
+                  </form>
+
+                  <div className="border-t border-slate-100 pt-3 flex flex-col gap-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-slate-700">Bulk Paste Emails</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowValidatorBulkPaste((prev) => !prev)}
+                        className="text-xs font-semibold text-blue-600 hover:text-blue-800 cursor-pointer"
+                      >
+                        {showValidatorBulkPaste ? 'Hide Bulk Box' : 'Open Bulk Paste'}
+                      </button>
+                    </div>
+                    {showValidatorBulkPaste && (
+                      <div className="flex flex-col gap-2">
+                        <textarea
+                          rows={4}
+                          value={bulkValidatorText}
+                          onChange={(e) => setBulkValidatorText(e.target.value)}
+                          placeholder="Paste emails separated by newlines, commas, or semicolons..."
+                          className="w-full px-3 py-2 border border-slate-200 rounded-xl text-xs font-mono outline-none focus:border-blue-500"
+                        />
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            disabled={isVerifyingBatch || !bulkValidatorText.trim()}
+                            onClick={async () => {
+                              const matches = bulkValidatorText.match(/[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/g) || [];
+                              await runBulkEmailVerification(matches, 'Bulk Paste');
+                              setBulkValidatorText('');
+                              setShowValidatorBulkPaste(false);
+                            }}
+                            className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs cursor-pointer disabled:opacity-50"
+                          >
+                            Verify Pasted Emails
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Active Progress Indicator */}
+              {validatorProgress && (
+                <div className="bg-blue-50 border border-blue-200 text-blue-900 rounded-xl px-4 py-3 text-xs font-semibold flex items-center gap-2.5">
+                  <RefreshCw className="w-4 h-4 text-blue-600 animate-spin shrink-0" />
+                  <span>{validatorProgress}</span>
+                </div>
+              )}
 
               {/* Status Filter & Search Bar */}
               <div className="flex flex-col sm:flex-row justify-between items-center gap-3 bg-white border border-slate-200 rounded-xl p-4 shadow-2xs">
                 <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-                  {['all', 'valid', 'verified', 'invalid', 'risky', 'unknown', 'bounced', 'unsubscribed', 'blocked'].map(st => (
+                  {['all', 'verified', 'valid', 'risky', 'invalid', 'unknown'].map((st) => (
                     <button
                       key={st}
                       onClick={() => setValidatorFilterStatus(st)}
@@ -1850,7 +3074,7 @@ export default function App() {
                           <input
                             type="checkbox"
                             onChange={(e) => {
-                              if (e.target.checked) setSelectedValidatorLeadIds(validatorLeads.map(l => l.id));
+                              if (e.target.checked) setSelectedValidatorLeadIds(validatorLeads.map((l) => l.id));
                               else setSelectedValidatorLeadIds([]);
                             }}
                             checked={selectedValidatorLeadIds.length === validatorLeads.length && validatorLeads.length > 0}
@@ -1860,146 +3084,212 @@ export default function App() {
                         <th className="py-3.5 px-3">Email Address</th>
                         <th className="py-3.5 px-3">Domain</th>
                         <th className="py-3.5 px-3">Status</th>
-                        <th className="py-3.5 px-3">Risk Level</th>
-                        <th className="py-3.5 px-3">Verification Reason / Audit</th>
-                        <th className="py-3.5 px-3">Last Verified At</th>
+                        <th className="py-3.5 px-3">Risk</th>
+                        <th className="py-3.5 px-3">MX / Catch-All</th>
+                        <th className="py-3.5 px-3">Verification Details</th>
+                        <th className="py-3.5 px-3">Verified At</th>
                         <th className="py-3.5 px-3 text-right">Action</th>
                       </tr>
                     </thead>
                     <tbody className="text-xs divide-y divide-slate-100">
-                      {validatorLeads
-                        .filter(l => validatorFilterStatus === 'all' || l.status === validatorFilterStatus)
-                        .filter(l => l.email.toLowerCase().includes(validatorSearch.toLowerCase()) || l.domain.toLowerCase().includes(validatorSearch.toLowerCase()))
-                        .map(lead => {
-                          const isSelected = selectedValidatorLeadIds.includes(lead.id);
-                          const statusColors: any = {
-                            valid: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-                            verified: 'bg-blue-50 text-blue-700 border-blue-200',
-                            invalid: 'bg-rose-50 text-rose-700 border-rose-200',
-                            risky: 'bg-amber-50 text-amber-700 border-amber-200',
-                            unknown: 'bg-slate-100 text-slate-700 border-slate-200',
-                            bounced: 'bg-rose-100 text-rose-900 border-rose-300',
-                            unsubscribed: 'bg-purple-50 text-purple-700 border-purple-200',
-                            blocked: 'bg-slate-900 text-white border-slate-900'
-                          };
-                          return (
-                            <tr key={lead.id} className={`hover:bg-slate-50 ${isSelected ? 'bg-blue-50/50' : ''}`}>
-                              <td className="py-3.5 pl-4 pr-2">
-                                <input
-                                  type="checkbox"
-                                  checked={isSelected}
-                                  onChange={() => {
-                                    setSelectedValidatorLeadIds(prev =>
-                                      prev.includes(lead.id) ? prev.filter(id => id !== lead.id) : [...prev, lead.id]
-                                    );
-                                  }}
-                                  className="cursor-pointer"
-                                />
-                              </td>
-                              <td className="py-3.5 px-3 font-mono font-bold text-slate-900">{lead.email}</td>
-                              <td className="py-3.5 px-3 font-mono text-slate-600">{lead.domain}</td>
-                              <td className="py-3.5 px-3">
-                                <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase border ${statusColors[lead.status] || 'bg-slate-100 text-slate-700'}`}>
-                                  {lead.status}
-                                </span>
-                              </td>
-                              <td className="py-3.5 px-3 font-semibold uppercase text-[11px] text-slate-700">{lead.risk}</td>
-                              <td className="py-3.5 px-3 text-slate-600 max-w-xs truncate" title={lead.reason}>{lead.reason}</td>
-                              <td className="py-3.5 px-3 text-slate-500">{lead.lastVerifiedAt}</td>
-                              <td className="py-3.5 px-3 text-right">
-                                <button
-                                  onClick={() => {
-                                    setValidatorLeads(validatorLeads.filter(l => l.id !== lead.id));
-                                    triggerToast(`Removed ${lead.email}`, 'info');
-                                  }}
-                                  className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                                  title="Delete lead"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              {/* Suppression List & Compliance Section */}
-              <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4">
-                <div className="flex justify-between items-center">
-                  <h4 className="font-bold text-slate-900 text-base">Suppression List & Compliance Guard ({suppressionList.length})</h4>
-                  <button
-                    onClick={() => {
-                      const emailToSuppress = prompt('Enter email to add to suppression list:', 'spam@blocked.com');
-                      if (!emailToSuppress) return;
-                      setSuppressionList([
-                        ...suppressionList,
-                        { id: 'sup-' + Date.now(), email: emailToSuppress.trim(), reasonType: 'manual_block', source: 'Admin', details: 'Added via UI' }
-                      ]);
-                      triggerToast('Added email to suppression list', 'success');
-                    }}
-                    className="bg-slate-900 text-white font-bold px-3.5 py-2 rounded-xl text-xs cursor-pointer"
-                  >
-                    + Add to Suppression
-                  </button>
-                </div>
-                <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
-                      <tr className="bg-slate-50 text-slate-600 uppercase border-b border-slate-200">
-                        <th className="p-3">Email</th>
-                        <th className="p-3">Reason Type</th>
-                        <th className="p-3">Source</th>
-                        <th className="p-3">Details</th>
-                        <th className="p-3 text-right">Action</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {suppressionList.map(s => (
-                        <tr key={s.id} className="hover:bg-slate-50">
-                          <td className="p-3 font-mono font-bold text-slate-900">{s.email}</td>
-                          <td className="p-3"><span className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 font-bold uppercase text-[10px]">{s.reasonType}</span></td>
-                          <td className="p-3 text-slate-600">{s.source}</td>
-                          <td className="p-3 text-slate-500">{s.details}</td>
-                          <td className="p-3 text-right">
-                            <button
-                              onClick={() => setSuppressionList(suppressionList.filter(x => x.id !== s.id))}
-                              className="text-rose-500 hover:text-rose-700 cursor-pointer text-xs font-semibold"
-                            >
-                              Remove
-                            </button>
+                      {validatorLeads.length === 0 ? (
+                        <tr>
+                          <td colSpan={9} className="py-14 text-center text-slate-500">
+                            <div className="flex flex-col items-center gap-2">
+                              <ShieldCheck className="w-8 h-8 text-slate-300" />
+                              <p className="text-sm font-semibold text-slate-700">No leads verified yet</p>
+                              <p className="text-xs text-slate-500 max-w-md">
+                                Upload a <strong>.CSV</strong> file above, paste a list of emails, or enter a single email address to run live DNS MX and SMTP verification.
+                              </p>
+                            </div>
                           </td>
                         </tr>
-                      ))}
+                      ) : (
+                        validatorLeads
+                          .filter((l) => validatorFilterStatus === 'all' || l.status === validatorFilterStatus)
+                          .filter(
+                            (l) =>
+                              l.email.toLowerCase().includes(validatorSearch.toLowerCase()) ||
+                              String(l.domain || '').toLowerCase().includes(validatorSearch.toLowerCase())
+                          )
+                          .map((lead) => {
+                            const isSelected = selectedValidatorLeadIds.includes(lead.id);
+                            const statusColors: any = {
+                              valid: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+                              verified: 'bg-blue-50 text-blue-700 border-blue-200',
+                              invalid: 'bg-rose-50 text-rose-700 border-rose-200',
+                              risky: 'bg-amber-50 text-amber-700 border-amber-200',
+                              unknown: 'bg-slate-100 text-slate-700 border-slate-200'
+                            };
+                            return (
+                              <tr key={lead.id} className={`hover:bg-slate-50 ${isSelected ? 'bg-blue-50/50' : ''}`}>
+                                <td className="py-3.5 pl-4 pr-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={isSelected}
+                                    onChange={() => {
+                                      setSelectedValidatorLeadIds((prev) =>
+                                        prev.includes(lead.id) ? prev.filter((id) => id !== lead.id) : [...prev, lead.id]
+                                      );
+                                    }}
+                                    className="cursor-pointer"
+                                  />
+                                </td>
+                                <td className="py-3.5 px-3 font-mono font-bold text-slate-900">{lead.email}</td>
+                                <td className="py-3.5 px-3 font-mono text-slate-600">{lead.domain}</td>
+                                <td className="py-3.5 px-3">
+                                  <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase border ${statusColors[lead.status] || 'bg-slate-100 text-slate-700'}`}>
+                                    {lead.status}
+                                  </span>
+                                </td>
+                                <td className="py-3.5 px-3 font-semibold uppercase text-[11px] text-slate-700">{lead.risk}</td>
+                                <td className="py-3.5 px-3 text-[11px] text-slate-600">
+                                  {lead.mxFound ? (
+                                    <span className="text-emerald-700 font-semibold">MX OK</span>
+                                  ) : (
+                                    <span className="text-rose-600 font-semibold">No MX</span>
+                                  )}
+                                  {lead.isCatchAll && <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold">Catch-All</span>}
+                                </td>
+                                <td className="py-3.5 px-3 text-slate-600 max-w-sm truncate" title={lead.reason}>{lead.reason}</td>
+                                <td className="py-3.5 px-3 text-slate-500 whitespace-nowrap">{lead.lastVerifiedAt}</td>
+                                <td className="py-3.5 px-3 text-right">
+                                  <button
+                                    onClick={() => handleDeleteValidatorLead(lead)}
+                                    className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                                    title="Delete lead"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })
+                      )}
                     </tbody>
                   </table>
                 </div>
               </div>
 
-              {/* DNS & SMTP Diagnostics */}
+              {/* Suppression List & Compliance Guard */}
+              <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4">
+                <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-3">
+                  <div>
+                    <h4 className="font-bold text-slate-900 text-base">Suppression List &amp; Compliance Guard ({suppressionList.length})</h4>
+                    <p className="text-xs text-slate-500">Emails listed here are automatically excluded when enrolling verified leads into campaigns.</p>
+                  </div>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const em = newSuppressEmail.trim().toLowerCase();
+                      if (!em || !em.includes('@')) {
+                        triggerToast('Enter a valid email address to suppress', 'error');
+                        return;
+                      }
+                      if (suppressionList.some((s) => s.email.toLowerCase() === em)) {
+                        triggerToast('Email is already in suppression list', 'warning');
+                        return;
+                      }
+                      setSuppressionList((prev) => [
+                        {
+                          id: 'sup-' + Date.now(),
+                          email: em,
+                          reasonType: newSuppressReason,
+                          source: 'Manual Guard',
+                          details: new Date().toISOString().replace('T', ' ').substring(0, 16)
+                        },
+                        ...prev
+                      ]);
+                      setNewSuppressEmail('');
+                      triggerToast(`Added ${em} to suppression list`, 'success');
+                    }}
+                    className="flex flex-wrap items-center gap-2"
+                  >
+                    <input
+                      type="email"
+                      required
+                      value={newSuppressEmail}
+                      onChange={(e) => setNewSuppressEmail(e.target.value)}
+                      placeholder="block@domain.com"
+                      className="px-3 py-2 border border-slate-200 rounded-xl text-xs outline-none focus:border-blue-500"
+                    />
+                    <select
+                      value={newSuppressReason}
+                      onChange={(e) => setNewSuppressReason(e.target.value)}
+                      className="px-2.5 py-2 border border-slate-200 rounded-xl text-xs bg-white outline-none"
+                    >
+                      <option value="manual_block">Manual Block</option>
+                      <option value="unsubscribed">Unsubscribed</option>
+                      <option value="hard_bounce">Hard Bounce</option>
+                    </select>
+                    <button
+                      type="submit"
+                      className="bg-slate-900 hover:bg-slate-800 text-white font-bold px-3.5 py-2 rounded-xl text-xs cursor-pointer"
+                    >
+                      + Suppress
+                    </button>
+                  </form>
+                </div>
+
+                {suppressionList.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl">
+                    No suppressed emails yet. Add bounced, unsubscribed, or blocked addresses above.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 text-slate-600 uppercase border-b border-slate-200">
+                          <th className="p-3">Email</th>
+                          <th className="p-3">Reason Type</th>
+                          <th className="p-3">Source</th>
+                          <th className="p-3">Added At</th>
+                          <th className="p-3 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {suppressionList.map((s) => (
+                          <tr key={s.id} className="hover:bg-slate-50">
+                            <td className="p-3 font-mono font-bold text-slate-900">{s.email}</td>
+                            <td className="p-3"><span className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 font-bold uppercase text-[10px]">{s.reasonType}</span></td>
+                            <td className="p-3 text-slate-600">{s.source}</td>
+                            <td className="p-3 text-slate-500">{s.details}</td>
+                            <td className="p-3 text-right">
+                              <button
+                                onClick={() => setSuppressionList((prev) => prev.filter((x) => x.id !== s.id))}
+                                className="text-rose-500 hover:text-rose-700 cursor-pointer text-xs font-semibold"
+                              >
+                                Remove
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Live DNS & SMTP Port 25 Diagnostics */}
               <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4">
                 <div className="flex justify-between items-center">
-                  <h4 className="font-bold text-slate-900 text-base">SMTP Port 25 & DNS Diagnostics</h4>
+                  <div>
+                    <h4 className="font-bold text-slate-900 text-base">Live DNS MX &amp; Outbound SMTP Port 25 Diagnostics</h4>
+                    <p className="text-xs text-slate-500">Tests real DNS resolution speed and checks if outbound TCP port 25 is open on this server.</p>
+                  </div>
                   <button
-                    onClick={() => {
-                      setIsLoadingDiagnostics(true);
-                      setTimeout(() => {
-                        setValidatorDiagnostics({ apiReachability: 'healthy', latencyMs: 24, port25Status: 'open (Outbound SMTP port 25 enabled)' });
-                        setIsLoadingDiagnostics(false);
-                        triggerToast('DNS & MX diagnostics completed successfully!', 'success');
-                      }, 600);
-                    }}
-                    className="bg-blue-600 text-white font-bold px-4 py-2 rounded-xl text-xs cursor-pointer flex items-center gap-1.5"
+                    onClick={handleRunDiagnostics}
+                    disabled={isLoadingDiagnostics}
+                    className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2 rounded-xl text-xs cursor-pointer flex items-center gap-1.5 disabled:opacity-60"
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingDiagnostics ? 'animate-spin' : ''}`} /> Run Diagnostics
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingDiagnostics ? 'animate-spin' : ''}`} />
+                    <span>{isLoadingDiagnostics ? 'Testing...' : 'Run Live Diagnostics'}</span>
                   </button>
                 </div>
                 {validatorDiagnostics && (
-                  <div className="grid grid-cols-3 gap-4 p-4 bg-slate-50 border border-slate-200 rounded-xl text-xs">
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 p-4 bg-slate-50 border border-slate-200 rounded-xl text-xs">
                     <div>
-                      <span className="text-slate-400 font-bold block">API Reachability</span>
+                      <span className="text-slate-400 font-bold block">DNS MX Resolver</span>
                       <span className="text-emerald-700 font-bold">{validatorDiagnostics.apiReachability} ({validatorDiagnostics.latencyMs}ms)</span>
                     </div>
                     <div>
@@ -2008,7 +3298,11 @@ export default function App() {
                     </div>
                     <div>
                       <span className="text-slate-400 font-bold block">Catch-All Cache</span>
-                      <span className="text-slate-900 font-bold">45 domains cached</span>
+                      <span className="text-slate-900 font-bold">{validatorDiagnostics.catchAllCacheSize} domain(s) cached</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 font-bold block">Lead Storage Mode</span>
+                      <span className="text-slate-900 font-bold">{validatorDiagnostics.databaseMode}</span>
                     </div>
                   </div>
                 )}
@@ -2055,9 +3349,43 @@ export default function App() {
                         triggerToast('Select at least one campaign', 'warning');
                         return;
                       }
-                      const validCount = validatorLeads.filter(l => l.status === 'valid' || l.status === 'verified').length;
+                      const suppressedEmails = new Set(suppressionList.map((s) => s.email.toLowerCase()));
+                      const eligible = validatorLeads.filter(
+                        (l) => (l.status === 'valid' || l.status === 'verified') && !suppressedEmails.has(l.email.toLowerCase())
+                      );
+                      const now = Date.now();
+                      const formattedLeads = eligible.map((l, idx) => ({
+                        id: now + idx,
+                        firstName: l.email.split('@')[0],
+                        lastName: '',
+                        email: l.email,
+                        jobTitle: 'Verified Lead',
+                        company: l.domain || l.email.split('@')[1] || '',
+                        location: '',
+                        website: l.domain || l.email.split('@')[1] || '',
+                        status: 'verified' as const,
+                        enriched: false
+                      }));
+
+                      setCampaigns((prev) =>
+                        prev.map((camp) => {
+                          if (!selectedCampaignIdsForEnroll.includes(camp.id)) return camp;
+                          const existing = new Set((camp.leads || []).map((x: any) => String(x.email).toLowerCase()));
+                          const toAdd = formattedLeads.filter((fl) => !existing.has(fl.email.toLowerCase()));
+                          return { ...camp, leads: [...toAdd, ...(camp.leads || [])] };
+                        })
+                      );
+
+                      if (activeCampaignId && selectedCampaignIdsForEnroll.includes(activeCampaignId)) {
+                        setLeads((prev) => {
+                          const existing = new Set(prev.map((x) => x.email.toLowerCase()));
+                          const toAdd = formattedLeads.filter((fl) => !existing.has(fl.email.toLowerCase()));
+                          return [...toAdd, ...prev];
+                        });
+                      }
+
                       setShowEnrollModal(false);
-                      triggerToast(`Successfully enrolled ${validCount} verified leads into ${selectedCampaignIdsForEnroll.length} campaigns!`, 'success');
+                      triggerToast(`Successfully enrolled ${eligible.length} verified leads into ${selectedCampaignIdsForEnroll.length} campaign(s)!`, 'success');
                       setSelectedCampaignIdsForEnroll([]);
                     }}
                     className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs cursor-pointer"
@@ -2238,13 +3566,23 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      const raw = bulkEmailsText.split(/[\n,;]+/).map(s => s.trim()).filter(s => s.includes('@'));
+                      const raw = Array.from(
+                        new Set(
+                          bulkEmailsText
+                            .split(/[\n,;]+/)
+                            .map((s) => s.trim())
+                            .filter((s) => s.includes('@'))
+                        )
+                      );
                       if (raw.length === 0) {
                         triggerToast('No valid email addresses found in pasted text', 'error');
                         return;
                       }
-                      const newBulk = raw.map((email, idx) => ({
-                        id: leads.length + idx + 1,
+                      const existingEmails = new Set(leads.map((l) => l.email.toLowerCase()));
+                      const fresh = raw.filter((email) => !existingEmails.has(email.toLowerCase()));
+                      const now = Date.now();
+                      const newBulk = fresh.map((email, idx) => ({
+                        id: now + idx,
                         firstName: email.split('@')[0],
                         lastName: '',
                         email,
@@ -2255,11 +3593,11 @@ export default function App() {
                         status: 'verified' as const,
                         enriched: false
                       }));
-                      setLeads(prev => [...newBulk, ...prev]);
+                      setLeads((prev) => [...newBulk, ...prev]);
                       setShowAddLeadModal(false);
                       setAddLeadMode('finder');
                       setBulkEmailsText('');
-                      triggerToast(`Successfully imported ${newBulk.length} bulk leads!`, 'success');
+                      triggerToast(`Successfully imported ${newBulk.length} unique bulk lead(s)!`, 'success');
                     }}
                     className="px-5 py-2.5 rounded-xl text-xs font-semibold bg-blue-600 text-white cursor-pointer shadow-xs"
                   >
@@ -2294,10 +3632,11 @@ export default function App() {
 
             {addLeadMode === 'csv' && (
               <div className="flex flex-col gap-4">
-                <h3 className="text-lg font-bold text-slate-900">Upload CSV File</h3>
+                <h3 className="text-lg font-bold text-slate-900">Upload CSV File to Campaign</h3>
+                <p className="text-xs text-slate-500">Upload a CSV with an email column (optional columns: firstName, lastName, company, jobTitle).</p>
                 <label className="border-2 border-dashed border-slate-300 hover:border-blue-400 rounded-2xl p-10 flex flex-col items-center justify-center text-center cursor-pointer bg-slate-50">
                   <FileText className="w-8 h-8 text-blue-600 mb-2" />
-                  <p className="text-sm font-semibold text-slate-800">Click to upload a .CSV file or drag & drop</p>
+                  <p className="text-sm font-semibold text-slate-800">Click to upload a .CSV file or drag &amp; drop</p>
                   <input type="file" accept=".csv" className="hidden" onChange={(e) => {
                     const file = e.target.files?.[0];
                     if (!file) return;
@@ -2310,38 +3649,122 @@ export default function App() {
                         triggerToast('Uploaded CSV file is empty', 'error');
                         return;
                       }
-                      const newLeads: any[] = [];
-                      const startIndex = lines[0].toLowerCase().includes('email') ? 1 : 0;
+                      const existingEmails = new Set(leads.map((l) => l.email.toLowerCase()));
+                      const newCampaignLeads: any[] = [];
+                      const headerCols = lines[0].toLowerCase().split(',').map(c => c.trim().replace(/^["']|["']$/g, ''));
+                      const hasHeader = headerCols.some(c => c.includes('email') || c.includes('name'));
+                      const startIndex = hasHeader ? 1 : 0;
+                      const now = Date.now();
+
                       for (let i = startIndex; i < lines.length; i++) {
                         const cols = lines[i].split(',').map(c => c.trim().replace(/^["']|["']$/g, ''));
-                        const email = cols.find(c => c.includes('@')) || cols[0];
-                        if (email && email.includes('@')) {
-                          const domain = email.split('@')[1] || 'unknown.com';
-                          newLeads.push({
-                            id: 'vl-csv-' + Date.now() + '-' + i,
+                        const emailIdx = cols.findIndex(c => c.includes('@'));
+                        const email = emailIdx >= 0 ? cols[emailIdx] : '';
+                        if (email && !existingEmails.has(email.toLowerCase())) {
+                          existingEmails.add(email.toLowerCase());
+                          const domain = email.split('@')[1] || '';
+                          const firstIdx = hasHeader ? headerCols.findIndex(h => h.includes('first')) : -1;
+                          const lastIdx = hasHeader ? headerCols.findIndex(h => h.includes('last')) : -1;
+                          const companyIdx = hasHeader ? headerCols.findIndex(h => h.includes('company') || h.includes('org') || h.includes('univ')) : -1;
+                          const titleIdx = hasHeader ? headerCols.findIndex(h => h.includes('title') || h.includes('role')) : -1;
+                          newCampaignLeads.push({
+                            id: now + i,
+                            firstName: (firstIdx >= 0 && cols[firstIdx]) || email.split('@')[0],
+                            lastName: (lastIdx >= 0 && cols[lastIdx]) || '',
                             email,
-                            domain,
-                            status: 'valid',
-                            risk: 'low',
-                            reason: 'CSV import verified successfully',
-                            lastVerifiedAt: new Date().toISOString().replace('T', ' ').substring(0, 16)
+                            jobTitle: (titleIdx >= 0 && cols[titleIdx]) || 'Lead',
+                            company: (companyIdx >= 0 && cols[companyIdx]) || domain,
+                            location: '',
+                            website: domain,
+                            status: 'verified' as const,
+                            enriched: false
                           });
                         }
                       }
-                      if (newLeads.length > 0) {
-                        setValidatorLeads((prev: any[]) => [...newLeads, ...prev]);
+                      if (newCampaignLeads.length > 0) {
+                        setLeads((prev) => [...newCampaignLeads, ...prev]);
                         setShowAddLeadModal(false);
                         setAddLeadMode('finder');
-                        triggerToast(`Successfully imported ${newLeads.length} leads from CSV!`, 'success');
+                        triggerToast(`Successfully imported ${newCampaignLeads.length} lead(s) into campaign!`, 'success');
                       } else {
-                        triggerToast('No valid email addresses found in CSV file', 'error');
+                        triggerToast('No new valid email addresses found in CSV file', 'error');
                       }
                     };
                     reader.readAsText(file);
                   }} />
                 </label>
+                <div className="flex justify-start">
+                  <button type="button" onClick={() => setAddLeadMode('finder')} className="px-4 py-2 rounded-xl text-sm text-slate-600 cursor-pointer">Back</button>
+                </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          MODAL: SEQUENCE STEP EMAIL PREVIEW
+         ===================================================================== */}
+      {showPreviewModal && (
+        <div
+          onClick={() => setShowPreviewModal(false)}
+          className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-2xl w-full p-6 flex flex-col gap-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Email Preview (Resolved Spintax &amp; Merge Tags)</h3>
+                <p className="text-xs text-slate-500">Previewing for {previewContent.recipientName} &lt;{previewContent.recipientEmail}&gt;</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="inline-flex bg-slate-100 p-1 rounded-lg text-xs font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setStepPreviewDevice('desktop')}
+                    className={`px-2.5 py-1 rounded-md cursor-pointer ${stepPreviewDevice === 'desktop' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'}`}
+                  >
+                    Desktop
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStepPreviewDevice('mobile')}
+                    className={`px-2.5 py-1 rounded-md cursor-pointer ${stepPreviewDevice === 'mobile' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'}`}
+                  >
+                    Mobile
+                  </button>
+                </div>
+                <button
+                  onClick={() => setShowPreviewModal(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="bg-slate-50 rounded-2xl p-4 flex justify-center">
+              <div className={`bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden transition-all ${stepPreviewDevice === 'mobile' ? 'w-[340px]' : 'w-full'}`}>
+                <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/70 text-xs flex flex-col gap-1">
+                  <div><span className="text-slate-400 font-semibold">From:</span> <span className="font-semibold text-slate-800">{campaignSettings.senderEmails[0] || activeAccountEmail}</span></div>
+                  <div><span className="text-slate-400 font-semibold">To:</span> <span className="font-semibold text-slate-800">{previewContent.recipientEmail}</span></div>
+                  <div><span className="text-slate-400 font-semibold">Subject:</span> <span className="font-bold text-slate-900">{previewContent.subject}</span></div>
+                </div>
+                <div className="p-4 text-sm text-slate-800 max-h-[380px] overflow-y-auto">
+                  {/<(html|body|div|p|table|br|h[1-6])\b/i.test(previewContent.body) ? (
+                    <iframe
+                      title="Step Preview"
+                      srcDoc={previewContent.body}
+                      className="w-full h-[320px] border-0"
+                    />
+                  ) : (
+                    <div className="whitespace-pre-wrap leading-relaxed">{previewContent.body}</div>
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       )}
