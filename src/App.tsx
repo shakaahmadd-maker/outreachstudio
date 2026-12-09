@@ -259,7 +259,8 @@ export default function App() {
   const [selectedLeadIds, setSelectedLeadIds] = useState<number[]>([]);
   const [isEnriching, setIsEnriching] = useState(false);
   const [showAddLeadModal, setShowAddLeadModal] = useState(false);
-  const [addLeadMode, setAddLeadMode] = useState('finder'); // 'finder' | 'manual' | 'csv' | 'sheets'
+  const [addLeadMode, setAddLeadMode] = useState('finder'); // 'finder' | 'manual' | 'csv' | 'sheets' | 'bulk'
+  const [bulkEmailsText, setBulkEmailsText] = useState('');
   const [finderCategory, setFinderCategory] = useState('People'); // 'People' | 'Local' | 'Creators'
   const [finderPrompt, setFinderPrompt] = useState('');
   const [suggestionTab, setSuggestionTab] = useState('For You'); // 'For You' | 'Searches' | 'Lead lists'
@@ -271,6 +272,12 @@ export default function App() {
   const [newLeadCompany, setNewLeadCompany] = useState('');
   const [sortField, setSortField] = useState('id');
   const [sortAsc, setSortAsc] = useState(true);
+
+  const handleDeleteLead = (leadId: number | string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setLeads(leads.filter(l => l.id !== leadId));
+    triggerToast('Lead deleted successfully', 'success');
+  };
 
   // Sequence Editor State
   const [steps, setSteps] = useState(INITIAL_STEPS);
@@ -1212,6 +1219,7 @@ export default function App() {
                               </th>
                             );
                           })}
+                          <th className="py-3.5 px-3 w-16 text-center border-l border-slate-200/60">Action</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 text-sm">
@@ -1232,6 +1240,15 @@ export default function App() {
                               <td className="py-3.5 px-4 border-l border-slate-100 text-slate-700 font-medium">{lead.company}</td>
                               <td className="py-3.5 px-4 border-l border-slate-100 text-slate-600">{lead.location}</td>
                               <td className="py-3.5 px-4 border-l border-slate-100 text-blue-600 text-xs">{lead.website}</td>
+                              <td className="py-3.5 px-3 text-center border-l border-slate-100">
+                                <button
+                                  onClick={(e) => handleDeleteLead(lead.id, e)}
+                                  className="text-slate-400 hover:text-red-600 cursor-pointer p-1.5 rounded-lg transition"
+                                  title="Delete lead"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </td>
                             </tr>
                           );
                         })}
@@ -2164,22 +2181,89 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-3 gap-2.5">
                   <button
                     type="button"
                     onClick={() => setAddLeadMode('manual')}
-                    className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl text-xs font-semibold text-slate-800 cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl text-xs font-semibold text-slate-800 cursor-pointer"
                   >
                     <Mail className="w-4 h-4 text-slate-600" />
-                    <span>Enter Emails Manually</span>
+                    <span>Enter Manually</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAddLeadMode('bulk')}
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl text-xs font-semibold text-slate-800 cursor-pointer"
+                  >
+                    <List className="w-4 h-4 text-slate-600" />
+                    <span>Bulk Paste</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setAddLeadMode('csv')}
-                    className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl text-xs font-semibold text-slate-800 cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl text-xs font-semibold text-slate-800 cursor-pointer"
                   >
                     <FileText className="w-4 h-4 text-slate-600" />
                     <span>Upload CSV</span>
+                  </button>
+                </div>
+
+                <div className="bg-blue-50/70 border border-blue-200/80 rounded-2xl p-4 flex flex-col gap-2 text-xs text-blue-900 mt-2">
+                  <div className="font-bold flex items-center gap-1.5 text-blue-900">
+                    <Info className="w-4 h-4 text-blue-600" /> How to Add Leads to Your Campaign:
+                  </div>
+                  <ul className="list-disc list-inside space-y-1 text-blue-800">
+                    <li><strong>AI Lead Finder:</strong> Type target titles and universities above to automatically source verified prospects.</li>
+                    <li><strong>Bulk Paste:</strong> Paste hundreds of email addresses separated by commas, semicolons, or newlines.</li>
+                    <li><strong>Enter Manually:</strong> Add individual leads co-specifying name, email, and company details.</li>
+                    <li><strong>Upload CSV:</strong> Import spreadsheets directly via `.csv` file.</li>
+                  </ul>
+                </div>
+              </div>
+            )}
+
+            {addLeadMode === 'bulk' && (
+              <div className="flex flex-col gap-4">
+                <h3 className="text-lg font-bold text-slate-900">Bulk Paste Maximum Emails</h3>
+                <p className="text-xs text-slate-500">Paste your list of email addresses below (one per line, or separated by commas/semicolons). We will parse and add them instantly as campaign leads.</p>
+                <textarea
+                  rows={8}
+                  value={bulkEmailsText}
+                  onChange={(e) => setBulkEmailsText(e.target.value)}
+                  placeholder="alex@purdue.edu, sara@fullsail.edu&#10;daniel@csuglobal.edu"
+                  className="w-full border border-slate-200 rounded-xl p-3 text-xs font-mono outline-none text-slate-800"
+                />
+                <div className="flex items-center justify-between">
+                  <button type="button" onClick={() => setAddLeadMode('finder')} className="px-4 py-2 rounded-xl text-sm text-slate-600 cursor-pointer">Back</button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const raw = bulkEmailsText.split(/[\n,;]+/).map(s => s.trim()).filter(s => s.includes('@'));
+                      if (raw.length === 0) {
+                        triggerToast('No valid email addresses found in pasted text', 'error');
+                        return;
+                      }
+                      const newBulk = raw.map((email, idx) => ({
+                        id: leads.length + idx + 1,
+                        firstName: email.split('@')[0],
+                        lastName: '',
+                        email,
+                        jobTitle: 'Lead',
+                        company: email.split('@')[1] || 'Domain',
+                        location: 'Global',
+                        website: email.split('@')[1] || '',
+                        status: 'verified' as const,
+                        enriched: false
+                      }));
+                      setLeads(prev => [...newBulk, ...prev]);
+                      setShowAddLeadModal(false);
+                      setAddLeadMode('finder');
+                      setBulkEmailsText('');
+                      triggerToast(`Successfully imported ${newBulk.length} bulk leads!`, 'success');
+                    }}
+                    className="px-5 py-2.5 rounded-xl text-xs font-semibold bg-blue-600 text-white cursor-pointer shadow-xs"
+                  >
+                    Import Bulk Leads ({bulkEmailsText.split(/[\n,;]+/).filter(s => s.includes('@')).length})
                   </button>
                 </div>
               </div>
