@@ -590,26 +590,58 @@ export default function App() {
   const [isDispatching, setIsDispatching] = useState<boolean>(false);
 
   // Unibox state
-  const [uniboxFolder, setUniboxFolder] = useState<'inbox' | 'sent' | 'spam' | 'all'>('inbox');
+  const [uniboxFolder, setUniboxFolder] = useState<'inbox' | 'sent' | 'spam' | 'aliases' | 'all'>('inbox');
   const [uniboxAccount, setUniboxAccount] = useState<string>('All Mailboxes');
   const [uniboxMessages, setUniboxMessages] = useState<any[]>([]);
-  const [uniboxCounts, setUniboxCounts] = useState<{ inbox: number; sent: number; spam: number; all: number }>({
+  const [uniboxCounts, setUniboxCounts] = useState<{ inbox: number; sent: number; spam: number; aliases: number; all: number }>({
     inbox: 0,
     sent: 0,
     spam: 0,
+    aliases: 0,
     all: 0
   });
+  const [uniboxAliases, setUniboxAliases] = useState<Array<{ id: number; alias_email: string; target_account_email: string; display_name?: string }>>([]);
+  const [detectedUniboxAliases, setDetectedUniboxAliases] = useState<string[]>([]);
+  const [showAliasManager, setShowAliasManager] = useState<boolean>(false);
+  const [newAliasEmail, setNewAliasEmail] = useState<string>('');
+  const [newAliasTarget, setNewAliasTarget] = useState<string>('edward@myclass.website');
+  const [isSavingAlias, setIsSavingAlias] = useState<boolean>(false);
+  const [aliasTestEmail, setAliasTestEmail] = useState<string>('');
+  const [isTestingAlias, setIsTestingAlias] = useState<boolean>(false);
+  const [aliasTestResult, setAliasTestResult] = useState<any>(null);
   const [selectedUniboxMsg, setSelectedUniboxMsg] = useState<any>(null);
+  const [replyFromAddress, setReplyFromAddress] = useState<string>('');
   const [isSyncingUnibox, setIsSyncingUnibox] = useState<boolean>(false);
   const [isMovingUniboxMsg, setIsMovingUniboxMsg] = useState<boolean>(false);
   const [replyText, setReplyText] = useState<string>('');
+
+  const fetchUniboxAliases = async () => {
+    try {
+      const res = await fetch('/api/unibox/aliases');
+      const data = await res.json();
+      if (data.success && Array.isArray(data.aliases)) {
+        setUniboxAliases(data.aliases);
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   const fetchUniboxMessages = async () => {
     try {
       const res = await fetch(`/api/unibox/messages?folder=${uniboxFolder}&account=${encodeURIComponent(uniboxAccount)}`);
       const data = await res.json();
       if (data.counts) {
-        setUniboxCounts(data.counts);
+        setUniboxCounts({
+          inbox: data.counts.inbox || 0,
+          sent: data.counts.sent || 0,
+          spam: data.counts.spam || 0,
+          aliases: data.counts.aliases || 0,
+          all: data.counts.all || 0
+        });
+      }
+      if (Array.isArray(data.detectedAliases)) {
+        setDetectedUniboxAliases(data.detectedAliases);
       }
       if (data.messages) {
         setUniboxMessages(data.messages);
@@ -627,8 +659,85 @@ export default function App() {
   useEffect(() => {
     if (currentPath === '/unibox') {
       fetchUniboxMessages();
+      fetchUniboxAliases();
     }
   }, [currentPath, uniboxFolder, uniboxAccount]);
+
+  useEffect(() => {
+    if (!selectedUniboxMsg) {
+      setReplyFromAddress('');
+      return;
+    }
+    const preferredFrom =
+      selectedUniboxMsg.direction === 'inbound' && selectedUniboxMsg.alias_email
+        ? selectedUniboxMsg.alias_email
+        : selectedUniboxMsg.account_email || 'edward@myclass.website';
+    setReplyFromAddress(preferredFrom);
+  }, [selectedUniboxMsg?.id]);
+
+  const handleSaveAlias = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const alias = newAliasEmail.trim().toLowerCase();
+    const target = (newAliasTarget || inboxes[0]?.email || 'edward@myclass.website').trim().toLowerCase();
+    if (!alias || !alias.includes('@')) {
+      triggerToast('Enter a valid alias email address (e.g. sales@myclass.website).', 'warning');
+      return;
+    }
+    setIsSavingAlias(true);
+    try {
+      const res = await fetch('/api/unibox/aliases', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ aliasEmail: alias, targetAccountEmail: target })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Could not save alias');
+      setNewAliasEmail('');
+      await fetchUniboxAliases();
+      await fetchUniboxMessages();
+      triggerToast(`Mapped alias ${alias} → ${target}`, 'success');
+    } catch (err: any) {
+      triggerToast(err.message || 'Failed to save alias', 'error');
+    } finally {
+      setIsSavingAlias(false);
+    }
+  };
+
+  const handleDeleteAlias = async (id: number) => {
+    try {
+      await fetch(`/api/unibox/aliases/${id}`, { method: 'DELETE' });
+      await fetchUniboxAliases();
+      await fetchUniboxMessages();
+      triggerToast('Alias removed.', 'info');
+    } catch (err: any) {
+      triggerToast(err.message || 'Could not remove alias', 'error');
+    }
+  };
+
+  const handleTestAliasDelivery = async (emailOverride?: string) => {
+    const emailToTest = (emailOverride ?? aliasTestEmail).trim().toLowerCase();
+    if (!emailToTest || !emailToTest.includes('@')) {
+      triggerToast('Enter an alias address to test (e.g. sales@myclass.website).', 'warning');
+      return;
+    }
+    setAliasTestEmail(emailToTest);
+    setIsTestingAlias(true);
+    setAliasTestResult(null);
+    try {
+      const res = await fetch('/api/unibox/aliases/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ aliasEmail: emailToTest })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Alias test failed');
+      setAliasTestResult(data);
+    } catch (err: any) {
+      triggerToast(err.message || 'Failed to test alias delivery', 'error');
+    } finally {
+      setIsTestingAlias(false);
+    }
+  };
 
   const handleSyncUnibox = async () => {
     setIsSyncingUnibox(true);
@@ -636,7 +745,7 @@ export default function App() {
       const res = await fetch('/api/unibox/sync', { method: 'POST' });
       const data = await res.json();
       if (data.success) {
-        triggerToast('Unibox synced successfully from IMAP mailboxes (Inbox, Sent & Spam)!', 'success');
+        triggerToast(data.message || 'Unibox synced successfully from IMAP mailboxes (all folders & aliases)!', 'success');
         fetchUniboxMessages();
       } else {
         triggerToast(`Sync failed: ${data.error || 'Unknown error'}`, 'error');
@@ -702,6 +811,7 @@ export default function App() {
     if (!replyText.trim() || !selectedUniboxMsg) return;
     const recipient = selectedUniboxMsg.direction === 'inbound' ? selectedUniboxMsg.sender_email : selectedUniboxMsg.recipient_email;
     const sender = selectedUniboxMsg.account_email || 'edward@myclass.website';
+    const fromAlias = replyFromAddress && replyFromAddress.toLowerCase() !== sender.toLowerCase() ? replyFromAddress : undefined;
     const subj = `Re: ${selectedUniboxMsg.subject || 'Conversation'}`;
 
     try {
@@ -710,6 +820,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           senderEmail: sender,
+          fromAliasEmail: fromAlias,
           recipientEmail: recipient,
           subject: subj,
           body: `<p>${replyText.replace(/\n/g, '<br/>')}</p>`
@@ -717,7 +828,7 @@ export default function App() {
       });
       const data = await res.json();
       if (data.success) {
-        triggerToast('Reply sent and logged in Unibox Sent!', 'success');
+        triggerToast(`Reply sent as ${fromAlias || sender} and logged in Unibox Sent!`, 'success');
         setReplyText('');
         fetchUniboxMessages();
       } else {
@@ -781,6 +892,9 @@ export default function App() {
   const normalizeBackendLead = (row: any) => ({
     id: String(row.id ?? row.normalized_email ?? row.email),
     email: row.email,
+    firstName: row.firstName || row.first_name || (row.email ? String(row.email).split('@')[0].split('.')[0].replace(/^\w/, (c: string) => c.toUpperCase()) : ''),
+    lastName: row.lastName || row.last_name || '',
+    company: row.company || row.domain || (String(row.email || '').split('@')[1] || ''),
     domain: row.domain || (String(row.email || '').split('@')[1] || ''),
     status: row.verification_status || row.status || 'unknown',
     risk: row.risk_level || row.risk || 'unknown',
@@ -830,9 +944,16 @@ export default function App() {
   const mergeVerifiedResults = (results: any[]) => {
     const normalizedResults = results.map(normalizeBackendLead);
     setValidatorLeads((prev) => {
+      const prevMap = new Map(prev.map((p) => [p.email.toLowerCase(), p]));
       const byEmail = new Map<string, any>();
       for (const item of normalizedResults) {
-        byEmail.set(item.email.toLowerCase(), item);
+        const existing = prevMap.get(item.email.toLowerCase());
+        byEmail.set(item.email.toLowerCase(), {
+          ...item,
+          firstName: item.firstName || existing?.firstName || '',
+          lastName: item.lastName || existing?.lastName || '',
+          company: item.company || existing?.company || ''
+        });
       }
       for (const existing of prev) {
         const key = String(existing.email || '').toLowerCase();
@@ -872,11 +993,16 @@ export default function App() {
     }
   };
 
-  const runBulkEmailVerification = async (emailsToVerify: string[], sourceLabel: string) => {
-    const unique = Array.from(
-      new Set(emailsToVerify.map((e) => e.trim()).filter((e) => e.includes('@')))
-    );
-    if (unique.length === 0) {
+  const runBulkEmailVerification = async (emailsToVerify: Array<{ email: string; firstName?: string; lastName?: string; company?: string }>, sourceLabel: string) => {
+    const uniqueMap = new Map<string, { email: string; firstName?: string; lastName?: string; company?: string }>();
+    for (const item of emailsToVerify) {
+      const em = (item.email || '').trim().toLowerCase();
+      if (em.includes('@') && !uniqueMap.has(em)) {
+        uniqueMap.set(em, item);
+      }
+    }
+    const uniqueList = Array.from(uniqueMap.values());
+    if (uniqueList.length === 0) {
       triggerToast('No valid email addresses found to verify', 'error');
       return;
     }
@@ -885,17 +1011,27 @@ export default function App() {
     const chunkSize = 25;
     let totalProcessed = 0;
     try {
-      for (let i = 0; i < unique.length; i += chunkSize) {
-        const chunk = unique.slice(i, i + chunkSize);
-        setValidatorProgress(`Verifying ${Math.min(i + chunk.length, unique.length)} / ${unique.length} emails (${sourceLabel})...`);
+      for (let i = 0; i < uniqueList.length; i += chunkSize) {
+        const chunk = uniqueList.slice(i, i + chunkSize);
+        setValidatorProgress(`Verifying ${Math.min(i + chunk.length, uniqueList.length)} / ${uniqueList.length} emails (${sourceLabel})...`);
         const res = await fetch('/api/validator/bulk', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ emails: chunk })
+          body: JSON.stringify({ emails: chunk.map((c) => c.email) })
         });
         const data = await res.json();
         if (res.ok && data.success && Array.isArray(data.results)) {
-          mergeVerifiedResults(data.results);
+          // Attach extracted names to results before merging
+          const enrichedResults = data.results.map((r: any) => {
+            const original = uniqueMap.get(r.email.toLowerCase());
+            return {
+              ...r,
+              firstName: original?.firstName || '',
+              lastName: original?.lastName || '',
+              company: original?.company || ''
+            };
+          });
+          mergeVerifiedResults(enrichedResults);
           totalProcessed += data.results.length;
         } else {
           triggerToast(data.error || 'Batch verification failed', 'error');
@@ -921,12 +1057,78 @@ export default function App() {
         triggerToast('Uploaded CSV file is empty', 'error');
         return;
       }
-      const matches = text.match(/[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/g) || [];
-      if (matches.length === 0) {
-        triggerToast('No email addresses found inside that CSV file', 'error');
+      const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      if (lines.length === 0) {
+        triggerToast('Uploaded CSV file is empty', 'error');
         return;
       }
-      await runBulkEmailVerification(matches, file.name);
+
+      // Check header row for column indices (email, first name, last name, company, etc.)
+      const headerLine = lines[0].toLowerCase();
+      const hasHeader = headerLine.includes('email') || headerLine.includes('first') || headerLine.includes('name');
+      const dataLines = hasHeader ? lines.slice(1) : lines;
+
+      let emailColIdx = -1;
+      let firstColIdx = -1;
+      let lastColIdx = -1;
+      let companyColIdx = -1;
+
+      if (hasHeader) {
+        const headers = lines[0].split(/,|\t|;/).map((h) => h.trim().toLowerCase());
+        headers.forEach((h, idx) => {
+          if (h.includes('email')) emailColIdx = idx;
+          else if (h.includes('first') || h === 'name') firstColIdx = idx;
+          else if (h.includes('last')) lastColIdx = idx;
+          else if (h.includes('company') || h.includes('organization') || h.includes('business')) companyColIdx = idx;
+        });
+      }
+
+      const parsedLeads: Array<{ email: string; firstName?: string; lastName?: string; company?: string }> = [];
+
+      for (const line of dataLines) {
+        const cols = line.split(/,|\t|;/).map((c) => c.trim().replace(/^["']|["']$/g, ''));
+        let foundEmail = '';
+        let foundFirst = '';
+        let foundLast = '';
+        let foundCompany = '';
+
+        if (emailColIdx >= 0 && cols[emailColIdx] && cols[emailColIdx].includes('@')) {
+          foundEmail = cols[emailColIdx];
+          if (firstColIdx >= 0) foundFirst = cols[firstColIdx] || '';
+          if (lastColIdx >= 0) foundLast = cols[lastColIdx] || '';
+          if (companyColIdx >= 0) foundCompany = cols[companyColIdx] || '';
+        } else {
+          // Fallback: scan columns for an email address and surrounding name columns
+          for (let i = 0; i < cols.length; i++) {
+            if (cols[i].includes('@') && !foundEmail) {
+              foundEmail = cols[i];
+              if (i > 0 && !foundFirst) foundFirst = cols[i - 1];
+              if (i > 1 && !foundLast) foundLast = cols[i - 2];
+            }
+          }
+          if (!foundEmail) {
+            // Regex fallback if CSV wasn't comma-separated
+            const emailMatch = line.match(/[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/);
+            if (emailMatch) foundEmail = emailMatch[0];
+          }
+        }
+
+        if (foundEmail && foundEmail.includes('@')) {
+          parsedLeads.push({
+            email: foundEmail,
+            firstName: foundFirst || foundEmail.split('@')[0].split('.')[0].replace(/^\w/, (c: string) => c.toUpperCase()),
+            lastName: foundLast || '',
+            company: foundCompany || foundEmail.split('@')[1] || ''
+          });
+        }
+      }
+
+      if (parsedLeads.length === 0) {
+        triggerToast('No valid email addresses found inside that CSV file', 'error');
+        return;
+      }
+
+      await runBulkEmailVerification(parsedLeads, file.name);
     };
     reader.readAsText(file);
   };
@@ -3021,216 +3223,463 @@ export default function App() {
           {/* ROUTE: /unibox */}
           {/* ======================================================== */}
           {currentPath === '/unibox' && (
-            <div className="flex-1 flex min-h-0 overflow-hidden bg-white border border-slate-200 rounded-2xl shadow-xs">
-              {/* 1. LEFT FOLDER SIDEBAR */}
-              <aside className="w-56 shrink-0 border-r border-slate-200 bg-white flex flex-col">
-                <div className="h-14 px-4 flex items-center justify-between border-b border-slate-200">
-                  <span className="text-[17px] font-bold tracking-tight text-slate-900">Unibox</span>
-                  <button
-                    onClick={handleSyncUnibox}
-                    disabled={isSyncingUnibox}
-                    className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-600 font-semibold text-xs flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isSyncingUnibox ? 'animate-spin' : ''}`} />
-                    <span>{isSyncingUnibox ? 'Syncing...' : 'Sync Now'}</span>
-                  </button>
-                </div>
+            <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-white border border-slate-200 rounded-2xl shadow-xs">
+              {/* Optional Alias Manager & Live Stalwart Delivery Test Drawer */}
+              {showAliasManager && (
+                <div className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">Email Aliases & Live Delivery Diagnostic</h3>
+                      <p className="text-xs text-slate-500">
+                        Map aliases to their primary mailbox, filter alias mail, reply directly from an alias, and test whether Stalwart Mail Server accepts incoming mail for any alias.
+                      </p>
+                    </div>
+                    <button
+                      onClick={() => setShowAliasManager(false)}
+                      className="p-1.5 rounded-lg hover:bg-slate-200/70 text-slate-500 cursor-pointer"
+                      title="Close Alias Manager"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
 
-                <div className="p-3 border-b border-slate-100">
-                  <label className="text-[11px] font-semibold text-slate-400 block mb-1">Mailbox Account</label>
-                  <select
-                    value={uniboxAccount}
-                    onChange={(e) => setUniboxAccount(e.target.value)}
-                    className="w-full text-xs border border-slate-200 rounded-lg p-1.5 bg-white text-slate-700 outline-none font-medium"
-                  >
-                    <option value="All Mailboxes">All Mailboxes</option>
-                    <option value="edward@myclass.website">edward@myclass.website</option>
-                    <option value="sara@myclass.website">sara@myclass.website</option>
-                    <option value="daniel@myclass.website">daniel@myclass.website</option>
-                  </select>
-                </div>
-
-                <nav className="flex-1 px-2.5 py-2 space-y-1 overflow-y-auto">
-                  <button
-                    onClick={() => setUniboxFolder('inbox')}
-                    className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
-                      uniboxFolder === 'inbox' ? 'bg-blue-50 text-blue-600' : 'text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <div className="flex items-center gap-3">
-                      <Mail className="w-4 h-4" />
-                      <span>Inbox (Received)</span>
-                    </div>
-                    <span className="text-xs font-mono tabular-nums text-slate-400">{uniboxCounts.inbox}</span>
-                  </button>
-                  <button
-                    onClick={() => setUniboxFolder('sent')}
-                    className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
-                      uniboxFolder === 'sent' ? 'bg-blue-50 text-blue-600' : 'text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <div className="flex items-center gap-3">
-                      <Send className="w-4 h-4" />
-                      <span>Sent</span>
-                    </div>
-                    <span className="text-xs font-mono tabular-nums text-slate-400">{uniboxCounts.sent}</span>
-                  </button>
-                  <button
-                    onClick={() => setUniboxFolder('spam')}
-                    className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
-                      uniboxFolder === 'spam' ? 'bg-rose-50 text-rose-700' : 'text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <div className="flex items-center gap-3">
-                      <AlertCircle className="w-4 h-4" />
-                      <span>Spam / Junk</span>
-                    </div>
-                    <span className={`text-xs font-mono tabular-nums ${uniboxCounts.spam > 0 ? 'text-rose-600 font-bold' : 'text-slate-400'}`}>
-                      {uniboxCounts.spam}
-                    </span>
-                  </button>
-                  <button
-                    onClick={() => setUniboxFolder('all')}
-                    className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
-                      uniboxFolder === 'all' ? 'bg-blue-50 text-blue-600' : 'text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <div className="flex items-center gap-3">
-                      <Inbox className="w-4 h-4" />
-                      <span>All Messages</span>
-                    </div>
-                    <span className="text-xs font-mono tabular-nums text-slate-400">{uniboxCounts.all}</span>
-                  </button>
-                </nav>
-              </aside>
-
-              {/* 2. MIDDLE PANE - MESSAGE LIST */}
-              <section className="w-80 shrink-0 border-r border-slate-200 flex flex-col bg-white">
-                <div className="h-14 px-4 border-b border-slate-200 flex items-center justify-between">
-                  <h3 className="font-bold text-sm capitalize text-slate-800">
-                    {uniboxFolder === 'spam' ? 'Spam / Junk' : uniboxFolder} Messages ({uniboxMessages.length})
-                  </h3>
-                </div>
-                <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
-                  {uniboxMessages.length === 0 ? (
-                    <div className="p-8 text-center text-slate-400 text-xs">
-                      No messages found in {uniboxFolder === 'spam' ? 'Spam / Junk' : uniboxFolder}. Click "Sync Now" above to fetch from Stalwart IMAP.
-                    </div>
-                  ) : (
-                    uniboxMessages.map((msg) => {
-                      const isSelected = selectedUniboxMsg?.id === msg.id;
-                      return (
-                        <div
-                          key={msg.id}
-                          onClick={() => setSelectedUniboxMsg(msg)}
-                          className={`p-3.5 cursor-pointer transition hover:bg-slate-50 ${
-                            isSelected ? 'bg-blue-50/60 border-l-4 border-blue-600' : ''
-                          }`}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    {/* Left: Map an Alias */}
+                    <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-3">
+                      <div className="text-xs font-bold text-slate-800">1. Add Email Alias Mapping</div>
+                      <form onSubmit={handleSaveAlias} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                        <input
+                          type="email"
+                          value={newAliasEmail}
+                          onChange={(e) => setNewAliasEmail(e.target.value)}
+                          placeholder="alias@myclass.website"
+                          className="sm:col-span-5 text-xs border border-slate-200 rounded-lg px-2.5 py-2 outline-none focus:border-blue-500"
+                          required
+                        />
+                        <select
+                          value={newAliasTarget}
+                          onChange={(e) => setNewAliasTarget(e.target.value)}
+                          className="sm:col-span-5 text-xs border border-slate-200 rounded-lg px-2 py-2 bg-white text-slate-700 outline-none"
                         >
-                          <div className="flex justify-between items-center mb-1">
-                            <span className="text-xs font-bold text-slate-900 truncate">
-                              {msg.direction === 'inbound' ? msg.sender_email : `To: ${msg.recipient_email}`}
-                            </span>
-                            <span className="text-[10px] text-slate-400 tabular-nums">
-                              {new Date(msg.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                            </span>
-                          </div>
-                          <p className="text-xs font-medium text-slate-800 truncate mb-1">{msg.subject || 'No Subject'}</p>
-                          <p className="text-[11px] text-slate-500 truncate">{msg.body_text || msg.subject}</p>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </section>
+                          {inboxes.map((ibx) => (
+                            <option key={ibx.email} value={ibx.email}>
+                              → {ibx.email}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="submit"
+                          disabled={isSavingAlias}
+                          className="sm:col-span-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg px-3 py-2 cursor-pointer disabled:opacity-50"
+                        >
+                          {isSavingAlias ? '...' : 'Add'}
+                        </button>
+                      </form>
 
-              {/* 3. RIGHT PANE - CONVERSATION & REPLY */}
-              <section className="flex-1 flex flex-col bg-slate-50/30 min-w-0">
-                {selectedUniboxMsg ? (
-                  <div className="flex-1 flex flex-col h-full overflow-hidden">
-                    <div className="p-5 border-b border-slate-200 bg-white flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <h2 className="text-base font-bold text-slate-900 mb-1">{selectedUniboxMsg.subject || 'No Subject'}</h2>
-                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                          <span>From: <strong className="text-slate-800">{selectedUniboxMsg.sender_email}</strong></span>
-                          <span>·</span>
-                          <span>To: <strong className="text-slate-800">{selectedUniboxMsg.recipient_email}</strong></span>
-                          <span>·</span>
-                          <span className={`capitalize font-semibold ${selectedUniboxMsg.folder === 'spam' ? 'text-rose-600' : 'text-slate-600'}`}>
-                            {selectedUniboxMsg.folder === 'spam' ? 'Spam / Junk' : selectedUniboxMsg.folder}
-                          </span>
+                      {uniboxAliases.length === 0 ? (
+                        <p className="text-[11px] text-slate-400">
+                          No custom aliases mapped yet. Any alias received via Delivered-To / X-Original-To / To headers is also detected automatically on Sync.
+                        </p>
+                      ) : (
+                        <div className="space-y-1.5 max-h-28 overflow-y-auto">
+                          {uniboxAliases.map((al) => (
+                            <div key={al.id} className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs">
+                              <div className="truncate">
+                                <span className="font-semibold text-slate-800">{al.alias_email}</span>
+                                <span className="text-slate-400 mx-1.5">→</span>
+                                <span className="text-slate-600">{al.target_account_email}</span>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleTestAliasDelivery(al.alias_email)}
+                                  className="text-[11px] font-semibold text-blue-600 hover:underline cursor-pointer"
+                                >
+                                  Test
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteAlias(al.id)}
+                                  className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                                  title="Remove alias"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          ))}
                         </div>
+                      )}
+                    </div>
+
+                    {/* Right: Live Stalwart Alias Delivery Test */}
+                    <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-2.5">
+                      <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                        <Stethoscope className="w-3.5 h-3.5 text-blue-600" />
+                        <span>2. Live Alias Delivery Test (Stalwart MX + SMTP RCPT TO)</span>
+                      </div>
+                      <div className="flex gap-2">
+                        <input
+                          type="email"
+                          value={aliasTestEmail}
+                          onChange={(e) => setAliasTestEmail(e.target.value)}
+                          placeholder="Enter alias to test (e.g. info@myclass.website)"
+                          className="flex-1 text-xs border border-slate-200 rounded-lg px-2.5 py-2 outline-none focus:border-blue-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleTestAliasDelivery()}
+                          disabled={isTestingAlias}
+                          className="px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                        >
+                          {isTestingAlias ? 'Testing...' : 'Test Alias'}
+                        </button>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        {selectedUniboxMsg.folder === 'spam' ? (
+                      {aliasTestResult && (
+                        <div
+                          className={`rounded-lg border p-2.5 text-xs space-y-1.5 ${
+                            aliasTestResult.stalwartAccepts === true
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              : aliasTestResult.stalwartAccepts === false
+                              ? 'bg-rose-50 border-rose-200 text-rose-900'
+                              : 'bg-amber-50 border-amber-200 text-amber-900'
+                          }`}
+                        >
+                          <div className="font-bold flex items-center justify-between gap-2">
+                            <span>
+                              {aliasTestResult.stalwartAccepts === true
+                                ? '✓ Server Accepts Alias'
+                                : aliasTestResult.stalwartAccepts === false
+                                ? '✕ Server Rejected Alias (Not Configured on Stalwart)'
+                                : '! Check Required'}
+                            </span>
+                            {aliasTestResult.smtpCode > 0 && (
+                              <span className="font-mono text-[11px]">SMTP {aliasTestResult.smtpCode}</span>
+                            )}
+                          </div>
+                          <p className="text-[11px] leading-relaxed">{aliasTestResult.diagnosis}</p>
+                          {Array.isArray(aliasTestResult.fixSteps) && aliasTestResult.fixSteps.length > 0 && (
+                            <ol className="list-decimal list-inside text-[11px] space-y-0.5 pt-1">
+                              {aliasTestResult.fixSteps.map((step: string, idx: number) => (
+                                <li key={idx}>{step}</li>
+                              ))}
+                            </ol>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex-1 flex min-h-0 overflow-hidden">
+                {/* 1. LEFT FOLDER SIDEBAR */}
+                <aside className="w-60 shrink-0 border-r border-slate-200 bg-white flex flex-col">
+                  <div className="h-14 px-4 flex items-center justify-between border-b border-slate-200">
+                    <span className="text-[17px] font-bold tracking-tight text-slate-900">Unibox</span>
+                    <button
+                      onClick={handleSyncUnibox}
+                      disabled={isSyncingUnibox}
+                      className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-600 font-semibold text-xs flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isSyncingUnibox ? 'animate-spin' : ''}`} />
+                      <span>{isSyncingUnibox ? 'Syncing...' : 'Sync Now'}</span>
+                    </button>
+                  </div>
+
+                  <div className="p-3 border-b border-slate-100 space-y-2">
+                    <div>
+                      <label className="text-[11px] font-semibold text-slate-400 block mb-1">Mailbox or Alias</label>
+                      <select
+                        value={uniboxAccount}
+                        onChange={(e) => setUniboxAccount(e.target.value)}
+                        className="w-full text-xs border border-slate-200 rounded-lg p-1.5 bg-white text-slate-700 outline-none font-medium"
+                      >
+                        <option value="All Mailboxes">All Mailboxes</option>
+                        <option value="Aliases Only">All Alias Emails Only</option>
+                        <optgroup label="Primary Mailboxes">
+                          {inboxes.map((ibx) => (
+                            <option key={ibx.email} value={ibx.email}>
+                              {ibx.email}
+                            </option>
+                          ))}
+                        </optgroup>
+                        {Array.from(new Set([...uniboxAliases.map((a) => a.alias_email), ...detectedUniboxAliases])).length > 0 && (
+                          <optgroup label="Email Aliases">
+                            {Array.from(new Set([...uniboxAliases.map((a) => a.alias_email), ...detectedUniboxAliases])).map((aliasAddr) => (
+                              <option key={aliasAddr} value={aliasAddr}>
+                                Alias: {aliasAddr}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowAliasManager((v) => !v)}
+                      className={`w-full py-1.5 px-2.5 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                        showAliasManager
+                          ? 'bg-blue-600 border-blue-600 text-white'
+                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Layers className="w-3.5 h-3.5" />
+                      <span>{showAliasManager ? 'Hide Alias Manager' : 'Manage & Test Aliases'}</span>
+                    </button>
+                  </div>
+
+                  <nav className="flex-1 px-2.5 py-2 space-y-1 overflow-y-auto">
+                    <button
+                      onClick={() => setUniboxFolder('inbox')}
+                      className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
+                        uniboxFolder === 'inbox' ? 'bg-blue-50 text-blue-600' : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3">
+                        <Mail className="w-4 h-4" />
+                        <span>Inbox (Received)</span>
+                      </div>
+                      <span className="text-xs font-mono tabular-nums text-slate-400">{uniboxCounts.inbox}</span>
+                    </button>
+                    <button
+                      onClick={() => setUniboxFolder('aliases')}
+                      className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
+                        uniboxFolder === 'aliases' ? 'bg-indigo-50 text-indigo-700' : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3">
+                        <Layers className="w-4 h-4" />
+                        <span>Aliases</span>
+                      </div>
+                      <span className={`text-xs font-mono tabular-nums ${uniboxCounts.aliases > 0 ? 'text-indigo-600 font-bold' : 'text-slate-400'}`}>
+                        {uniboxCounts.aliases}
+                      </span>
+                    </button>
+                    <button
+                      onClick={() => setUniboxFolder('sent')}
+                      className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
+                        uniboxFolder === 'sent' ? 'bg-blue-50 text-blue-600' : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3">
+                        <Send className="w-4 h-4" />
+                        <span>Sent</span>
+                      </div>
+                      <span className="text-xs font-mono tabular-nums text-slate-400">{uniboxCounts.sent}</span>
+                    </button>
+                    <button
+                      onClick={() => setUniboxFolder('spam')}
+                      className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
+                        uniboxFolder === 'spam' ? 'bg-rose-50 text-rose-700' : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3">
+                        <AlertCircle className="w-4 h-4" />
+                        <span>Spam / Junk</span>
+                      </div>
+                      <span className={`text-xs font-mono tabular-nums ${uniboxCounts.spam > 0 ? 'text-rose-600 font-bold' : 'text-slate-400'}`}>
+                        {uniboxCounts.spam}
+                      </span>
+                    </button>
+                    <button
+                      onClick={() => setUniboxFolder('all')}
+                      className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
+                        uniboxFolder === 'all' ? 'bg-blue-50 text-blue-600' : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3">
+                        <Inbox className="w-4 h-4" />
+                        <span>All Messages</span>
+                      </div>
+                      <span className="text-xs font-mono tabular-nums text-slate-400">{uniboxCounts.all}</span>
+                    </button>
+                  </nav>
+                </aside>
+
+                {/* 2. MIDDLE PANE - MESSAGE LIST */}
+                <section className="w-80 shrink-0 border-r border-slate-200 flex flex-col bg-white">
+                  <div className="h-14 px-4 border-b border-slate-200 flex items-center justify-between">
+                    <h3 className="font-bold text-sm capitalize text-slate-800">
+                      {uniboxFolder === 'spam' ? 'Spam / Junk' : uniboxFolder === 'aliases' ? 'Alias' : uniboxFolder} Messages ({uniboxMessages.length})
+                    </h3>
+                  </div>
+                  <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+                    {uniboxMessages.length === 0 ? (
+                      <div className="p-8 text-center text-slate-400 text-xs space-y-2">
+                        <p>
+                          No messages found in {uniboxFolder === 'spam' ? 'Spam / Junk' : uniboxFolder === 'aliases' ? 'Aliases' : uniboxFolder}. Click "Sync Now" above to fetch from Stalwart IMAP.
+                        </p>
+                        {uniboxFolder === 'aliases' && (
                           <button
-                            onClick={() => handleMoveUniboxMessage(selectedUniboxMsg, 'inbox')}
-                            disabled={isMovingUniboxMsg}
-                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                            type="button"
+                            onClick={() => setShowAliasManager(true)}
+                            className="text-blue-600 font-semibold hover:underline cursor-pointer"
                           >
-                            <ShieldCheck className="w-3.5 h-3.5" />
-                            Not Spam (Move to Inbox)
-                          </button>
-                        ) : selectedUniboxMsg.folder === 'inbox' ? (
-                          <button
-                            onClick={() => handleMoveUniboxMessage(selectedUniboxMsg, 'spam')}
-                            disabled={isMovingUniboxMsg}
-                            className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                          >
-                            <AlertCircle className="w-3.5 h-3.5" />
-                            Mark as Spam
-                          </button>
-                        ) : null}
-                        {selectedUniboxMsg.folder === 'spam' && (
-                          <button
-                            onClick={() => handleDeleteUniboxMessage(selectedUniboxMsg)}
-                            disabled={isMovingUniboxMsg}
-                            className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-rose-50 text-rose-600 text-xs font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            Delete
+                            Open Manage & Test Aliases →
                           </button>
                         )}
                       </div>
-                    </div>
+                    ) : (
+                      uniboxMessages.map((msg) => {
+                        const isSelected = selectedUniboxMsg?.id === msg.id;
+                        return (
+                          <div
+                            key={msg.id}
+                            onClick={() => setSelectedUniboxMsg(msg)}
+                            className={`p-3.5 cursor-pointer transition hover:bg-slate-50 ${
+                              isSelected ? 'bg-blue-50/60 border-l-4 border-blue-600' : ''
+                            }`}
+                          >
+                            <div className="flex justify-between items-center mb-1 gap-2">
+                              <span className="text-xs font-bold text-slate-900 truncate">
+                                {msg.direction === 'inbound' ? msg.sender_email : `To: ${msg.recipient_email}`}
+                              </span>
+                              <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
+                                {new Date(msg.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                              </span>
+                            </div>
+                            <p className="text-xs font-medium text-slate-800 truncate mb-1">{msg.subject || 'No Subject'}</p>
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="text-[11px] text-slate-500 truncate">{msg.body_text || msg.subject}</p>
+                              {msg.alias_email && (
+                                <span className="shrink-0 text-[10px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.5 truncate max-w-[130px]">
+                                  via {msg.alias_email}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </section>
 
-                    <div className="flex-1 p-6 overflow-y-auto bg-white mb-3">
-                      <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 text-sm text-slate-800 leading-relaxed">
-                        <div dangerouslySetInnerHTML={{ __html: selectedUniboxMsg.body_html || `<p>${selectedUniboxMsg.body_text}</p>` }} />
+                {/* 3. RIGHT PANE - CONVERSATION & REPLY */}
+                <section className="flex-1 flex flex-col bg-slate-50/30 min-w-0">
+                  {selectedUniboxMsg ? (
+                    <div className="flex-1 flex flex-col h-full overflow-hidden">
+                      <div className="p-5 border-b border-slate-200 bg-white flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <h2 className="text-base font-bold text-slate-900 mb-1">{selectedUniboxMsg.subject || 'No Subject'}</h2>
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                            <span>From: <strong className="text-slate-800">{selectedUniboxMsg.sender_email}</strong></span>
+                            <span>·</span>
+                            <span>To: <strong className="text-slate-800">{selectedUniboxMsg.recipient_email}</strong></span>
+                            {selectedUniboxMsg.alias_email && (
+                              <>
+                                <span>·</span>
+                                <span className="font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.5">
+                                  Alias → {selectedUniboxMsg.account_email}
+                                </span>
+                              </>
+                            )}
+                            <span>·</span>
+                            <span className={`capitalize font-semibold ${selectedUniboxMsg.folder === 'spam' ? 'text-rose-600' : 'text-slate-600'}`}>
+                              {selectedUniboxMsg.folder === 'spam' ? 'Spam / Junk' : selectedUniboxMsg.folder}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {selectedUniboxMsg.folder === 'spam' ? (
+                            <button
+                              onClick={() => handleMoveUniboxMessage(selectedUniboxMsg, 'inbox')}
+                              disabled={isMovingUniboxMsg}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5" />
+                              Not Spam (Move to Inbox)
+                            </button>
+                          ) : selectedUniboxMsg.folder === 'inbox' ? (
+                            <button
+                              onClick={() => handleMoveUniboxMessage(selectedUniboxMsg, 'spam')}
+                              disabled={isMovingUniboxMsg}
+                              className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                            >
+                              <AlertCircle className="w-3.5 h-3.5" />
+                              Mark as Spam
+                            </button>
+                          ) : null}
+                          {selectedUniboxMsg.folder === 'spam' && (
+                            <button
+                              onClick={() => handleDeleteUniboxMessage(selectedUniboxMsg)}
+                              disabled={isMovingUniboxMsg}
+                              className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-rose-50 text-rose-600 text-xs font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Delete
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex-1 p-6 overflow-y-auto bg-white mb-3">
+                        <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 text-sm text-slate-800 leading-relaxed">
+                          <div dangerouslySetInnerHTML={{ __html: selectedUniboxMsg.body_html || `<p>${selectedUniboxMsg.body_text}</p>` }} />
+                        </div>
+                      </div>
+
+                      <div className="p-4 border-t border-slate-200 bg-white flex flex-col gap-2.5">
+                        {(() => {
+                          const acct = selectedUniboxMsg.account_email || 'edward@myclass.website';
+                          const accountAliases = Array.from(
+                            new Set([
+                              acct,
+                              ...(selectedUniboxMsg.alias_email ? [selectedUniboxMsg.alias_email] : []),
+                              ...uniboxAliases
+                                .filter((a) => a.target_account_email.toLowerCase() === acct.toLowerCase())
+                                .map((a) => a.alias_email)
+                            ])
+                          );
+                          return accountAliases.length > 1 ? (
+                            <div className="flex items-center gap-2 text-xs text-slate-600">
+                              <span className="font-semibold">Reply From:</span>
+                              <select
+                                value={replyFromAddress || acct}
+                                onChange={(e) => setReplyFromAddress(e.target.value)}
+                                className="text-xs border border-slate-200 rounded-lg px-2 py-1 bg-slate-50 text-slate-800 font-medium outline-none"
+                              >
+                                {accountAliases.map((addr) => (
+                                  <option key={addr} value={addr}>
+                                    {addr}{addr.toLowerCase() !== acct.toLowerCase() ? ' (Alias)' : ' (Primary)'}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          ) : null;
+                        })()}
+                        <textarea
+                          rows={3}
+                          value={replyText}
+                          onChange={(e) => setReplyText(e.target.value)}
+                          placeholder={`Reply as ${replyFromAddress || selectedUniboxMsg.account_email || 'edward@myclass.website'}...`}
+                          className="w-full border border-slate-200 rounded-xl p-3 text-xs outline-none focus:border-blue-500"
+                        />
+                        <div className="flex justify-end">
+                          <button
+                            onClick={handleSendReply}
+                            className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-5 py-2.5 rounded-xl text-xs flex items-center gap-1.5 cursor-pointer shadow-xs transition"
+                          >
+                            <Send className="w-3.5 h-3.5" /> Send Reply
+                          </button>
+                        </div>
                       </div>
                     </div>
-
-                    <div className="p-4 border-t border-slate-200 bg-white flex flex-col gap-3">
-                      <textarea
-                        rows={3}
-                        value={replyText}
-                        onChange={(e) => setReplyText(e.target.value)}
-                        placeholder={`Reply as ${selectedUniboxMsg.account_email || 'edward@myclass.website'}...`}
-                        className="w-full border border-slate-200 rounded-xl p-3 text-xs outline-none focus:border-blue-500"
-                      />
-                      <div className="flex justify-end">
-                        <button
-                          onClick={handleSendReply}
-                          className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-5 py-2.5 rounded-xl text-xs flex items-center gap-1.5 cursor-pointer shadow-xs transition"
-                        >
-                          <Send className="w-3.5 h-3.5" /> Send Reply
-                        </button>
+                  ) : (
+                    <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
+                      <div className="w-11 h-11 rounded-full bg-slate-100 flex items-center justify-center text-slate-400 mb-3">
+                        <Inbox className="w-5 h-5" />
                       </div>
+                      <p className="text-[13.5px] font-medium text-slate-600">No conversation selected</p>
+                      <p className="text-xs text-slate-400 mt-1 max-w-xs">
+                        Select a message from the list or click "Sync Now" to load incoming mail (including aliases and subfolders) from Stalwart IMAP.
+                      </p>
                     </div>
-                  </div>
-                ) : (
-                  <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
-                    <div className="w-11 h-11 rounded-full bg-slate-100 flex items-center justify-center text-slate-400 mb-3">
-                      <Inbox className="w-5 h-5" />
-                    </div>
-                    <p className="text-[13.5px] font-medium text-slate-600">No conversation selected</p>
-                    <p className="text-xs text-slate-400 mt-1 max-w-xs">
-                      Select a message from the list or click "Sync Now" to load incoming mail from Stalwart IMAP.
-                    </p>
-                  </div>
-                )}
-              </section>
+                  )}
+                </section>
+              </div>
             </div>
           )}
 
@@ -3665,7 +4114,7 @@ export default function App() {
                             disabled={isVerifyingBatch || !bulkValidatorText.trim()}
                             onClick={async () => {
                               const matches = bulkValidatorText.match(/[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/g) || [];
-                              await runBulkEmailVerification(matches, 'Bulk Paste');
+                              await runBulkEmailVerification(matches.map((em) => ({ email: em })), 'Bulk Paste');
                               setBulkValidatorText('');
                               setShowValidatorBulkPaste(false);
                             }}
@@ -4008,11 +4457,11 @@ export default function App() {
                       const now = Date.now();
                       const formattedLeads = eligible.map((l, idx) => ({
                         id: now + idx,
-                        firstName: l.email.split('@')[0],
-                        lastName: '',
+                        firstName: l.firstName || l.email.split('@')[0],
+                        lastName: l.lastName || '',
                         email: l.email,
                         jobTitle: 'Verified Lead',
-                        company: l.domain || l.email.split('@')[1] || '',
+                        company: l.company || l.domain || l.email.split('@')[1] || '',
                         location: '',
                         website: l.domain || l.email.split('@')[1] || '',
                         status: 'verified' as const,

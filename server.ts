@@ -12,6 +12,7 @@ import { simpleParser } from 'mailparser';
 import crypto from 'crypto';
 import dns from 'dns';
 import net from 'net';
+import tls from 'tls';
 import pkg from 'pg';
 const { Pool } = pkg;
 
@@ -101,6 +102,7 @@ const memoryWarmupRules: any[] = [];
 const memoryWarmupLogs: any[] = [];
 const memoryWarmupTemplates: any[] = [];
 const memoryWarmupPeers: any[] = [];
+const memoryAliases: any[] = [];
 
 const rawStalwartHost = (process.env.STALWART_HOST || '').trim();
 const isDisallowedInternalHost = !rawStalwartHost || /^(stalwart-mail|localhost|127\.0\.0\.1)$/i.test(rawStalwartHost);
@@ -589,6 +591,14 @@ async function initDatabase() {
           enabled BOOLEAN DEFAULT TRUE,
           created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         );
+
+        CREATE TABLE IF NOT EXISTS email_aliases (
+          id SERIAL PRIMARY KEY,
+          alias_email VARCHAR(255) UNIQUE NOT NULL,
+          target_account_email VARCHAR(255) NOT NULL,
+          display_name VARCHAR(255),
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        );
       `);
 
       // Seed default sending inboxes (Edward, Sara, Daniel)
@@ -643,6 +653,123 @@ async function initDatabase() {
   }
 }
 
+async function getConfiguredAliases(): Promise<Array<{ id: number; alias_email: string; target_account_email: string; display_name?: string }>> {
+  if (dbConnected) {
+    try {
+      const { rows } = await pool.query('SELECT id, alias_email, target_account_email, display_name FROM email_aliases ORDER BY id ASC');
+      return rows;
+    } catch {
+      return [];
+    }
+  }
+  return [...memoryAliases];
+}
+
+function extractAddressesFromHeaderValue(val: any): string[] {
+  if (!val) return [];
+  const rawList: string[] = [];
+  if (typeof val === 'string') {
+    rawList.push(val);
+  } else if (Array.isArray(val)) {
+    for (const item of val) {
+      if (typeof item === 'string') rawList.push(item);
+      else if (item?.address) rawList.push(String(item.address));
+      else if (item?.text) rawList.push(String(item.text));
+      else if (Array.isArray(item?.value)) {
+        item.value.forEach((v: any) => { if (v?.address) rawList.push(String(v.address)); });
+      }
+    }
+  } else if (typeof val === 'object') {
+    if (Array.isArray(val.value)) {
+      val.value.forEach((v: any) => { if (v?.address) rawList.push(String(v.address)); });
+    } else if (val.address) {
+      rawList.push(String(val.address));
+    } else if (val.text) {
+      rawList.push(String(val.text));
+    }
+  }
+  const emails: string[] = [];
+  const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+  for (const str of rawList) {
+    const matches = str.match(emailRegex);
+    if (matches) {
+      for (const m of matches) {
+        const cleaned = m.trim().toLowerCase();
+        if (!emails.includes(cleaned)) emails.push(cleaned);
+      }
+    }
+  }
+  return emails;
+}
+
+function resolveDeliveredRecipient(parsed: any, primaryAccountEmail: string, knownAliasEmails: Set<string>): string {
+  const primaryLower = primaryAccountEmail.trim().toLowerCase();
+  const primaryDomain = primaryLower.split('@')[1] || '';
+  const primaryLocal = primaryLower.split('@')[0] || '';
+
+  const headers = parsed?.headers;
+  const headerCandidates = [
+    ...extractAddressesFromHeaderValue(headers?.get?.('x-original-to')),
+    ...extractAddressesFromHeaderValue(headers?.get?.('delivered-to')),
+    ...extractAddressesFromHeaderValue(headers?.get?.('envelope-to')),
+    ...extractAddressesFromHeaderValue(headers?.get?.('x-forwarded-to')),
+    ...extractAddressesFromHeaderValue(parsed?.to),
+    ...extractAddressesFromHeaderValue(parsed?.cc)
+  ];
+
+  // 1. Exact match against a user-configured alias
+  for (const addr of headerCandidates) {
+    if (addr !== primaryLower && knownAliasEmails.has(addr)) {
+      return addr;
+    }
+  }
+
+  // 2. Plus-addressed alias (e.g. edward+promo@myclass.website)
+  for (const addr of headerCandidates) {
+    if (addr !== primaryLower && primaryLocal && primaryDomain && addr.startsWith(`${primaryLocal}+`) && addr.endsWith(`@${primaryDomain}`)) {
+      return addr;
+    }
+  }
+
+  // 3. Any other address on the same domain (or in X-Original-To / Delivered-To) that differs from the primary mailbox
+  const directDeliveryHeaders = [
+    ...extractAddressesFromHeaderValue(headers?.get?.('x-original-to')),
+    ...extractAddressesFromHeaderValue(headers?.get?.('envelope-to')),
+    ...extractAddressesFromHeaderValue(headers?.get?.('delivered-to')),
+    ...extractAddressesFromHeaderValue(headers?.get?.('x-forwarded-to'))
+  ];
+  for (const addr of directDeliveryHeaders) {
+    if (addr !== primaryLower) {
+      return addr;
+    }
+  }
+
+  for (const addr of headerCandidates) {
+    if (addr !== primaryLower && primaryDomain && addr.endsWith(`@${primaryDomain}`)) {
+      return addr;
+    }
+  }
+
+  return headerCandidates[0] || primaryAccountEmail;
+}
+
+function buildScopedUniboxMessageId(rawMessageId: string, accountEmail: string, folder: string): string {
+  const cleanRaw = String(rawMessageId || '').trim();
+  if (cleanRaw.includes('::acct::')) return cleanRaw.slice(0, 250);
+  const suffix = `::acct::${accountEmail.trim().toLowerCase()}::${folder.trim().toLowerCase()}`;
+  const full = `${cleanRaw}${suffix}`;
+  if (full.length <= 250) return full;
+  const hash = crypto.createHash('sha256').update(cleanRaw).digest('hex').slice(0, 48);
+  return `hash-${hash}${suffix}`.slice(0, 250);
+}
+
+function extractRawMessageId(storedMessageId: string, threadId?: string | null): string {
+  if (threadId && !String(threadId).includes('::acct::')) return String(threadId).trim();
+  const s = String(storedMessageId || '').trim();
+  const idx = s.indexOf('::acct::');
+  return idx >= 0 ? s.slice(0, idx) : s;
+}
+
 async function upsertUniboxMessage(msg: {
   message_id: string;
   thread_id: string;
@@ -657,17 +784,21 @@ async function upsertUniboxMessage(msg: {
   date: Date;
   unread: boolean;
 }, updateUnreadOnConflict: boolean) {
+  const rawMessageId = extractRawMessageId(msg.message_id, msg.thread_id);
+  const scopedMessageId = buildScopedUniboxMessageId(rawMessageId, msg.account_email, msg.folder);
+  const preservedThreadId = (msg.thread_id && !msg.thread_id.includes('::acct::') ? msg.thread_id : rawMessageId).slice(0, 250);
+
   if (dbConnected) {
     const conflictClause = updateUnreadOnConflict
-      ? 'ON CONFLICT (message_id) DO UPDATE SET unread = EXCLUDED.unread, folder = EXCLUDED.folder'
-      : 'ON CONFLICT (message_id) DO UPDATE SET folder = EXCLUDED.folder';
+      ? 'ON CONFLICT (message_id) DO UPDATE SET unread = EXCLUDED.unread, folder = EXCLUDED.folder, recipient_email = EXCLUDED.recipient_email'
+      : 'ON CONFLICT (message_id) DO UPDATE SET folder = EXCLUDED.folder, recipient_email = EXCLUDED.recipient_email';
     await pool.query(
       `INSERT INTO unibox_messages (message_id, thread_id, sender_email, recipient_email, subject, body_html, body_text, direction, folder, account_email, date, unread)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
        ${conflictClause}`,
       [
-        msg.message_id,
-        msg.thread_id,
+        scopedMessageId,
+        preservedThreadId,
         msg.sender_email,
         msg.recipient_email,
         msg.subject,
@@ -683,14 +814,17 @@ async function upsertUniboxMessage(msg: {
     return;
   }
 
-  const existing = memoryUniboxMessages.find((m) => m.message_id === msg.message_id);
+  const existing = memoryUniboxMessages.find((m) => m.message_id === scopedMessageId);
   if (existing) {
     existing.folder = msg.folder;
+    existing.recipient_email = msg.recipient_email;
     if (updateUnreadOnConflict) existing.unread = msg.unread;
   } else {
     memoryUniboxMessages.unshift({
       id: memoryUniboxMessages.length + 1,
       ...msg,
+      message_id: scopedMessageId,
+      thread_id: preservedThreadId,
       date: msg.date.toISOString()
     });
   }
@@ -748,69 +882,77 @@ async function upsertVerifiedLead(lead: {
 }
 
 // Function to send email via SMTP, append to IMAP Sent, and save to unibox_messages
-async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subjectRaw: string, htmlRaw: string, mergeData: any = {}) {
+async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subjectRaw: string, htmlRaw: string, mergeData: any = {}, fromAliasEmail?: string) {
   let inbox: any = null;
   if (dbConnected) {
     try {
-      const { rows } = await pool.query('SELECT * FROM sending_inboxes WHERE email = $1', [senderEmail]);
+      const { rows } = await pool.query('SELECT * FROM sending_inboxes WHERE LOWER(email) = LOWER($1)', [senderEmail]);
       inbox = rows[0];
     } catch {
       // ignore
     }
   } else {
-    inbox = memoryInboxes.find((i) => i.email === senderEmail) || null;
+    inbox = memoryInboxes.find((i) => i.email.toLowerCase() === String(senderEmail || '').toLowerCase()) || null;
   }
 
-  const sender = inbox?.email || senderEmail || 'edward@myclass.website';
+  const accountEmail = inbox?.email || senderEmail || 'edward@myclass.website';
+  const authUser = inbox?.user_name || accountEmail;
+  const effectiveFrom = (fromAliasEmail && fromAliasEmail.includes('@')) ? fromAliasEmail.trim() : accountEmail;
   let pass = '';
   if (inbox?.pass_encrypted) {
     pass = decrypt(inbox.pass_encrypted);
   }
   if (!pass) {
-    pass = getMailPassword(sender);
+    pass = getMailPassword(accountEmail) || getMailPassword(authUser);
   }
 
   if (!pass) {
-    throw new Error(`Missing mailbox password for ${sender}. Configure the matching MAIL_PASS_* environment variable on the backend.`);
+    throw new Error(`Missing mailbox password for ${accountEmail}. Configure the matching MAIL_PASS_* environment variable on the backend.`);
   }
 
   // Parse spintax and merge tags
   const subject = applyMergeTags(subjectRaw, mergeData);
   const html = applyMergeTags(htmlRaw, mergeData);
   const text = htmlToPlainText(html);
-  const senderDomain = sender.split('@')[1] || 'myclass.website';
+  const senderDomain = effectiveFrom.split('@')[1] || 'myclass.website';
   const generatedMessageId = `<${crypto.randomUUID()}@${senderDomain}>`;
 
-  console.log(`[SMTP] Sending email from ${sender} to ${recipientEmail} via ${STALWART_HOST}:${STALWART_SMTP_PORT} (secure: ${SMTP_SECURE})`);
+  const smtpHost = inbox?.host || STALWART_HOST;
+  const smtpPort = inbox?.port && Number(inbox.port) !== 587 ? Number(inbox.port) : STALWART_SMTP_PORT;
+  const smtpSecure = smtpPort === 465;
+
+  console.log(`[SMTP] Sending email from ${effectiveFrom} (auth: ${authUser}) to ${recipientEmail} via ${smtpHost}:${smtpPort} (secure: ${smtpSecure})`);
 
   const transporter = nodemailer.createTransport({
-    host: STALWART_HOST,
-    port: STALWART_SMTP_PORT,
-    secure: SMTP_SECURE,
-    requireTLS: !SMTP_SECURE,
+    host: smtpHost,
+    port: smtpPort,
+    secure: smtpSecure,
+    requireTLS: !smtpSecure,
     connectionTimeout: 10000,
     greetingTimeout: 10000,
     socketTimeout: 15000,
-    auth: { user: sender, pass },
+    auth: { user: authUser, pass },
     tls: { rejectUnauthorized: false }
   });
 
   await transporter.verify();
 
   const info = await transporter.sendMail({
-    from: inbox?.sender_name ? `"${inbox.sender_name}" <${sender}>` : sender,
-    replyTo: sender,
+    from: inbox?.sender_name && effectiveFrom.toLowerCase() === accountEmail.toLowerCase()
+      ? `"${inbox.sender_name}" <${effectiveFrom}>`
+      : effectiveFrom,
+    replyTo: effectiveFrom,
     to: recipientEmail,
     subject,
     html,
     text,
     messageId: generatedMessageId,
     envelope: {
-      from: sender,
+      from: effectiveFrom,
       to: recipientEmail
     },
     headers: {
-      'List-Unsubscribe': `<mailto:${sender}?subject=Unsubscribe>`,
+      'List-Unsubscribe': `<mailto:${effectiveFrom}?subject=Unsubscribe>`,
       'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'
     }
   });
@@ -828,7 +970,7 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
   // 1. Build raw RFC-822 MIME message using MailComposer and append to IMAP Sent folder
   try {
     const mail = new MailComposer({
-      from: sender,
+      from: effectiveFrom,
       to: recipientEmail,
       subject,
       html,
@@ -843,10 +985,10 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
     });
 
     const imap = new ImapFlow({
-      host: STALWART_HOST,
-      port: STALWART_IMAP_PORT,
+      host: inbox?.imap_host || STALWART_HOST,
+      port: Number(inbox?.imap_port) || STALWART_IMAP_PORT,
       secure: true,
-      auth: { user: sender, pass },
+      auth: { user: authUser, pass },
       tls: { rejectUnauthorized: false },
       logger: false
     });
@@ -864,7 +1006,7 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
 
     await imap.append(sentFolder, rawMessage, ['\\Seen']);
     await imap.logout();
-    console.log(`[IMAP] Appended sent message to folder '${sentFolder}' for ${sender}`);
+    console.log(`[IMAP] Appended sent message to folder '${sentFolder}' for ${accountEmail}`);
   } catch (imapErr: any) {
     console.warn(`[IMAP Append Warning]:`, imapErr.message);
   }
@@ -874,14 +1016,14 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
     await upsertUniboxMessage({
       message_id: messageId,
       thread_id: threadId,
-      sender_email: sender,
+      sender_email: effectiveFrom,
       recipient_email: recipientEmail,
       subject,
       body_html: html,
       body_text: text,
       direction: 'outbound',
       folder: 'sent',
-      account_email: sender,
+      account_email: accountEmail,
       date: new Date(),
       unread: false
     }, false);
@@ -910,8 +1052,17 @@ async function syncAllInboxes() {
     inboxes = memoryInboxes;
   }
 
+  const configuredAliases = await getConfiguredAliases();
+  const knownAliasEmails = new Set<string>(configuredAliases.map((a) => String(a.alias_email || '').trim().toLowerCase()).filter(Boolean));
+  // Also include any sending_inboxes where email !== user_name (alias added as a sending account)
+  for (const inbox of inboxes) {
+    if (inbox.email && inbox.user_name && inbox.email.toLowerCase() !== inbox.user_name.toLowerCase()) {
+      knownAliasEmails.add(inbox.email.toLowerCase());
+    }
+  }
+
   const configuredInboxes = inboxes.filter((inbox) => {
-    const pass = (inbox.pass_encrypted ? decrypt(inbox.pass_encrypted) : '') || getMailPassword(inbox.email);
+    const pass = (inbox.pass_encrypted ? decrypt(inbox.pass_encrypted) : '') || getMailPassword(inbox.email) || getMailPassword(inbox.user_name || '');
     return Boolean(pass);
   });
 
@@ -920,18 +1071,27 @@ async function syncAllInboxes() {
   }
 
   let syncedAccounts = 0;
+  const syncedImapKeys = new Set<string>();
 
   for (const inbox of configuredInboxes) {
     const email = inbox.email;
-    const pass = (inbox.pass_encrypted ? decrypt(inbox.pass_encrypted) : '') || getMailPassword(email);
+    const imapHost = (inbox.imap_host || STALWART_HOST).trim();
+    const imapPort = Number(inbox.imap_port) || STALWART_IMAP_PORT;
+    const imapUser = (inbox.user_name || email).trim();
+    const pass = (inbox.pass_encrypted ? decrypt(inbox.pass_encrypted) : '') || getMailPassword(email) || getMailPassword(imapUser);
     if (!pass) continue;
+
+    // Deduplicate if multiple aliases share the same physical IMAP mailbox login
+    const imapKey = `${imapHost.toLowerCase()}:${imapPort}:${imapUser.toLowerCase()}`;
+    if (syncedImapKeys.has(imapKey)) continue;
+    syncedImapKeys.add(imapKey);
 
     try {
       const client = new ImapFlow({
-        host: STALWART_HOST,
-        port: STALWART_IMAP_PORT,
+        host: imapHost,
+        port: imapPort,
         secure: true,
-        auth: { user: email, pass },
+        auth: { user: imapUser, pass },
         tls: { rejectUnauthorized: false },
         logger: false
       });
@@ -939,61 +1099,81 @@ async function syncAllInboxes() {
       await client.connect();
       const mailboxes = await client.list();
 
-      // Identify folders (INBOX, Sent, Spam/Junk)
-      let inboxPath = 'INBOX';
-      let sentPath = 'Sent';
-      let spamPath: string | null = null;
+      // Categorize ALL folders so custom/alias subfolders (e.g. INBOX/Sales, Aliases) are synced too!
+      const inboxFolders: string[] = [];
+      const spamFolders: string[] = [];
+      const sentFolders: string[] = [];
+
       for (const m of mailboxes) {
-        if (m.specialUse === '\\Inbox' || /^inbox$/i.test(m.name)) inboxPath = m.path || m.name;
-        if (m.specialUse === '\\Sent' || /sent/i.test(m.name)) sentPath = m.path || m.name;
-        if (m.specialUse === '\\Junk' || /(junk|spam|bulk)/i.test(m.name || m.path)) spamPath = m.path || m.name;
+        const folderPath = m.path || m.name;
+        const special = String(m.specialUse || '');
+        const lowerName = String(m.name || folderPath).toLowerCase();
+        const flags = m.flags ? Array.from(m.flags) : [];
+        if (flags.includes('\\Noselect')) continue;
+
+        if (special === '\\Trash' || special === '\\Drafts' || /^(trash|deleted|drafts?|bin)$/i.test(lowerName)) {
+          continue;
+        }
+        if (special === '\\Sent' || /(^|[/.])sent( items| messages)?$/i.test(folderPath)) {
+          if (!sentFolders.includes(folderPath)) sentFolders.push(folderPath);
+        } else if (special === '\\Junk' || /(junk|spam|bulk)/i.test(folderPath)) {
+          if (!spamFolders.includes(folderPath)) spamFolders.push(folderPath);
+        } else {
+          // Includes INBOX and any custom/Sieve/alias subfolders
+          if (!inboxFolders.includes(folderPath)) inboxFolders.push(folderPath);
+        }
       }
 
-      // Fetch INBOX
-      try {
-        const lock = await client.getMailboxLock(inboxPath);
-        try {
-          const mailbox = client.mailbox;
-          const total = mailbox && typeof mailbox === 'object' && 'exists' in mailbox ? Number((mailbox as any).exists) || 0 : 0;
-          const start = Math.max(1, total - 49);
-          if (total > 0) {
-            for await (const msg of client.fetch(`${start}:*`, { envelope: true, source: true, uid: true, flags: true })) {
-              if (!msg.source) continue;
-              const parsed: any = await simpleParser(msg.source as any);
-              const msgId = parsed.messageId || `msg-${msg.uid}-${email}`;
-              const fromEmail = parsed.from?.value?.[0]?.address || email;
-              const toEmail = parsed.to?.value?.[0]?.address || email;
-              const subject = parsed.subject || 'No Subject';
-              const bodyHtml = parsed.html || parsed.text || '';
-              const bodyText = parsed.text || '';
-              const date = parsed.date ? new Date(parsed.date) : new Date();
-              const unread = !msg.flags?.has('\\Seen');
+      if (inboxFolders.length === 0) inboxFolders.push('INBOX');
+      if (sentFolders.length === 0) sentFolders.push('Sent');
 
-              await upsertUniboxMessage({
-                message_id: msgId,
-                thread_id: msgId,
-                sender_email: fromEmail,
-                recipient_email: toEmail,
-                subject,
-                body_html: bodyHtml,
-                body_text: bodyText,
-                direction: 'inbound',
-                folder: 'inbox',
-                account_email: email,
-                date,
-                unread
-              }, true);
+      // Fetch INBOX + custom/alias subfolders
+      for (const folderPath of inboxFolders) {
+        try {
+          const lock = await client.getMailboxLock(folderPath);
+          try {
+            const mailbox = client.mailbox;
+            const total = mailbox && typeof mailbox === 'object' && 'exists' in mailbox ? Number((mailbox as any).exists) || 0 : 0;
+            const start = Math.max(1, total - 49);
+            if (total > 0) {
+              for await (const msg of client.fetch(`${start}:*`, { envelope: true, source: true, uid: true, flags: true })) {
+                if (!msg.source) continue;
+                const parsed: any = await simpleParser(msg.source as any);
+                const msgId = parsed.messageId || `msg-${folderPath}-${msg.uid}-${email}`;
+                const fromEmail = parsed.from?.value?.[0]?.address || email;
+                const toEmail = resolveDeliveredRecipient(parsed, email, knownAliasEmails);
+                const subject = parsed.subject || 'No Subject';
+                const bodyHtml = parsed.html || parsed.text || '';
+                const bodyText = parsed.text || '';
+                const date = parsed.date ? new Date(parsed.date) : new Date();
+                const unread = !msg.flags?.has('\\Seen');
+
+                await upsertUniboxMessage({
+                  message_id: msgId,
+                  thread_id: msgId,
+                  sender_email: fromEmail,
+                  recipient_email: toEmail,
+                  subject,
+                  body_html: bodyHtml,
+                  body_text: bodyText,
+                  direction: 'inbound',
+                  folder: 'inbox',
+                  account_email: email,
+                  date,
+                  unread
+                }, true);
+              }
             }
+          } finally {
+            lock.release();
           }
-        } finally {
-          lock.release();
+        } catch (err: any) {
+          console.warn(`[IMAP Sync Folder '${folderPath}' Warning for ${email}]:`, err.message);
         }
-      } catch (err: any) {
-        console.warn(`[IMAP Sync Inbox Warning for ${email}]:`, err.message);
       }
 
       // Fetch Spam / Junk
-      if (spamPath) {
+      for (const spamPath of spamFolders) {
         try {
           const lock = await client.getMailboxLock(spamPath);
           try {
@@ -1006,7 +1186,7 @@ async function syncAllInboxes() {
                 const parsed: any = await simpleParser(msg.source as any);
                 const msgId = parsed.messageId || `spam-${msg.uid}-${email}`;
                 const fromEmail = parsed.from?.value?.[0]?.address || email;
-                const toEmail = parsed.to?.value?.[0]?.address || email;
+                const toEmail = resolveDeliveredRecipient(parsed, email, knownAliasEmails);
                 const subject = parsed.subject || 'No Subject';
                 const bodyHtml = parsed.html || parsed.text || '';
                 const bodyText = parsed.text || '';
@@ -1038,45 +1218,47 @@ async function syncAllInboxes() {
       }
 
       // Fetch Sent
-      try {
-        const lock = await client.getMailboxLock(sentPath);
+      for (const sentPath of sentFolders) {
         try {
-          const mailbox = client.mailbox;
-          const total = mailbox && typeof mailbox === 'object' && 'exists' in mailbox ? Number((mailbox as any).exists) || 0 : 0;
-          const start = Math.max(1, total - 49);
-          if (total > 0) {
-            for await (const msg of client.fetch(`${start}:*`, { envelope: true, source: true, uid: true, flags: true })) {
-              if (!msg.source) continue;
-              const parsed: any = await simpleParser(msg.source as any);
-              const msgId = parsed.messageId || `sent-${msg.uid}-${email}`;
-              const fromEmail = parsed.from?.value?.[0]?.address || email;
-              const toEmail = parsed.to?.value?.[0]?.address || email;
-              const subject = parsed.subject || 'No Subject';
-              const bodyHtml = parsed.html || parsed.text || '';
-              const bodyText = parsed.text || '';
-              const date = parsed.date ? new Date(parsed.date) : new Date();
+          const lock = await client.getMailboxLock(sentPath);
+          try {
+            const mailbox = client.mailbox;
+            const total = mailbox && typeof mailbox === 'object' && 'exists' in mailbox ? Number((mailbox as any).exists) || 0 : 0;
+            const start = Math.max(1, total - 49);
+            if (total > 0) {
+              for await (const msg of client.fetch(`${start}:*`, { envelope: true, source: true, uid: true, flags: true })) {
+                if (!msg.source) continue;
+                const parsed: any = await simpleParser(msg.source as any);
+                const msgId = parsed.messageId || `sent-${msg.uid}-${email}`;
+                const fromEmail = parsed.from?.value?.[0]?.address || email;
+                const toEmail = parsed.to?.value?.[0]?.address || email;
+                const subject = parsed.subject || 'No Subject';
+                const bodyHtml = parsed.html || parsed.text || '';
+                const bodyText = parsed.text || '';
+                const date = parsed.date ? new Date(parsed.date) : new Date();
 
-              await upsertUniboxMessage({
-                message_id: msgId,
-                thread_id: msgId,
-                sender_email: fromEmail,
-                recipient_email: toEmail,
-                subject,
-                body_html: bodyHtml,
-                body_text: bodyText,
-                direction: 'outbound',
-                folder: 'sent',
-                account_email: email,
-                date,
-                unread: false
-              }, false);
+                await upsertUniboxMessage({
+                  message_id: msgId,
+                  thread_id: msgId,
+                  sender_email: fromEmail,
+                  recipient_email: toEmail,
+                  subject,
+                  body_html: bodyHtml,
+                  body_text: bodyText,
+                  direction: 'outbound',
+                  folder: 'sent',
+                  account_email: email,
+                  date,
+                  unread: false
+                }, false);
+              }
             }
+          } finally {
+            lock.release();
           }
-        } finally {
-          lock.release();
+        } catch (err: any) {
+          console.warn(`[IMAP Sync Sent Warning for ${email}]:`, err.message);
         }
-      } catch (err: any) {
-        console.warn(`[IMAP Sync Sent Warning for ${email}]:`, err.message);
       }
 
       await client.logout();
@@ -2308,51 +2490,243 @@ async function startServer() {
     }
   });
 
+  // Helper: Live Stalwart SMTP TLS RCPT TO check (no email is sent; stops with RSET + QUIT)
+  const probeStalwartRecipient = (
+    host: string,
+    port: number,
+    authUser: string,
+    authPass: string,
+    testRecipient: string
+  ): Promise<{ code: number; message: string; accepted: boolean | null }> => {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (result: { code: number; message: string; accepted: boolean | null }) => {
+        if (settled) return;
+        settled = true;
+        try { socket.destroy(); } catch { /* ignore */ }
+        resolve(result);
+      };
+
+      const socket = tls.connect({
+        host,
+        port,
+        rejectUnauthorized: false,
+        timeout: 10000
+      });
+
+      let buffer = '';
+      let step = 0; // 0:greeting, 1:EHLO, 2:AUTH LOGIN, 3:USER, 4:PASS, 5:MAIL FROM, 6:RCPT TO
+
+      socket.setTimeout(10000, () => {
+        done({ code: 0, message: `Connection timed out to ${host}:${port}`, accepted: null });
+      });
+
+      socket.on('error', (err) => {
+        done({ code: 0, message: err.message || 'TLS connection failed', accepted: null });
+      });
+
+      const sendCmd = (cmd: string) => {
+        try { socket.write(`${cmd}\r\n`); } catch { /* ignore */ }
+      };
+
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          // Wait for final line of multi-line SMTP reply (e.g. "250 OK" not "250-...")
+          if (/^\d{3}-/.test(line)) continue;
+          const match = line.match(/^(\d{3})\s*(.*)$/);
+          if (!match) continue;
+          const code = Number(match[1]);
+          const msg = match[2] || line;
+
+          if (step === 0) {
+            if (code >= 200 && code < 300) {
+              step = 1;
+              sendCmd(`EHLO ${host}`);
+            } else {
+              return done({ code, message: msg, accepted: null });
+            }
+          } else if (step === 1) {
+            if (code >= 200 && code < 300) {
+              step = 2;
+              sendCmd('AUTH LOGIN');
+            } else {
+              return done({ code, message: msg, accepted: null });
+            }
+          } else if (step === 2) {
+            if (code === 334) {
+              step = 3;
+              sendCmd(Buffer.from(authUser, 'utf8').toString('base64'));
+            } else {
+              return done({ code, message: `SMTP AUTH rejected: ${msg}`, accepted: null });
+            }
+          } else if (step === 3) {
+            if (code === 334) {
+              step = 4;
+              sendCmd(Buffer.from(authPass, 'utf8').toString('base64'));
+            } else {
+              return done({ code, message: `SMTP AUTH user rejected: ${msg}`, accepted: null });
+            }
+          } else if (step === 4) {
+            if (code === 235) {
+              step = 5;
+              sendCmd(`MAIL FROM:<${authUser}>`);
+            } else {
+              return done({ code, message: `SMTP AUTH failed: ${msg}`, accepted: null });
+            }
+          } else if (step === 5) {
+            if (code >= 200 && code < 300) {
+              step = 6;
+              sendCmd(`RCPT TO:<${testRecipient}>`);
+            } else {
+              return done({ code, message: `MAIL FROM rejected: ${msg}`, accepted: null });
+            }
+          } else if (step === 6) {
+            sendCmd('RSET');
+            sendCmd('QUIT');
+            if (code >= 200 && code < 300) {
+              return done({ code, message: msg || 'Recipient accepted', accepted: true });
+            }
+            if (code >= 500 && code < 600) {
+              return done({ code, message: msg || 'Recipient rejected (alias not configured on server)', accepted: false });
+            }
+            return done({ code, message: msg, accepted: null });
+          }
+        }
+      });
+    });
+  };
+
   // Unibox Endpoints
   app.get('/api/unibox/messages', async (req, res) => {
     try {
-      const { folder, account } = req.query;
+      const folder = String(req.query.folder || 'inbox');
+      const account = String(req.query.account || 'All Mailboxes');
+      const configuredAliases = await getConfiguredAliases();
+      const aliasEmailSet = new Set(configuredAliases.map((a) => a.alias_email.toLowerCase()));
+
+      const isAliasMessage = (m: any) => {
+        const acct = String(m.account_email || '').trim().toLowerCase();
+        const rec = String(m.recipient_email || '').trim().toLowerCase();
+        const snd = String(m.sender_email || '').trim().toLowerCase();
+        if (m.direction === 'inbound' && rec && acct && rec !== acct) return true;
+        if (rec && aliasEmailSet.has(rec)) return true;
+        if (snd && aliasEmailSet.has(snd)) return true;
+        return false;
+      };
+
+      const decorateMsg = (m: any) => {
+        const acct = String(m.account_email || '').trim().toLowerCase();
+        const rec = String(m.recipient_email || '').trim().toLowerCase();
+        const aliasDetected = m.direction === 'inbound' && rec && acct && rec !== acct ? m.recipient_email : null;
+        return {
+          ...m,
+          raw_message_id: extractRawMessageId(m.message_id, m.thread_id),
+          is_alias: Boolean(aliasDetected) || isAliasMessage(m),
+          alias_email: aliasDetected || (aliasEmailSet.has(rec) ? m.recipient_email : null)
+        };
+      };
 
       if (!dbConnected) {
+        const primarySet = new Set(memoryInboxes.map((i) => String(i.email || '').toLowerCase()));
+        const detectedAliasSet = new Set<string>(configuredAliases.map((a) => a.alias_email.toLowerCase()));
+        for (const m of memoryUniboxMessages) {
+          const acct = String(m.account_email || '').toLowerCase();
+          const rec = String(m.recipient_email || '').toLowerCase();
+          if (m.direction === 'inbound' && rec && acct && rec !== acct) {
+            detectedAliasSet.add(rec);
+          }
+        }
+
         let base = [...memoryUniboxMessages];
         if (account && account !== 'All Mailboxes') {
-          base = base.filter((m) => m.account_email === account);
+          const accLower = account.toLowerCase();
+          if (account === 'Aliases Only') {
+            base = base.filter((m) => isAliasMessage(m));
+          } else if (primarySet.has(accLower)) {
+            base = base.filter((m) => String(m.account_email || '').toLowerCase() === accLower);
+          } else {
+            // Filtering by a specific alias address
+            base = base.filter(
+              (m) =>
+                String(m.recipient_email || '').toLowerCase() === accLower ||
+                String(m.sender_email || '').toLowerCase() === accLower ||
+                String(m.account_email || '').toLowerCase() === accLower
+            );
+          }
         }
+
         const counts = {
           inbox: base.filter((m) => m.folder === 'inbox').length,
           sent: base.filter((m) => m.folder === 'sent').length,
           spam: base.filter((m) => m.folder === 'spam').length,
+          aliases: base.filter((m) => m.folder !== 'spam' && isAliasMessage(m)).length,
           all: base.filter((m) => m.folder !== 'spam').length
         };
 
         let filtered = [...base];
         if (folder === 'all') {
           filtered = filtered.filter((m) => m.folder !== 'spam');
+        } else if (folder === 'aliases') {
+          filtered = filtered.filter((m) => m.folder !== 'spam' && isAliasMessage(m));
         } else if (folder && folder !== 'replies') {
           filtered = filtered.filter((m) => m.folder === folder);
         } else if (folder === 'replies') {
           filtered = filtered.filter((m) => m.folder === 'inbox' || (m.direction === 'inbound' && m.folder !== 'spam'));
         }
         filtered.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-        return res.json({ messages: filtered.slice(0, 100), counts });
+        return res.json({
+          messages: filtered.slice(0, 100).map(decorateMsg),
+          counts,
+          detectedAliases: Array.from(detectedAliasSet)
+        });
       }
 
-      let countQuery = `
+      const { rows: inboxRows } = await pool.query('SELECT LOWER(email) AS email FROM sending_inboxes');
+      const primarySet = new Set(inboxRows.map((r: any) => String(r.email || '').toLowerCase()));
+
+      const buildAccountCondition = (startIdx: number): { sql: string; params: any[]; nextIdx: number } => {
+        if (!account || account === 'All Mailboxes') {
+          return { sql: '', params: [], nextIdx: startIdx };
+        }
+        const accLower = account.toLowerCase();
+        if (account === 'Aliases Only') {
+          return {
+            sql: ` AND (direction = 'inbound' AND LOWER(recipient_email) <> LOWER(account_email))`,
+            params: [],
+            nextIdx: startIdx
+          };
+        }
+        if (primarySet.has(accLower)) {
+          return {
+            sql: ` AND LOWER(account_email) = LOWER($${startIdx})`,
+            params: [account],
+            nextIdx: startIdx + 1
+          };
+        }
+        return {
+          sql: ` AND (LOWER(recipient_email) = LOWER($${startIdx}) OR LOWER(sender_email) = LOWER($${startIdx}) OR LOWER(account_email) = LOWER($${startIdx}))`,
+          params: [account],
+          nextIdx: startIdx + 1
+        };
+      };
+
+      const countAcc = buildAccountCondition(1);
+      const countQuery = `
         SELECT
           COUNT(*) FILTER (WHERE folder = 'inbox')::int AS inbox,
           COUNT(*) FILTER (WHERE folder = 'sent')::int AS sent,
           COUNT(*) FILTER (WHERE folder = 'spam')::int AS spam,
+          COUNT(*) FILTER (WHERE folder <> 'spam' AND direction = 'inbound' AND LOWER(recipient_email) <> LOWER(account_email))::int AS aliases,
           COUNT(*) FILTER (WHERE folder <> 'spam')::int AS all
         FROM unibox_messages
-        WHERE 1=1
+        WHERE 1=1 ${countAcc.sql}
       `;
-      const countParams: any[] = [];
-      if (account && account !== 'All Mailboxes') {
-        countQuery += ` AND account_email = $1`;
-        countParams.push(account);
-      }
-      const { rows: countRows } = await pool.query(countQuery, countParams);
-      const counts = countRows[0] || { inbox: 0, sent: 0, spam: 0, all: 0 };
+      const { rows: countRows } = await pool.query(countQuery, countAcc.params);
+      const counts = countRows[0] || { inbox: 0, sent: 0, spam: 0, aliases: 0, all: 0 };
 
       let query = 'SELECT * FROM unibox_messages WHERE 1=1';
       const params: any[] = [];
@@ -2360,6 +2734,8 @@ async function startServer() {
 
       if (folder === 'all') {
         query += ` AND folder <> 'spam'`;
+      } else if (folder === 'aliases') {
+        query += ` AND folder <> 'spam' AND direction = 'inbound' AND LOWER(recipient_email) <> LOWER(account_email)`;
       } else if (folder && folder !== 'replies') {
         query += ` AND folder = $${idx++}`;
         params.push(folder);
@@ -2367,16 +2743,196 @@ async function startServer() {
         query += ` AND (folder = 'inbox' OR (direction = 'inbound' AND folder <> 'spam'))`;
       }
 
-      if (account && account !== 'All Mailboxes') {
-        query += ` AND account_email = $${idx++}`;
-        params.push(account);
-      }
+      const msgAcc = buildAccountCondition(idx);
+      query += msgAcc.sql;
+      params.push(...msgAcc.params);
 
       query += ' ORDER BY date DESC LIMIT 100';
       const { rows } = await pool.query(query, params);
-      res.json({ messages: rows, counts });
+
+      const { rows: aliasRows } = await pool.query(
+        `SELECT DISTINCT LOWER(recipient_email) AS alias_email
+         FROM unibox_messages
+         WHERE direction = 'inbound' AND LOWER(recipient_email) <> LOWER(account_email)
+         LIMIT 100`
+      );
+      const detectedAliasSet = new Set<string>([
+        ...configuredAliases.map((a) => a.alias_email.toLowerCase()),
+        ...aliasRows.map((r: any) => String(r.alias_email || '').toLowerCase()).filter(Boolean)
+      ]);
+
+      res.json({
+        messages: rows.map(decorateMsg),
+        counts,
+        detectedAliases: Array.from(detectedAliasSet)
+      });
     } catch (err: any) {
-      res.status(500).json({ error: err.message, messages: [], counts: { inbox: 0, sent: 0, spam: 0, all: 0 } });
+      res.status(500).json({ error: err.message, messages: [], counts: { inbox: 0, sent: 0, spam: 0, aliases: 0, all: 0 }, detectedAliases: [] });
+    }
+  });
+
+  // Alias Management & Live Delivery Diagnostics
+  app.get('/api/unibox/aliases', async (_req, res) => {
+    try {
+      const aliases = await getConfiguredAliases();
+      let accounts: string[] = [];
+      if (dbConnected) {
+        const { rows } = await pool.query('SELECT email FROM sending_inboxes ORDER BY id ASC');
+        accounts = rows.map((r: any) => r.email);
+      } else {
+        accounts = memoryInboxes.map((i) => i.email);
+      }
+      res.json({ success: true, aliases, accounts });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message, aliases: [], accounts: [] });
+    }
+  });
+
+  app.post('/api/unibox/aliases', async (req, res) => {
+    try {
+      const aliasEmail = String(req.body?.aliasEmail || '').trim().toLowerCase();
+      const targetAccountEmail = String(req.body?.targetAccountEmail || '').trim().toLowerCase();
+      const displayName = String(req.body?.displayName || '').trim();
+      if (!aliasEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(aliasEmail)) {
+        return res.status(400).json({ success: false, error: 'Please enter a valid alias email address.' });
+      }
+      if (!targetAccountEmail || !targetAccountEmail.includes('@')) {
+        return res.status(400).json({ success: false, error: 'Please select the primary mailbox that receives this alias.' });
+      }
+
+      if (dbConnected) {
+        const { rows } = await pool.query(
+          `INSERT INTO email_aliases (alias_email, target_account_email, display_name)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (alias_email) DO UPDATE SET target_account_email = EXCLUDED.target_account_email, display_name = EXCLUDED.display_name
+           RETURNING id, alias_email, target_account_email, display_name`,
+          [aliasEmail, targetAccountEmail, displayName || null]
+        );
+        return res.json({ success: true, alias: rows[0] });
+      }
+
+      const existing = memoryAliases.find((a) => a.alias_email.toLowerCase() === aliasEmail);
+      if (existing) {
+        existing.target_account_email = targetAccountEmail;
+        existing.display_name = displayName || null;
+        return res.json({ success: true, alias: existing });
+      }
+      const created = {
+        id: memoryAliases.length + 1,
+        alias_email: aliasEmail,
+        target_account_email: targetAccountEmail,
+        display_name: displayName || null
+      };
+      memoryAliases.push(created);
+      return res.json({ success: true, alias: created });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/unibox/aliases/:id', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (dbConnected) {
+        await pool.query('DELETE FROM email_aliases WHERE id = $1', [id]);
+      } else {
+        const idx = memoryAliases.findIndex((a) => Number(a.id) === id);
+        if (idx >= 0) memoryAliases.splice(idx, 1);
+      }
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/unibox/aliases/test', async (req, res) => {
+    try {
+      const aliasEmail = String(req.body?.aliasEmail || '').trim().toLowerCase();
+      if (!aliasEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(aliasEmail)) {
+        return res.status(400).json({ success: false, error: 'Please provide a valid alias email address to test.' });
+      }
+
+      const domain = aliasEmail.split('@')[1];
+      let mxRecords: Array<{ exchange: string; priority: number }> = [];
+      let mxError: string | null = null;
+      try {
+        mxRecords = (await dns.promises.resolveMx(domain)).sort((a, b) => a.priority - b.priority);
+      } catch (err: any) {
+        mxError = err.message || 'No MX records found';
+      }
+
+      const pointsToStalwart = mxRecords.some((r) => r.exchange.toLowerCase().includes(STALWART_HOST.toLowerCase()));
+
+      // Pick a configured sending account to authenticate the non-destructive RCPT TO probe
+      let authEmail = '';
+      let authPass = '';
+      const candidateInboxes = dbConnected
+        ? (await pool.query('SELECT email, user_name, pass_encrypted FROM sending_inboxes ORDER BY id ASC')).rows
+        : memoryInboxes;
+      for (const acc of candidateInboxes) {
+        const p = (acc.pass_encrypted ? decrypt(acc.pass_encrypted) : '') || getMailPassword(acc.email) || getMailPassword(acc.user_name || '');
+        if (p) {
+          authEmail = acc.user_name || acc.email;
+          authPass = p;
+          break;
+        }
+      }
+
+      let probeResult: { code: number; message: string; accepted: boolean | null } = {
+        code: 0,
+        message: 'No authenticated mailbox password available to probe Stalwart SMTP.',
+        accepted: null
+      };
+      if (authEmail && authPass) {
+        probeResult = await probeStalwartRecipient(STALWART_HOST, STALWART_SMTP_PORT, authEmail, authPass, aliasEmail);
+      }
+
+      const aliases = await getConfiguredAliases();
+      const mappedInUnibox = aliases.find((a) => a.alias_email.toLowerCase() === aliasEmail) || null;
+
+      let diagnosis = '';
+      const fixSteps: string[] = [];
+
+      if (mxRecords.length === 0) {
+        diagnosis = `Domain "${domain}" has no MX DNS records, so no mail server can receive emails for ${aliasEmail}.`;
+        fixSteps.push(`Add an MX record for "${domain}" pointing to ${STALWART_HOST} (priority 10) in your DNS provider.`);
+      } else if (!pointsToStalwart) {
+        diagnosis = `MX for "${domain}" points to ${mxRecords[0].exchange} instead of ${STALWART_HOST}.`;
+        fixSteps.push(`Point the MX record for "${domain}" to ${STALWART_HOST}, or connect that external mail provider's IMAP inbox in Sending Inboxes.`);
+      } else if (probeResult.accepted === false) {
+        diagnosis = `Stalwart Mail Server (${STALWART_HOST}) REJECTED "${aliasEmail}" with SMTP ${probeResult.code} (${probeResult.message}). The alias is not registered on Stalwart yet.`;
+        fixSteps.push(`Open Stalwart Web Admin -> Directory -> Accounts -> select the target mailbox (e.g. edward@myclass.website).`);
+        fixSteps.push(`Under "Email addresses" / "Aliases", add "${aliasEmail}" and click Save.`);
+        fixSteps.push(`Save the alias mapping here in Unibox -> Manage Aliases and click "Sync Now".`);
+      } else if (probeResult.accepted === true) {
+        diagnosis = `Stalwart Mail Server (${STALWART_HOST}) ACCEPTS mail for "${aliasEmail}" (SMTP ${probeResult.code}). Incoming emails to this alias will sync into Unibox automatically.`;
+        if (!mappedInUnibox) {
+          fixSteps.push(`Optional: Save "${aliasEmail}" in Manage Aliases below so you can filter by it and reply directly from this alias.`);
+        }
+        fixSteps.push(`Click "Sync Now" in Unibox to pull all folders (including subfolders and Spam/Junk).`);
+      } else {
+        diagnosis = `MX points to ${STALWART_HOST}, but live SMTP probe was inconclusive (${probeResult.message}).`;
+        fixSteps.push(`Verify "${aliasEmail}" is listed under your Stalwart account's Email Addresses and click "Sync Now".`);
+      }
+
+      res.json({
+        success: true,
+        aliasEmail,
+        domain,
+        mxOk: mxRecords.length > 0,
+        mxRecords,
+        mxError,
+        pointsToStalwart,
+        stalwartHost: STALWART_HOST,
+        stalwartAccepts: probeResult.accepted,
+        smtpCode: probeResult.code,
+        smtpMessage: probeResult.message,
+        mappedInUnibox,
+        diagnosis,
+        fixSteps
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Alias diagnostic failed' });
     }
   });
 
@@ -2399,11 +2955,12 @@ async function startServer() {
 
       const acct = msg?.account_email || accountEmail;
       const msgId = msg?.message_id || messageId;
+      const rawImapMsgId = extractRawMessageId(msgId, msg?.thread_id);
       const sourceFolderKey = msg?.folder || (targetFolder === 'inbox' ? 'spam' : 'inbox');
 
       // Best-effort real IMAP move on Stalwart
       let imapMoved = false;
-      if (acct && msgId) {
+      if (acct && rawImapMsgId) {
         try {
           const creds = await resolveInboxCredentials(acct);
           if (creds.pass) {
@@ -2427,7 +2984,7 @@ async function startServer() {
 
             const lock = await client.getMailboxLock(fromPath);
             try {
-              const uids = await client.search({ header: { 'message-id': msgId } }, { uid: true });
+              const uids = await client.search({ header: { 'message-id': rawImapMsgId } }, { uid: true });
               if (Array.isArray(uids) && uids.length > 0) {
                 if (targetFolder === 'inbox') {
                   await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
@@ -2494,7 +3051,7 @@ async function startServer() {
       res.json({
         success: true,
         syncedAccounts: result.syncedAccounts,
-        message: `Unibox synced successfully from ${result.syncedAccounts} IMAP mailbox(es).`
+        message: `Unibox synced successfully from ${result.syncedAccounts} IMAP mailbox(es) (all folders & aliases).`
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message || 'IMAP sync failed' });
@@ -2503,11 +3060,11 @@ async function startServer() {
 
   app.post('/api/unibox/reply', async (req, res) => {
     try {
-      const { senderEmail, recipientEmail, subject, body } = req.body;
+      const { senderEmail, recipientEmail, subject, body, fromAliasEmail } = req.body;
       if (!senderEmail || !recipientEmail || !subject || !body) {
         return res.status(400).json({ success: false, error: 'senderEmail, recipientEmail, subject, and body are required' });
       }
-      const result = await sendAndLogEmail(senderEmail, recipientEmail, subject, body);
+      const result = await sendAndLogEmail(senderEmail, recipientEmail, subject, body, {}, fromAliasEmail);
       res.json(result);
     } catch (err: any) {
       console.error('[Unibox Reply Error]:', err.message);
