@@ -1969,20 +1969,40 @@ export default function App() {
                         </span>
                         <h3 className="text-base font-bold text-slate-900 mt-2 group-hover:text-blue-600 transition-colors">{camp.title}</h3>
                       </div>
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (campaigns.length <= 1) {
-                            triggerToast('You must keep at least one campaign', 'warning');
-                            return;
-                          }
-                          setCampaigns(campaigns.filter(c => c.id !== camp.id));
-                          triggerToast('Campaign deleted', 'info');
-                        }}
-                        className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-1">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const newName = prompt('Enter new campaign name:', camp.title);
+                            if (!newName || !newName.trim()) return;
+                            const trimmed = newName.trim();
+                            setCampaigns(campaigns.map(c => c.id === camp.id ? { ...c, title: trimmed } : c));
+                            if (activeCampaignId === camp.id) {
+                              setCampaignTitle(trimmed);
+                            }
+                            triggerToast('Campaign renamed successfully', 'success');
+                          }}
+                          className="text-slate-400 hover:text-blue-600 p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer"
+                          title="Rename campaign"
+                        >
+                          <Settings className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (campaigns.length <= 1) {
+                              triggerToast('You must keep at least one campaign', 'warning');
+                              return;
+                            }
+                            setCampaigns(campaigns.filter(c => c.id !== camp.id));
+                            triggerToast('Campaign deleted', 'info');
+                          }}
+                          className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50 cursor-pointer"
+                          title="Delete campaign"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                     <div className="flex items-center gap-4 text-xs text-slate-500 pt-3 border-t border-slate-100">
                       <span>{camp.leads?.length || 0} Leads</span>
