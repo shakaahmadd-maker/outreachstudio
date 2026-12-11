@@ -4761,20 +4761,38 @@ export default function App() {
                       const now = Date.now();
 
                       for (let i = startIndex; i < lines.length; i++) {
-                        const cols = lines[i].split(',').map(c => c.trim().replace(/^["']|["']$/g, ''));
+                        const cols = lines[i].split(/,|\t|;/).map(c => c.trim().replace(/^["']|["']$/g, ''));
                         const emailIdx = cols.findIndex(c => c.includes('@'));
                         const email = emailIdx >= 0 ? cols[emailIdx] : '';
                         if (email && !existingEmails.has(email.toLowerCase())) {
                           existingEmails.add(email.toLowerCase());
                           const domain = email.split('@')[1] || '';
-                          const firstIdx = hasHeader ? headerCols.findIndex(h => h.includes('first')) : -1;
+                          const firstIdx = hasHeader ? headerCols.findIndex(h => h.includes('first') || h === 'name') : -1;
                           const lastIdx = hasHeader ? headerCols.findIndex(h => h.includes('last')) : -1;
                           const companyIdx = hasHeader ? headerCols.findIndex(h => h.includes('company') || h.includes('org') || h.includes('univ')) : -1;
                           const titleIdx = hasHeader ? headerCols.findIndex(h => h.includes('title') || h.includes('role')) : -1;
+
+                          let rawFirst = (firstIdx >= 0 && cols[firstIdx]) || '';
+                          let rawLast = (lastIdx >= 0 && cols[lastIdx]) || '';
+                          
+                          // If no explicit first name column was matched, check if any column before email looks like a name or split email local part
+                          if (!rawFirst) {
+                            if (emailIdx > 0 && cols[emailIdx - 1] && !cols[emailIdx - 1].includes('@')) {
+                              rawFirst = cols[emailIdx - 1];
+                            } else {
+                              const localPart = email.split('@')[0];
+                              const parts = localPart.split(/[._-]/);
+                              rawFirst = parts[0] ? parts[0].replace(/^\w/, (c) => c.toUpperCase()) : '';
+                              if (parts.length > 1 && !rawLast) {
+                                rawLast = parts[1].replace(/^\w/, (c) => c.toUpperCase());
+                              }
+                            }
+                          }
+
                           newCampaignLeads.push({
                             id: now + i,
-                            firstName: (firstIdx >= 0 && cols[firstIdx]) || email.split('@')[0],
-                            lastName: (lastIdx >= 0 && cols[lastIdx]) || '',
+                            firstName: rawFirst,
+                            lastName: rawLast,
                             email,
                             jobTitle: (titleIdx >= 0 && cols[titleIdx]) || '',
                             company: (companyIdx >= 0 && cols[companyIdx]) || getSafeCompanyFromDomain(domain),
