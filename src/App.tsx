@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   ArrowLeft,
+  Save,
   Search,
   Filter,
   ArrowUpDown,
@@ -336,15 +337,20 @@ export default function App() {
   const [previewContent, setPreviewContent] = useState({ subject: '', body: '', recipientName: '', recipientEmail: '' });
   const [stepPreviewDevice, setStepPreviewDevice] = useState<'desktop' | 'mobile'>('desktop');
 
-  // Multi-campaign state (loaded from PostgreSQL via /api/campaigns)
+  // Multi-campaign state (loaded exclusively from PostgreSQL via /api/campaigns)
   const [campaigns, setCampaigns] = useState<any[]>([]);
   const [campaignsHydrated, setCampaignsHydrated] = useState(false);
+  const [isSyncingCampaigns, setIsSyncingCampaigns] = useState(false);
+  const [isSavingCampaign, setIsSavingCampaign] = useState(false);
   const [activeCampaignId, setActiveCampaignId] = useState<string | null>(null);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingCampaignRef = useRef<any | null>(null);
 
   const persistCampaignToBackend = async (camp: any, method: 'POST' | 'PUT' = 'PUT') => {
     const url = method === 'POST' ? '/api/campaigns' : `/api/campaigns/${encodeURIComponent(camp.id)}`;
     const res = await fetch(url, {
       method,
+      cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(camp)
     });
@@ -355,44 +361,115 @@ export default function App() {
     return data.campaign || camp;
   };
 
-  useEffect(() => {
-    let cancelled = false;
-    fetch('/api/campaigns')
-      .then(async (res) => {
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.success) {
-          throw new Error(data.error || 'Failed to load campaigns from database');
-        }
-        return Array.isArray(data.campaigns) ? data.campaigns : [];
-      })
-      .then((dbCampaigns) => {
-        if (cancelled) return;
-        if (dbCampaigns.length > 0) {
-          setCampaigns(dbCampaigns);
-        } else {
-          const starter = {
-            id: 'camp-1',
-            title: 'University Deans Outreach #1',
-            status: 'Draft',
-            leads: INITIAL_LEADS,
-            steps: INITIAL_STEPS,
-            settings: DEFAULT_CAMPAIGN_SETTINGS,
-            activeTab: 'leads'
-          };
-          setCampaigns([starter]);
-          persistCampaignToBackend(starter, 'POST').catch(() => {});
-        }
-        setCampaignsHydrated(true);
-      })
-      .catch((err) => {
-        if (cancelled) return;
+  const fetchCampaignsFromBackend = async (options?: { silent?: boolean; seedIfEmpty?: boolean }) => {
+    const silent = options?.silent ?? false;
+    const seedIfEmpty = options?.seedIfEmpty ?? false;
+    if (!silent) setIsSyncingCampaigns(true);
+    try {
+      const res = await fetch(`/api/campaigns?_t=${Date.now()}`, { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to load campaigns from database');
+      }
+      const dbCampaigns = Array.isArray(data.campaigns) ? data.campaigns : [];
+      if (dbCampaigns.length > 0) {
+        setCampaigns(dbCampaigns);
+      } else if (seedIfEmpty) {
+        const starter = {
+          id: 'camp-1',
+          title: 'University Deans Outreach #1',
+          status: 'Draft',
+          leads: INITIAL_LEADS,
+          steps: INITIAL_STEPS,
+          settings: DEFAULT_CAMPAIGN_SETTINGS,
+          activeTab: 'leads'
+        };
+        const saved = await persistCampaignToBackend(starter, 'POST').catch(() => starter);
+        setCampaigns([saved]);
+      } else {
+        setCampaigns([]);
+      }
+      setCampaignsHydrated(true);
+    } catch (err: any) {
+      if (!silent) {
         triggerToast(err?.message || 'Unable to load campaigns from server', 'error');
-        setCampaignsHydrated(true);
-      });
-    return () => {
-      cancelled = true;
-    };
+      }
+      setCampaignsHydrated(true);
+    } finally {
+      if (!silent) setIsSyncingCampaigns(false);
+    }
+  };
+
+  const flushCampaignSave = async (showToast = false) => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const campToSave = pendingCampaignRef.current || (activeCampaignId ? {
+      id: activeCampaignId,
+      title: campaignTitle,
+      status: campaignStatus,
+      leads,
+      steps,
+      settings: campaignSettings
+    } : null);
+    if (!campToSave) return true;
+    pendingCampaignRef.current = null;
+    setIsSavingCampaign(true);
+    setSaveState('Saving...');
+    try {
+      const saved = await persistCampaignToBackend(campToSave, 'PUT');
+      setCampaigns(prev => prev.map(c => c.id === saved.id ? { ...c, ...saved } : c));
+      setSaveState('Saved to PostgreSQL');
+      if (showToast) {
+        triggerToast('Campaign saved to PostgreSQL!', 'success');
+      }
+      return true;
+    } catch (err: any) {
+      setSaveState('Save failed');
+      triggerToast(err?.message || 'Failed to save campaign changes to database', 'error');
+      return false;
+    } finally {
+      setIsSavingCampaign(false);
+    }
+  };
+
+  useEffect(() => {
+    try {
+      localStorage.removeItem('outreach_studio_campaigns_v1');
+    } catch {
+      // ignore storage errors
+    }
+    fetchCampaignsFromBackend({ silent: false, seedIfEmpty: true });
   }, []);
+
+  // Live multi-browser sync: re-fetch from PostgreSQL on window focus, tab visibility, or periodic poll
+  useEffect(() => {
+    const handleFocusSync = () => {
+      if (!activeCampaignId) {
+        fetchCampaignsFromBackend({ silent: true });
+      }
+    };
+    const handleVisibilitySync = () => {
+      if (document.visibilityState === 'visible' && !activeCampaignId) {
+        fetchCampaignsFromBackend({ silent: true });
+      }
+    };
+    window.addEventListener('focus', handleFocusSync);
+    document.addEventListener('visibilitychange', handleVisibilitySync);
+
+    const pollInterval = setInterval(() => {
+      if (document.visibilityState === 'visible' && currentPath === '/campaigns' && !activeCampaignId) {
+        fetchCampaignsFromBackend({ silent: true });
+      }
+    }, 8000);
+
+    return () => {
+      window.removeEventListener('focus', handleFocusSync);
+      document.removeEventListener('visibilitychange', handleVisibilitySync);
+      clearInterval(pollInterval);
+    };
+  }, [activeCampaignId, currentPath]);
 
   useEffect(() => {
     if (!campaignsHydrated || !activeCampaignId) return;
@@ -404,17 +481,28 @@ export default function App() {
       steps,
       settings: campaignSettings
     };
+    pendingCampaignRef.current = updatedCamp;
     setCampaigns(prev => prev.map(c => c.id === activeCampaignId ? { ...c, ...updatedCamp } : c));
-    const timer = setTimeout(() => {
-      setSaveState('Saving...');
-      persistCampaignToBackend(updatedCamp, 'PUT')
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    setSaveState('Saving...');
+    saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
+      const payload = pendingCampaignRef.current;
+      if (!payload) return;
+      pendingCampaignRef.current = null;
+      persistCampaignToBackend(payload, 'PUT')
         .then(() => setSaveState('Saved to PostgreSQL'))
         .catch((err) => {
           setSaveState('Save failed');
           triggerToast(err?.message || 'Failed to save campaign changes to database', 'error');
         });
-    }, 500);
-    return () => clearTimeout(timer);
+    }, 400);
+    return () => {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
   }, [campaignsHydrated, activeCampaignId, campaignTitle, campaignStatus, leads, steps, campaignSettings]);
 
   // Analytics State
@@ -1791,9 +1879,13 @@ export default function App() {
             {/* Left: Back & Editable Campaign Name */}
             <div className="flex items-center gap-3 min-w-0">
               <button
-                onClick={() => setActiveCampaignId(null)}
+                onClick={async () => {
+                  await flushCampaignSave(false);
+                  setActiveCampaignId(null);
+                  fetchCampaignsFromBackend({ silent: true });
+                }}
                 className="p-2 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0 cursor-pointer flex items-center gap-1.5 text-xs font-semibold"
-                title="Back to Campaigns"
+                title="Save & Back to Campaigns"
               >
                 <ArrowLeft className="w-4 h-4" /> Campaigns
               </button>
@@ -1880,6 +1972,16 @@ export default function App() {
               </div>
 
               <button
+                onClick={() => flushCampaignSave(true)}
+                disabled={isSavingCampaign}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 transition-colors cursor-pointer disabled:opacity-60"
+                title="Save campaign to PostgreSQL"
+              >
+                <Save className="w-4 h-4 text-blue-600" />
+                <span>{isSavingCampaign ? 'Saving...' : 'Save'}</span>
+              </button>
+
+              <button
                 onClick={handleLaunchToggle}
                 disabled={isLaunching}
                 className={`inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-lg text-sm font-medium shadow-xs transition-all cursor-pointer disabled:opacity-60 ${
@@ -1950,37 +2052,48 @@ export default function App() {
                   <h2 className="text-xl font-bold text-slate-900">Campaigns Management</h2>
                   <p className="text-xs text-slate-500 mt-0.5">Create multiple outreach campaigns, configure sending schedules, and launch sequences.</p>
                 </div>
-                <button
-                  onClick={async () => {
-                    const newCampId = 'camp-' + Date.now();
-                    const newCamp = {
-                      id: newCampId,
-                      title: `Outreach Campaign #${campaigns.length + 1}`,
-                      status: 'Draft',
-                      leads: INITIAL_LEADS,
-                      steps: INITIAL_STEPS,
-                      settings: DEFAULT_CAMPAIGN_SETTINGS,
-                      activeTab: 'leads'
-                    };
-                    try {
-                      const saved = await persistCampaignToBackend(newCamp, 'POST');
-                      setCampaigns(prev => [saved, ...prev]);
-                      setActiveCampaignId(saved.id);
-                      setCampaignTitle(saved.title);
-                      setCampaignStatus(saved.status);
-                      setLeads(saved.leads || INITIAL_LEADS);
-                      setSteps(saved.steps || INITIAL_STEPS);
-                      setCampaignSettings(saved.settings || DEFAULT_CAMPAIGN_SETTINGS);
-                      setActiveTab('leads');
-                      triggerToast('Campaign saved to PostgreSQL!', 'success');
-                    } catch (err: any) {
-                      triggerToast(err?.message || 'Failed to save new campaign to database', 'error');
-                    }
-                  }}
-                  className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-2 cursor-pointer shadow-sm"
-                >
-                  <Plus className="w-4 h-4" /> Create Campaign
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => fetchCampaignsFromBackend({ silent: false })}
+                    disabled={isSyncingCampaigns}
+                    className="bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 font-semibold px-3.5 py-2.5 rounded-xl text-xs flex items-center gap-2 cursor-pointer shadow-xs disabled:opacity-60"
+                    title="Sync latest campaigns from PostgreSQL"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isSyncingCampaigns ? 'animate-spin' : ''}`} />
+                    {isSyncingCampaigns ? 'Syncing...' : 'Sync'}
+                  </button>
+                  <button
+                    onClick={async () => {
+                      const newCampId = 'camp-' + Date.now();
+                      const newCamp = {
+                        id: newCampId,
+                        title: `Outreach Campaign #${campaigns.length + 1}`,
+                        status: 'Draft',
+                        leads: INITIAL_LEADS,
+                        steps: INITIAL_STEPS,
+                        settings: DEFAULT_CAMPAIGN_SETTINGS,
+                        activeTab: 'leads'
+                      };
+                      try {
+                        const saved = await persistCampaignToBackend(newCamp, 'POST');
+                        setCampaigns(prev => [saved, ...prev]);
+                        setActiveCampaignId(saved.id);
+                        setCampaignTitle(saved.title);
+                        setCampaignStatus(saved.status);
+                        setLeads(saved.leads || INITIAL_LEADS);
+                        setSteps(saved.steps || INITIAL_STEPS);
+                        setCampaignSettings(saved.settings || DEFAULT_CAMPAIGN_SETTINGS);
+                        setActiveTab('leads');
+                        triggerToast('Campaign saved to PostgreSQL!', 'success');
+                      } catch (err: any) {
+                        triggerToast(err?.message || 'Failed to save new campaign to database', 'error');
+                      }
+                    }}
+                    className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-2 cursor-pointer shadow-sm"
+                  >
+                    <Plus className="w-4 h-4" /> Create Campaign
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

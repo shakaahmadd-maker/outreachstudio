@@ -2444,7 +2444,7 @@ async function startServer() {
     credentials: true
   }));
 
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   const apiKey = process.env.GEMINI_API_KEY;
   const ai = apiKey ? new GoogleGenAI({ apiKey }) : null;
@@ -3641,66 +3641,121 @@ async function startServer() {
     }
   });
 
-  // Campaigns CRUD REST APIs with schema resilience and transaction support
-  app.get('/api/campaigns', async (_req, res) => {
-    let dbCamps: any[] = [];
-    if (dbConnected) {
-      try {
-        const { rows } = await pool.query('SELECT id, COALESCE(title, name, \'Untitled Campaign\') as title, status, subject, body, daily_limit, data, created_at, updated_at FROM campaigns ORDER BY created_at DESC');
-        dbCamps = rows.map((r) => {
-          let parsedData = {};
-          try {
-            parsedData = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
-          } catch {
-            parsedData = {};
-          }
-          return {
-            id: r.id,
-            title: r.title,
-            name: r.title,
-            status: r.status || 'Draft',
-            subject: r.subject || '',
-            body: r.body || '',
-            dailyLimit: r.daily_limit || 50,
-            ...(typeof parsedData === 'object' && parsedData !== null ? parsedData : {})
-          };
-        });
-      } catch (err: any) {
-        console.error('[GET /api/campaigns error]:', err.message);
+  // Campaigns CRUD REST APIs with schema resilience, no-cache headers, and batched transactions
+  const upsertCampaignLeadsBatch = async (client: any, campaignId: string, leads: any[]) => {
+    if (!Array.isArray(leads) || leads.length === 0) return;
+    const deduped = new Map<string, any>();
+    for (const lead of leads) {
+      const email = String(lead?.email || '').trim().toLowerCase();
+      if (email && email.includes('@')) {
+        deduped.set(email, lead);
       }
     }
-    const combinedMap = new Map<string, any>();
-    memoryCampaigns.forEach(c => combinedMap.set(c.id, c));
-    dbCamps.forEach(c => combinedMap.set(c.id, c));
-    res.json({ success: true, campaigns: Array.from(combinedMap.values()) });
+    const entries = Array.from(deduped.entries());
+    if (entries.length === 0) return;
+
+    const emails = entries.map(([e]) => e);
+    const firstNames = entries.map(([, l]) => String(l.firstName || l.first_name || ''));
+    const lastNames = entries.map(([, l]) => String(l.lastName || l.last_name || ''));
+    const companies = entries.map(([, l]) => String(l.company || ''));
+    const jobTitles = entries.map(([, l]) => String(l.jobTitle || l.job_title || ''));
+    const statuses = entries.map(([, l]) => String(l.status || 'pending'));
+
+    await client.query(
+      `INSERT INTO campaign_leads (campaign_id, email, first_name, last_name, company, job_title, status)
+       SELECT $1, e, f, ln, c, jt, s
+       FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
+         AS t(e, f, ln, c, jt, s)
+       ON CONFLICT (campaign_id, email) DO UPDATE SET
+         first_name = EXCLUDED.first_name,
+         last_name = EXCLUDED.last_name,
+         company = EXCLUDED.company,
+         job_title = EXCLUDED.job_title`,
+      [campaignId, emails, firstNames, lastNames, companies, jobTitles, statuses]
+    );
+  };
+
+  app.get('/api/campaigns', async (_req, res) => {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.set('Pragma', 'no-cache');
+    res.set('Expires', '0');
+
+    if (!dbConnected) {
+      if (isProduction) {
+        return res.status(503).json({ success: false, error: 'PostgreSQL database is unavailable.' });
+      }
+      return res.json({ success: true, campaigns: memoryCampaigns });
+    }
+
+    try {
+      const { rows } = await pool.query(
+        `SELECT id, COALESCE(title, name, 'Untitled Campaign') AS title, status, subject, body, daily_limit, data, created_at, updated_at
+         FROM campaigns
+         ORDER BY updated_at DESC NULLS LAST, created_at DESC`
+      );
+      const dbCamps = rows.map((r) => {
+        let parsedData: Record<string, any> = {};
+        try {
+          const parsed = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
+          if (parsed && typeof parsed === 'object') parsedData = parsed;
+        } catch {
+          parsedData = {};
+        }
+        return {
+          ...parsedData,
+          id: r.id,
+          title: r.title,
+          name: r.title,
+          status: r.status || parsedData.status || 'Draft',
+          subject: r.subject || parsedData.subject || '',
+          body: r.body || parsedData.body || '',
+          dailyLimit: r.daily_limit || parsedData.dailyLimit || 50,
+          updatedAt: r.updated_at || parsedData.updatedAt
+        };
+      });
+      res.json({ success: true, campaigns: dbCamps });
+    } catch (err: any) {
+      console.error('[GET /api/campaigns error]:', err.message);
+      res.status(500).json({ success: false, error: err.message || 'Failed to load campaigns from PostgreSQL' });
+    }
   });
 
   app.get('/api/campaigns/:id', async (req, res) => {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     try {
       const id = req.params.id;
       if (!dbConnected) {
+        if (isProduction) {
+          return res.status(503).json({ success: false, error: 'PostgreSQL database is unavailable.' });
+        }
         const found = memoryCampaigns.find(c => c.id === id);
         if (!found) return res.status(404).json({ success: false, error: 'Campaign not found' });
         return res.json({ success: true, campaign: found });
       }
-      const { rows } = await pool.query('SELECT id, COALESCE(title, name, \'Untitled Campaign\') as title, status, subject, body, daily_limit, data, created_at, updated_at FROM campaigns WHERE id = $1', [id]);
+      const { rows } = await pool.query(
+        `SELECT id, COALESCE(title, name, 'Untitled Campaign') AS title, status, subject, body, daily_limit, data, created_at, updated_at
+         FROM campaigns WHERE id = $1`,
+        [id]
+      );
       if (rows.length === 0) {
         return res.status(404).json({ success: false, error: 'Campaign not found' });
       }
       const r = rows[0];
-      let parsedData = {};
+      let parsedData: Record<string, any> = {};
       try {
-        parsedData = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
+        const parsed = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
+        if (parsed && typeof parsed === 'object') parsedData = parsed;
       } catch {}
       const campaign = {
+        ...parsedData,
         id: r.id,
         title: r.title,
         name: r.title,
-        status: r.status || 'Draft',
-        subject: r.subject || '',
-        body: r.body || '',
-        dailyLimit: r.daily_limit || 50,
-        ...(typeof parsedData === 'object' && parsedData !== null ? parsedData : {})
+        status: r.status || parsedData.status || 'Draft',
+        subject: r.subject || parsedData.subject || '',
+        body: r.body || parsedData.body || '',
+        dailyLimit: r.daily_limit || parsedData.dailyLimit || 50,
+        updatedAt: r.updated_at || parsedData.updatedAt
       };
       res.json({ success: true, campaign });
     } catch (err: any) {
@@ -3710,12 +3765,12 @@ async function startServer() {
 
   app.post('/api/campaigns', async (req, res) => {
     const camp = req.body || {};
-    const id = camp.id || 'camp-' + Date.now();
-    const title = camp.title || camp.name || 'Untitled Campaign';
-    const status = camp.status || 'Draft';
-    const subject = camp.subject || '';
-    const body = camp.body || '';
-    const dailyLimit = Number(camp.dailyLimit || camp.daily_limit || 50);
+    const id = String(camp.id || 'camp-' + Date.now()).trim();
+    const title = String(camp.title || camp.name || 'Untitled Campaign').trim();
+    const status = String(camp.status || 'Draft').trim();
+    const subject = String(camp.subject || '');
+    const body = String(camp.body || '');
+    const dailyLimit = Number(camp.dailyLimit || camp.daily_limit || 50) || 50;
     const payload = JSON.stringify({ ...camp, id, title, status });
 
     if (!dbConnected) {
@@ -3751,22 +3806,7 @@ async function startServer() {
         [id, title, status, subject, body, dailyLimit, payload]
       );
 
-      if (Array.isArray(camp.leads)) {
-        for (const lead of camp.leads) {
-          if (lead && lead.email) {
-            await client.query(
-              `INSERT INTO campaign_leads (campaign_id, email, first_name, last_name, company, job_title, status)
-               VALUES ($1, $2, $3, $4, $5, $6, $7)
-               ON CONFLICT (campaign_id, email) DO UPDATE SET
-                 first_name = EXCLUDED.first_name,
-                 last_name = EXCLUDED.last_name,
-                 company = EXCLUDED.company,
-                 job_title = EXCLUDED.job_title`,
-              [id, lead.email.trim(), lead.firstName || lead.first_name || '', lead.lastName || lead.last_name || '', lead.company || '', lead.jobTitle || lead.job_title || '', lead.status || 'pending']
-            );
-          }
-        }
-      }
+      await upsertCampaignLeadsBatch(client, id, camp.leads);
 
       await client.query('COMMIT');
       res.json({ success: true, campaign: { ...camp, id, title, status } });
@@ -3782,13 +3822,13 @@ async function startServer() {
   });
 
   app.put('/api/campaigns/:id', async (req, res) => {
-    const id = req.params.id;
+    const id = String(req.params.id || '').trim();
     const camp = req.body || {};
-    const title = camp.title || camp.name || 'Untitled Campaign';
-    const status = camp.status || 'Draft';
-    const subject = camp.subject || '';
-    const body = camp.body || '';
-    const dailyLimit = Number(camp.dailyLimit || camp.daily_limit || 50);
+    const title = String(camp.title || camp.name || 'Untitled Campaign').trim();
+    const status = String(camp.status || 'Draft').trim();
+    const subject = String(camp.subject || '');
+    const body = String(camp.body || '');
+    const dailyLimit = Number(camp.dailyLimit || camp.daily_limit || 50) || 50;
     const payload = JSON.stringify({ ...camp, id, title, status });
 
     if (!dbConnected) {
@@ -3824,22 +3864,7 @@ async function startServer() {
         [id, title, status, subject, body, dailyLimit, payload]
       );
 
-      if (Array.isArray(camp.leads)) {
-        for (const lead of camp.leads) {
-          if (lead && lead.email) {
-            await client.query(
-              `INSERT INTO campaign_leads (campaign_id, email, first_name, last_name, company, job_title, status)
-               VALUES ($1, $2, $3, $4, $5, $6, $7)
-               ON CONFLICT (campaign_id, email) DO UPDATE SET
-                 first_name = EXCLUDED.first_name,
-                 last_name = EXCLUDED.last_name,
-                 company = EXCLUDED.company,
-                 job_title = EXCLUDED.job_title`,
-              [id, lead.email.trim(), lead.firstName || lead.first_name || '', lead.lastName || lead.last_name || '', lead.company || '', lead.jobTitle || lead.job_title || '', lead.status || 'pending']
-            );
-          }
-        }
-      }
+      await upsertCampaignLeadsBatch(client, id, camp.leads);
 
       await client.query('COMMIT');
       res.json({ success: true, campaign: { ...camp, id, title, status } });
@@ -3858,6 +3883,9 @@ async function startServer() {
     try {
       const id = req.params.id;
       if (!dbConnected) {
+        if (isProduction) {
+          return res.status(503).json({ success: false, error: 'PostgreSQL database is unavailable.' });
+        }
         const idx = memoryCampaigns.findIndex((c) => c.id === id);
         if (idx >= 0) memoryCampaigns.splice(idx, 1);
         return res.json({ success: true });
