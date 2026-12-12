@@ -371,11 +371,29 @@ export default function App() {
   const [activeCampaignId, setActiveCampaignId] = useState<string | null>(null);
 
   useEffect(() => {
+    fetch('/api/campaigns')
+      .then(res => res.json())
+      .then(data => {
+        if (data.success && Array.isArray(data.campaigns) && data.campaigns.length > 0) {
+          setCampaigns(data.campaigns);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
     try {
       localStorage.setItem('outreach_studio_campaigns_v1', JSON.stringify(campaigns));
     } catch {
       // ignore storage quota errors
     }
+    campaigns.forEach(camp => {
+      fetch(`/api/campaigns/${encodeURIComponent(camp.id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(camp)
+      }).catch(() => {});
+    });
   }, [campaigns]);
 
   useEffect(() => {
@@ -1077,8 +1095,8 @@ export default function App() {
         const headers = lines[0].split(/,|\t|;/).map((h) => h.trim().toLowerCase());
         headers.forEach((h, idx) => {
           if (h.includes('email')) emailColIdx = idx;
-          else if (h.includes('first') || h === 'name') firstColIdx = idx;
-          else if (h.includes('last')) lastColIdx = idx;
+          else if (h.includes('first') || h === 'name' || h === 'firstname' || h === 'fname') firstColIdx = idx;
+          else if (h.includes('last') || h === 'lastname' || h === 'lname') lastColIdx = idx;
           else if (h.includes('company') || h.includes('organization') || h.includes('business')) companyColIdx = idx;
         });
       }
@@ -1098,7 +1116,6 @@ export default function App() {
           if (lastColIdx >= 0) foundLast = cols[lastColIdx] || '';
           if (companyColIdx >= 0) foundCompany = cols[companyColIdx] || '';
         } else {
-          // Fallback: scan columns for an email address and surrounding name columns
           for (let i = 0; i < cols.length; i++) {
             if (cols[i].includes('@') && !foundEmail) {
               foundEmail = cols[i];
@@ -1107,17 +1124,31 @@ export default function App() {
             }
           }
           if (!foundEmail) {
-            // Regex fallback if CSV wasn't comma-separated
             const emailMatch = line.match(/[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/);
             if (emailMatch) foundEmail = emailMatch[0];
           }
         }
 
         if (foundEmail && foundEmail.includes('@')) {
+          let fName = foundFirst.trim();
+          let lName = foundLast.trim();
+          if (fName && !lName && fName.includes(' ')) {
+            const parts = fName.split(/\s+/);
+            fName = parts[0];
+            lName = parts.slice(1).join(' ');
+          }
+          if (!fName) {
+            const localPart = foundEmail.split('@')[0];
+            const parts = localPart.split(/[._-]/);
+            fName = parts[0] ? parts[0].replace(/^\w/, (c: string) => c.toUpperCase()) : 'there';
+            if (parts.length > 1 && !lName) {
+              lName = parts[1].replace(/^\w/, (c: string) => c.toUpperCase());
+            }
+          }
           parsedLeads.push({
             email: foundEmail,
-            firstName: foundFirst || foundEmail.split('@')[0].split('.')[0].replace(/^\w/, (c: string) => c.toUpperCase()),
-            lastName: foundLast || '',
+            firstName: fName,
+            lastName: lName,
             company: foundCompany || foundEmail.split('@')[1] || ''
           });
         }
@@ -4475,18 +4506,35 @@ export default function App() {
                         (l) => (l.status === 'valid' || l.status === 'verified') && !suppressedEmails.has(l.email.toLowerCase())
                       );
                       const now = Date.now();
-                      const formattedLeads = eligible.map((l, idx) => ({
-                        id: now + idx,
-                        firstName: l.firstName || l.email.split('@')[0],
-                        lastName: l.lastName || '',
-                        email: l.email,
-                        jobTitle: 'Verified Lead',
-                        company: l.company || l.domain || l.email.split('@')[1] || '',
-                        location: '',
-                        website: l.domain || l.email.split('@')[1] || '',
-                        status: 'verified' as const,
-                        enriched: false
-                      }));
+                      const formattedLeads = eligible.map((l, idx) => {
+                        let fName = (l.firstName || '').trim();
+                        let lName = (l.lastName || '').trim();
+                        if (fName && !lName && fName.includes(' ')) {
+                          const parts = fName.split(/\s+/);
+                          fName = parts[0];
+                          lName = parts.slice(1).join(' ');
+                        }
+                        if (!fName) {
+                          const localPart = l.email.split('@')[0];
+                          const parts = localPart.split(/[._-]/);
+                          fName = parts[0] ? parts[0].replace(/^\w/, (c: string) => c.toUpperCase()) : 'there';
+                          if (parts.length > 1 && !lName) {
+                            lName = parts[1].replace(/^\w/, (c: string) => c.toUpperCase());
+                          }
+                        }
+                        return {
+                          id: now + idx,
+                          firstName: fName,
+                          lastName: lName,
+                          email: l.email,
+                          jobTitle: l.jobTitle || 'Verified Lead',
+                          company: l.company || l.domain || l.email.split('@')[1] || '',
+                          location: l.location || '',
+                          website: l.website || l.domain || l.email.split('@')[1] || '',
+                          status: 'verified' as const,
+                          enriched: false
+                        };
+                      });
 
                       setCampaigns((prev) =>
                         prev.map((camp) => {

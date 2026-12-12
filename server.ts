@@ -103,6 +103,17 @@ const memoryWarmupLogs: any[] = [];
 const memoryWarmupTemplates: any[] = [];
 const memoryWarmupPeers: any[] = [];
 const memoryAliases: any[] = [];
+const memoryCampaigns: any[] = [
+  {
+    id: 'camp-1',
+    title: 'University Deans Outreach #1',
+    status: 'Draft',
+    leads: [],
+    steps: [],
+    settings: {},
+    activeTab: 'leads'
+  }
+];
 
 const rawStalwartHost = (process.env.STALWART_HOST || '').trim();
 const isDisallowedInternalHost = !rawStalwartHost || /^(stalwart-mail|localhost|127\.0\.0\.1)$/i.test(rawStalwartHost);
@@ -407,16 +418,12 @@ async function initDatabase() {
         );
 
         CREATE TABLE IF NOT EXISTS campaigns (
-          id SERIAL PRIMARY KEY,
-          name VARCHAR(255) NOT NULL,
+          id VARCHAR(255) PRIMARY KEY,
+          title VARCHAR(255) NOT NULL,
           status VARCHAR(50) DEFAULT 'Draft',
-          subject TEXT NOT NULL,
-          body TEXT NOT NULL,
-          daily_limit INT DEFAULT 30,
-          min_delay INT DEFAULT 3,
-          max_delay INT DEFAULT 7,
-          stop_on_reply BOOLEAN DEFAULT TRUE,
-          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          data TEXT,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         );
 
         CREATE TABLE IF NOT EXISTS campaign_contacts (
@@ -3502,6 +3509,120 @@ async function startServer() {
     } catch (err: any) {
       console.error(`[Mail Send Error]:`, err.message);
       res.status(500).json({ success: false, error: err.message || 'SMTP transmission failed' });
+    }
+  });
+
+  // Campaigns CRUD REST APIs for Multi-Browser Persistence & Sync
+  app.get('/api/campaigns', async (_req, res) => {
+    if (!dbConnected) {
+      return res.json({ success: true, campaigns: memoryCampaigns });
+    }
+    try {
+      const { rows } = await pool.query('SELECT * FROM campaigns ORDER BY created_at DESC');
+      const campaigns = rows.map((r) => {
+        let parsedData = {};
+        try {
+          parsedData = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
+        } catch {
+          parsedData = {};
+        }
+        return {
+          id: r.id,
+          title: r.title,
+          status: r.status,
+          ...(typeof parsedData === 'object' && parsedData !== null ? parsedData : {})
+        };
+      });
+      res.json({ success: true, campaigns: campaigns.length > 0 ? campaigns : memoryCampaigns });
+    } catch (err: any) {
+      console.error('[GET /api/campaigns error]:', err.message);
+      res.json({ success: true, campaigns: memoryCampaigns });
+    }
+  });
+
+  app.post('/api/campaigns', async (req, res) => {
+    try {
+      const camp = req.body || {};
+      const id = camp.id || 'camp-' + Date.now();
+      const title = camp.title || 'Outreach Campaign';
+      const status = camp.status || 'Draft';
+      const payload = JSON.stringify(camp);
+
+      if (!dbConnected) {
+        const idx = memoryCampaigns.findIndex((c) => c.id === id);
+        if (idx >= 0) {
+          memoryCampaigns[idx] = { ...memoryCampaigns[idx], ...camp };
+        } else {
+          memoryCampaigns.unshift({ ...camp, id, title, status });
+        }
+        return res.json({ success: true, campaign: camp });
+      }
+
+      await pool.query(
+        `INSERT INTO campaigns (id, title, status, data, updated_at)
+         VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
+         ON CONFLICT (id) DO UPDATE SET
+           title = EXCLUDED.title,
+           status = EXCLUDED.status,
+           data = EXCLUDED.data,
+           updated_at = CURRENT_TIMESTAMP`,
+        [id, title, status, payload]
+      );
+      res.json({ success: true, campaign: camp });
+    } catch (err: any) {
+      console.error('[POST /api/campaigns error]:', err.message);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.put('/api/campaigns/:id', async (req, res) => {
+    try {
+      const id = req.params.id;
+      const camp = req.body || {};
+      const title = camp.title || 'Outreach Campaign';
+      const status = camp.status || 'Draft';
+      const payload = JSON.stringify({ ...camp, id });
+
+      if (!dbConnected) {
+        const idx = memoryCampaigns.findIndex((c) => c.id === id);
+        if (idx >= 0) {
+          memoryCampaigns[idx] = { ...memoryCampaigns[idx], ...camp, id };
+        } else {
+          memoryCampaigns.unshift({ ...camp, id, title, status });
+        }
+        return res.json({ success: true, campaign: memoryCampaigns.find(c => c.id === id) });
+      }
+
+      await pool.query(
+        `INSERT INTO campaigns (id, title, status, data, updated_at)
+         VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
+         ON CONFLICT (id) DO UPDATE SET
+           title = EXCLUDED.title,
+           status = EXCLUDED.status,
+           data = EXCLUDED.data,
+           updated_at = CURRENT_TIMESTAMP`,
+        [id, title, status, payload]
+      );
+      res.json({ success: true, campaign: camp });
+    } catch (err: any) {
+      console.error('[PUT /api/campaigns/:id error]:', err.message);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/campaigns/:id', async (req, res) => {
+    try {
+      const id = req.params.id;
+      if (!dbConnected) {
+        const idx = memoryCampaigns.findIndex((c) => c.id === id);
+        if (idx >= 0) memoryCampaigns.splice(idx, 1);
+        return res.json({ success: true });
+      }
+      await pool.query('DELETE FROM campaigns WHERE id = $1', [id]);
+      res.json({ success: true });
+    } catch (err: any) {
+      console.error('[DELETE /api/campaigns/:id error]:', err.message);
+      res.status(500).json({ success: false, error: err.message });
     }
   });
 
