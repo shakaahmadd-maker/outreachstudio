@@ -433,7 +433,7 @@ async function initDatabase() {
 
         CREATE TABLE IF NOT EXISTS campaign_leads (
           id SERIAL PRIMARY KEY,
-          campaign_id VARCHAR(255) REFERENCES campaigns(id) ON DELETE CASCADE,
+          campaign_id VARCHAR(255),
           email VARCHAR(320) NOT NULL,
           first_name VARCHAR(255),
           last_name VARCHAR(255),
@@ -446,7 +446,7 @@ async function initDatabase() {
 
         CREATE TABLE IF NOT EXISTS campaign_sends (
           id SERIAL PRIMARY KEY,
-          campaign_id VARCHAR(255) REFERENCES campaigns(id) ON DELETE CASCADE,
+          campaign_id VARCHAR(255),
           lead_email VARCHAR(320) NOT NULL,
           sender_email VARCHAR(255) NOT NULL,
           subject TEXT,
@@ -460,7 +460,7 @@ async function initDatabase() {
 
         CREATE TABLE IF NOT EXISTS campaign_events (
           id SERIAL PRIMARY KEY,
-          campaign_id VARCHAR(255) REFERENCES campaigns(id) ON DELETE CASCADE,
+          campaign_id VARCHAR(255),
           email VARCHAR(320) NOT NULL,
           event_type VARCHAR(50) NOT NULL,
           detail TEXT,
@@ -469,12 +469,33 @@ async function initDatabase() {
 
         CREATE TABLE IF NOT EXISTS campaign_contacts (
           id SERIAL PRIMARY KEY,
-          campaign_id VARCHAR(255) REFERENCES campaigns(id) ON DELETE CASCADE,
-          contact_id INT REFERENCES contacts(id) ON DELETE CASCADE,
+          campaign_id VARCHAR(255),
+          contact_id INT REFERENCES contacts(id) ON DELETE SET NULL,
           status VARCHAR(50) DEFAULT 'pending',
           sent_at TIMESTAMP,
           UNIQUE(campaign_id, contact_id)
         );
+
+        ALTER TABLE campaign_leads ALTER COLUMN campaign_id TYPE VARCHAR(255) USING campaign_id::VARCHAR;
+        ALTER TABLE campaign_sends ALTER COLUMN campaign_id TYPE VARCHAR(255) USING campaign_id::VARCHAR;
+        ALTER TABLE campaign_events ALTER COLUMN campaign_id TYPE VARCHAR(255) USING campaign_id::VARCHAR;
+        ALTER TABLE campaign_contacts ALTER COLUMN campaign_id TYPE VARCHAR(255) USING campaign_id::VARCHAR;
+
+        DO $$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'campaign_leads_campaign_id_fkey') THEN
+            ALTER TABLE campaign_leads ADD CONSTRAINT campaign_leads_campaign_id_fkey FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'campaign_sends_campaign_id_fkey') THEN
+            ALTER TABLE campaign_sends ADD CONSTRAINT campaign_sends_campaign_id_fkey FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'campaign_events_campaign_id_fkey') THEN
+            ALTER TABLE campaign_events ADD CONSTRAINT campaign_events_campaign_id_fkey FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE;
+          END IF;
+          IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'campaign_contacts_campaign_id_fkey') THEN
+            ALTER TABLE campaign_contacts ADD CONSTRAINT campaign_contacts_campaign_id_fkey FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE;
+          END IF;
+        END $$;
 
         CREATE TABLE IF NOT EXISTS sending_inboxes (
           id SERIAL PRIMARY KEY,
