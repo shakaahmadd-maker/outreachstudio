@@ -378,141 +378,212 @@ async function processCampaignQueue(run: CampaignRunState) {
 }
 
 async function initDatabase() {
-  try {
-    const client = await pool.connect();
+  const maxAttempts = isProduction ? 5 : 1;
+  let lastErr: any = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS users (
-          id SERIAL PRIMARY KEY,
-          email VARCHAR(255) UNIQUE NOT NULL,
-          password_hash VARCHAR(255) NOT NULL,
-          role VARCHAR(50) DEFAULT 'tutor',
-          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
+      const client = await pool.connect();
+      try {
+        await client.query(`
+          CREATE TABLE IF NOT EXISTS users (
+            id SERIAL PRIMARY KEY,
+            email VARCHAR(255) UNIQUE NOT NULL,
+            password_hash VARCHAR(255) NOT NULL,
+            role VARCHAR(50) DEFAULT 'tutor',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
 
-        CREATE TABLE IF NOT EXISTS contact_lists (
-          id SERIAL PRIMARY KEY,
-          name VARCHAR(255) NOT NULL,
-          description TEXT,
-          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
+          CREATE TABLE IF NOT EXISTS contact_lists (
+            id SERIAL PRIMARY KEY,
+            name VARCHAR(255) NOT NULL,
+            description TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
 
-        CREATE TABLE IF NOT EXISTS contacts (
-          id SERIAL PRIMARY KEY,
-          list_id INT REFERENCES contact_lists(id) ON DELETE SET NULL,
-          name VARCHAR(255) NOT NULL,
-          email VARCHAR(255) UNIQUE NOT NULL,
-          company VARCHAR(255),
-          custom_data TEXT,
-          status VARCHAR(50) DEFAULT 'valid',
-          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
+          CREATE TABLE IF NOT EXISTS contacts (
+            id SERIAL PRIMARY KEY,
+            list_id INT REFERENCES contact_lists(id) ON DELETE SET NULL,
+            name VARCHAR(255) NOT NULL,
+            email VARCHAR(255) UNIQUE NOT NULL,
+            company VARCHAR(255),
+            custom_data TEXT,
+            status VARCHAR(50) DEFAULT 'valid',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
 
-        CREATE TABLE IF NOT EXISTS campaigns (
-          id VARCHAR(255) PRIMARY KEY,
-          title VARCHAR(255),
-          name VARCHAR(255),
-          subject TEXT,
-          body TEXT,
-          status VARCHAR(50) DEFAULT 'Draft',
-          daily_limit INT DEFAULT 50,
-          data TEXT,
-          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-          updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-        );
+          CREATE TABLE IF NOT EXISTS campaigns (
+            id VARCHAR(255) PRIMARY KEY,
+            title VARCHAR(255),
+            name VARCHAR(255),
+            subject TEXT,
+            body TEXT,
+            status VARCHAR(50) DEFAULT 'Draft',
+            daily_limit INT DEFAULT 50,
+            data TEXT,
+            created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+          );
 
-        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS title VARCHAR(255);
-        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS name VARCHAR(255);
-        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS subject TEXT;
-        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS body TEXT;
-        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS daily_limit INT DEFAULT 50;
-        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS status VARCHAR(50) DEFAULT 'Draft';
-        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS data TEXT;
-        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP;
-        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP;
+          ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS title VARCHAR(255);
+          ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS name VARCHAR(255);
+          ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS subject TEXT;
+          ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS body TEXT;
+          ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS daily_limit INT DEFAULT 50;
+          ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS status VARCHAR(50) DEFAULT 'Draft';
+          ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS data TEXT;
+          ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP;
+          ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP;
 
-        CREATE TABLE IF NOT EXISTS campaign_leads (
-          id SERIAL PRIMARY KEY,
-          campaign_id VARCHAR(255),
-          email VARCHAR(320) NOT NULL,
-          first_name VARCHAR(255),
-          last_name VARCHAR(255),
-          company VARCHAR(255),
-          job_title VARCHAR(255),
-          status VARCHAR(50) DEFAULT 'pending',
-          sent_at TIMESTAMPTZ,
-          UNIQUE(campaign_id, email)
-        );
+          CREATE TABLE IF NOT EXISTS campaign_leads (
+            id SERIAL PRIMARY KEY,
+            campaign_id VARCHAR(255),
+            email VARCHAR(320) NOT NULL,
+            first_name VARCHAR(255),
+            last_name VARCHAR(255),
+            company VARCHAR(255),
+            job_title VARCHAR(255),
+            status VARCHAR(50) DEFAULT 'pending',
+            sent_at TIMESTAMPTZ,
+            UNIQUE(campaign_id, email)
+          );
 
-        CREATE TABLE IF NOT EXISTS campaign_sends (
-          id SERIAL PRIMARY KEY,
-          campaign_id VARCHAR(255),
-          lead_email VARCHAR(320) NOT NULL,
-          sender_email VARCHAR(255) NOT NULL,
-          subject TEXT,
-          body TEXT,
-          status VARCHAR(50) DEFAULT 'sent',
-          message_id VARCHAR(255),
-          smtp_response TEXT,
-          error_message TEXT,
-          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-        );
+          CREATE TABLE IF NOT EXISTS campaign_sends (
+            id SERIAL PRIMARY KEY,
+            campaign_id VARCHAR(255),
+            lead_email VARCHAR(320) NOT NULL,
+            sender_email VARCHAR(255) NOT NULL,
+            subject TEXT,
+            body TEXT,
+            status VARCHAR(50) DEFAULT 'sent',
+            message_id VARCHAR(255),
+            smtp_response TEXT,
+            error_message TEXT,
+            created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+          );
 
-        CREATE TABLE IF NOT EXISTS campaign_events (
-          id SERIAL PRIMARY KEY,
-          campaign_id VARCHAR(255),
-          email VARCHAR(320) NOT NULL,
-          event_type VARCHAR(50) NOT NULL,
-          detail TEXT,
-          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-        );
+          CREATE TABLE IF NOT EXISTS campaign_events (
+            id SERIAL PRIMARY KEY,
+            campaign_id VARCHAR(255),
+            email VARCHAR(320) NOT NULL,
+            event_type VARCHAR(50) NOT NULL,
+            detail TEXT,
+            created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+          );
 
-        CREATE TABLE IF NOT EXISTS campaign_contacts (
-          id SERIAL PRIMARY KEY,
-          campaign_id VARCHAR(255),
-          contact_id INT REFERENCES contacts(id) ON DELETE SET NULL,
-          status VARCHAR(50) DEFAULT 'pending',
-          sent_at TIMESTAMP,
-          UNIQUE(campaign_id, contact_id)
-        );
+          CREATE TABLE IF NOT EXISTS campaign_contacts (
+            id SERIAL PRIMARY KEY,
+            campaign_id VARCHAR(255),
+            contact_id INT REFERENCES contacts(id) ON DELETE SET NULL,
+            status VARCHAR(50) DEFAULT 'pending',
+            sent_at TIMESTAMP,
+            UNIQUE(campaign_id, contact_id)
+          );
 
-        ALTER TABLE campaign_leads ALTER COLUMN campaign_id TYPE VARCHAR(255) USING campaign_id::VARCHAR;
-        ALTER TABLE campaign_sends ALTER COLUMN campaign_id TYPE VARCHAR(255) USING campaign_id::VARCHAR;
-        ALTER TABLE campaign_events ALTER COLUMN campaign_id TYPE VARCHAR(255) USING campaign_id::VARCHAR;
-        ALTER TABLE campaign_contacts ALTER COLUMN campaign_id TYPE VARCHAR(255) USING campaign_id::VARCHAR;
+          CREATE TABLE IF NOT EXISTS sending_inboxes (
+            id SERIAL PRIMARY KEY,
+            sender_name VARCHAR(255) NOT NULL,
+            email VARCHAR(255) UNIQUE NOT NULL,
+            host VARCHAR(255) NOT NULL,
+            port INT NOT NULL,
+            user_name VARCHAR(255) NOT NULL,
+            pass_encrypted TEXT NOT NULL,
+            imap_host VARCHAR(255),
+            imap_port INT DEFAULT 993,
+            daily_limit INT DEFAULT 50,
+            sent_today INT DEFAULT 0,
+            last_reset_date VARCHAR(20),
+            warmup_active BOOLEAN DEFAULT TRUE,
+            created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+          );
 
-        DO $$
-        BEGIN
-          IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'campaign_leads_campaign_id_fkey') THEN
-            ALTER TABLE campaign_leads ADD CONSTRAINT campaign_leads_campaign_id_fkey FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE;
-          END IF;
-          IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'campaign_sends_campaign_id_fkey') THEN
-            ALTER TABLE campaign_sends ADD CONSTRAINT campaign_sends_campaign_id_fkey FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE;
-          END IF;
-          IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'campaign_events_campaign_id_fkey') THEN
-            ALTER TABLE campaign_events ADD CONSTRAINT campaign_events_campaign_id_fkey FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE;
-          END IF;
-          IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'campaign_contacts_campaign_id_fkey') THEN
-            ALTER TABLE campaign_contacts ADD CONSTRAINT campaign_contacts_campaign_id_fkey FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE;
-          END IF;
-        END $$;
+          CREATE TABLE IF NOT EXISTS scheduled_messages (
+            id SERIAL PRIMARY KEY,
+            campaign_id VARCHAR(255),
+            inbox_id INT REFERENCES sending_inboxes(id) ON DELETE SET NULL,
+            recipient_email VARCHAR(255) NOT NULL,
+            subject TEXT NOT NULL,
+            body TEXT NOT NULL,
+            status VARCHAR(50) DEFAULT 'queued',
+            attempts INT DEFAULT 0,
+            max_attempts INT DEFAULT 3,
+            scheduled_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            sent_at TIMESTAMP,
+            error_message TEXT
+          );
 
-        CREATE TABLE IF NOT EXISTS sending_inboxes (
-          id SERIAL PRIMARY KEY,
-          sender_name VARCHAR(255) NOT NULL,
-          email VARCHAR(255) UNIQUE NOT NULL,
-          host VARCHAR(255) NOT NULL,
-          port INT NOT NULL,
-          user_name VARCHAR(255) NOT NULL,
-          pass_encrypted TEXT NOT NULL,
-          imap_host VARCHAR(255),
-          imap_port INT DEFAULT 993,
-          daily_limit INT DEFAULT 50,
-          sent_today INT DEFAULT 0,
-          last_reset_date VARCHAR(20),
-          warmup_active BOOLEAN DEFAULT TRUE,
-          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-        );
+          DO $$
+          DECLARE
+            camp_id_type text;
+            child_col_type text;
+            fk RECORD;
+            child_tbl text;
+            fk_name text;
+          BEGIN
+            -- Relax legacy NOT NULL constraints on campaigns so upserts never fail
+            BEGIN ALTER TABLE campaigns ALTER COLUMN name DROP NOT NULL; EXCEPTION WHEN OTHERS THEN NULL; END;
+            BEGIN ALTER TABLE campaigns ALTER COLUMN title DROP NOT NULL; EXCEPTION WHEN OTHERS THEN NULL; END;
+            BEGIN ALTER TABLE campaigns ALTER COLUMN subject DROP NOT NULL; EXCEPTION WHEN OTHERS THEN NULL; END;
+            BEGIN ALTER TABLE campaigns ALTER COLUMN body DROP NOT NULL; EXCEPTION WHEN OTHERS THEN NULL; END;
+
+            -- Inspect live campaigns.id data_type; safely convert legacy INTEGER/SERIAL to VARCHAR(255) without data loss
+            SELECT data_type INTO camp_id_type
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'campaigns' AND column_name = 'id';
+
+            IF camp_id_type IS NOT NULL AND camp_id_type NOT IN ('character varying', 'text') THEN
+              -- Drop any foreign key constraints referencing campaigns(id) before changing column type
+              FOR fk IN
+                SELECT conrelid::regclass::text AS tbl_name, conname
+                FROM pg_constraint
+                WHERE contype = 'f'
+                  AND confrelid = 'public.campaigns'::regclass
+              LOOP
+                EXECUTE format('ALTER TABLE %s DROP CONSTRAINT IF EXISTS %I', fk.tbl_name, fk.conname);
+              END LOOP;
+
+              ALTER TABLE campaigns ALTER COLUMN id DROP DEFAULT;
+              ALTER TABLE campaigns ALTER COLUMN id TYPE VARCHAR(255) USING id::VARCHAR(255);
+            END IF;
+
+            -- Align every child table campaign_id column to VARCHAR(255)
+            FOREACH child_tbl IN ARRAY ARRAY['campaign_leads', 'campaign_sends', 'campaign_events', 'campaign_contacts', 'scheduled_messages']
+            LOOP
+              SELECT data_type INTO child_col_type
+              FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = child_tbl AND column_name = 'campaign_id';
+
+              IF child_col_type IS NOT NULL AND child_col_type NOT IN ('character varying', 'text') THEN
+                FOR fk IN
+                  SELECT conname
+                  FROM pg_constraint
+                  WHERE contype = 'f'
+                    AND conrelid = format('public.%I', child_tbl)::regclass
+                    AND confrelid = 'public.campaigns'::regclass
+                LOOP
+                  EXECUTE format('ALTER TABLE %I DROP CONSTRAINT IF EXISTS %I', child_tbl, fk.conname);
+                END LOOP;
+
+                EXECUTE format('ALTER TABLE %I ALTER COLUMN campaign_id TYPE VARCHAR(255) USING campaign_id::VARCHAR(255)', child_tbl);
+              END IF;
+
+              -- Safely add foreign key constraint once types match
+              fk_name := child_tbl || '_campaign_id_fkey';
+              IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conname = fk_name AND conrelid = format('public.%I', child_tbl)::regclass
+              ) THEN
+                BEGIN
+                  EXECUTE format(
+                    'ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE',
+                    child_tbl, fk_name
+                  );
+                EXCEPTION WHEN OTHERS THEN
+                  RAISE NOTICE 'Skipped FK % on %: %', fk_name, child_tbl, SQLERRM;
+                END;
+              END IF;
+            END LOOP;
+          END $$;
 
         CREATE TABLE IF NOT EXISTS leads (
           id SERIAL PRIMARY KEY,
@@ -547,21 +618,6 @@ async function initDatabase() {
           date TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
           unread BOOLEAN DEFAULT TRUE,
           created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE TABLE IF NOT EXISTS scheduled_messages (
-          id SERIAL PRIMARY KEY,
-          campaign_id INT REFERENCES campaigns(id) ON DELETE CASCADE,
-          inbox_id INT REFERENCES sending_inboxes(id) ON DELETE SET NULL,
-          recipient_email VARCHAR(255) NOT NULL,
-          subject TEXT NOT NULL,
-          body TEXT NOT NULL,
-          status VARCHAR(50) DEFAULT 'queued',
-          attempts INT DEFAULT 0,
-          max_attempts INT DEFAULT 3,
-          scheduled_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-          sent_at TIMESTAMP,
-          error_message TEXT
         );
 
         CREATE TABLE IF NOT EXISTS email_events (
@@ -683,43 +739,52 @@ async function initDatabase() {
         `, [acc.name, acc.email, STALWART_HOST, STALWART_SMTP_PORT, encPass, STALWART_IMAP_PORT]);
       }
 
-      dbConnected = true;
-      dbLastError = null;
-      await seedWarmupDefaults(client);
-      console.log('PostgreSQL database schema and sending inboxes initialized successfully.');
-    } finally {
-      client.release();
+        dbConnected = true;
+        dbLastError = null;
+        await seedWarmupDefaults(client);
+        console.log('PostgreSQL database schema and sending inboxes initialized successfully.');
+        return;
+      } finally {
+        client.release();
+      }
+    } catch (err: any) {
+      lastErr = err;
+      dbConnected = false;
+      dbLastError = err.message;
+      if (isProduction && attempt < maxAttempts) {
+        console.warn(`[Database] Init attempt ${attempt}/${maxAttempts} failed (${err.message}). Retrying in 2s...`);
+        await new Promise((r) => setTimeout(r, 2000));
+        continue;
+      }
     }
-  } catch (err: any) {
-    dbConnected = false;
-    dbLastError = err.message;
-    if (isProduction) {
-      console.error('CRITICAL: Failed to connect or initialize PostgreSQL database:', err.message);
-      process.exit(1);
-    }
-    console.warn(`[Database] PostgreSQL unavailable in dev/preview (${err.message}). Using in-memory fallback.`);
-    if (memoryInboxes.length === 0) {
-      getDefaultEnvAccounts().forEach((acc, idx) => {
-        const pass = getMailPassword(acc.email);
-        memoryInboxes.push({
-          id: idx + 1,
-          sender_name: acc.name,
-          email: acc.email,
-          host: STALWART_HOST,
-          port: STALWART_SMTP_PORT,
-          user_name: acc.email,
-          user: acc.email,
-          pass_encrypted: pass ? encrypt(pass) : '',
-          imap_host: STALWART_HOST,
-          imap_port: STALWART_IMAP_PORT,
-          daily_limit: 50,
-          sent_today: 0,
-          warmup_active: true
-        });
-      });
-    }
-    seedWarmupMemoryDefaults();
   }
+
+  if (isProduction) {
+    console.error('CRITICAL: Failed to connect or initialize PostgreSQL database:', lastErr?.message, lastErr?.detail || '');
+    process.exit(1);
+  }
+  console.warn(`[Database] PostgreSQL unavailable in dev/preview (${lastErr?.message}). Using in-memory fallback.`);
+  if (memoryInboxes.length === 0) {
+    getDefaultEnvAccounts().forEach((acc, idx) => {
+      const pass = getMailPassword(acc.email);
+      memoryInboxes.push({
+        id: idx + 1,
+        sender_name: acc.name,
+        email: acc.email,
+        host: STALWART_HOST,
+        port: STALWART_SMTP_PORT,
+        user_name: acc.email,
+        user: acc.email,
+        pass_encrypted: pass ? encrypt(pass) : '',
+        imap_host: STALWART_HOST,
+        imap_port: STALWART_IMAP_PORT,
+        daily_limit: 50,
+        sent_today: 0,
+        warmup_active: true
+      });
+    });
+  }
+  seedWarmupMemoryDefaults();
 }
 
 async function getConfiguredAliases(): Promise<Array<{ id: number; alias_email: string; target_account_email: string; display_name?: string }>> {
@@ -3644,28 +3709,32 @@ async function startServer() {
   });
 
   app.post('/api/campaigns', async (req, res) => {
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      const camp = req.body || {};
-      const id = camp.id || 'camp-' + Date.now();
-      const title = camp.title || camp.name || 'Untitled Campaign';
-      const status = camp.status || 'Draft';
-      const subject = camp.subject || '';
-      const body = camp.body || '';
-      const dailyLimit = Number(camp.dailyLimit || camp.daily_limit || 50);
-      const payload = JSON.stringify(camp);
+    const camp = req.body || {};
+    const id = camp.id || 'camp-' + Date.now();
+    const title = camp.title || camp.name || 'Untitled Campaign';
+    const status = camp.status || 'Draft';
+    const subject = camp.subject || '';
+    const body = camp.body || '';
+    const dailyLimit = Number(camp.dailyLimit || camp.daily_limit || 50);
+    const payload = JSON.stringify({ ...camp, id, title, status });
 
-      if (!dbConnected) {
-        const idx = memoryCampaigns.findIndex((c) => c.id === id);
-        if (idx >= 0) {
-          memoryCampaigns[idx] = { ...memoryCampaigns[idx], ...camp };
-        } else {
-          memoryCampaigns.unshift({ ...camp, id, title, status });
-        }
-        await client.query('ROLLBACK');
-        return res.json({ success: true, campaign: camp });
+    if (!dbConnected) {
+      if (isProduction) {
+        return res.status(503).json({ success: false, error: 'PostgreSQL database is unavailable. Campaign was not saved.' });
       }
+      const idx = memoryCampaigns.findIndex((c) => c.id === id);
+      if (idx >= 0) {
+        memoryCampaigns[idx] = { ...memoryCampaigns[idx], ...camp, id, title, status };
+      } else {
+        memoryCampaigns.unshift({ ...camp, id, title, status });
+      }
+      return res.json({ success: true, campaign: { ...camp, id, title, status } });
+    }
+
+    let client: any = null;
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
 
       await client.query(
         `INSERT INTO campaigns (id, title, name, status, subject, body, daily_limit, data, updated_at)
@@ -3702,37 +3771,43 @@ async function startServer() {
       await client.query('COMMIT');
       res.json({ success: true, campaign: { ...camp, id, title, status } });
     } catch (err: any) {
-      await client.query('ROLLBACK');
+      if (client) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
       console.error('[POST /api/campaigns error]:', err.message);
       res.status(500).json({ success: false, error: err.message || 'Database save failed' });
     } finally {
-      client.release();
+      if (client) client.release();
     }
   });
 
   app.put('/api/campaigns/:id', async (req, res) => {
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      const id = req.params.id;
-      const camp = req.body || {};
-      const title = camp.title || camp.name || 'Untitled Campaign';
-      const status = camp.status || 'Draft';
-      const subject = camp.subject || '';
-      const body = camp.body || '';
-      const dailyLimit = Number(camp.dailyLimit || camp.daily_limit || 50);
-      const payload = JSON.stringify({ ...camp, id });
+    const id = req.params.id;
+    const camp = req.body || {};
+    const title = camp.title || camp.name || 'Untitled Campaign';
+    const status = camp.status || 'Draft';
+    const subject = camp.subject || '';
+    const body = camp.body || '';
+    const dailyLimit = Number(camp.dailyLimit || camp.daily_limit || 50);
+    const payload = JSON.stringify({ ...camp, id, title, status });
 
-      if (!dbConnected) {
-        const idx = memoryCampaigns.findIndex((c) => c.id === id);
-        if (idx >= 0) {
-          memoryCampaigns[idx] = { ...memoryCampaigns[idx], ...camp, id };
-        } else {
-          memoryCampaigns.unshift({ ...camp, id, title, status });
-        }
-        await client.query('ROLLBACK');
-        return res.json({ success: true, campaign: memoryCampaigns.find(c => c.id === id) });
+    if (!dbConnected) {
+      if (isProduction) {
+        return res.status(503).json({ success: false, error: 'PostgreSQL database is unavailable. Campaign was not updated.' });
       }
+      const idx = memoryCampaigns.findIndex((c) => c.id === id);
+      if (idx >= 0) {
+        memoryCampaigns[idx] = { ...memoryCampaigns[idx], ...camp, id, title, status };
+      } else {
+        memoryCampaigns.unshift({ ...camp, id, title, status });
+      }
+      return res.json({ success: true, campaign: memoryCampaigns.find(c => c.id === id) });
+    }
+
+    let client: any = null;
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
 
       await client.query(
         `INSERT INTO campaigns (id, title, name, status, subject, body, daily_limit, data, updated_at)
@@ -3769,11 +3844,13 @@ async function startServer() {
       await client.query('COMMIT');
       res.json({ success: true, campaign: { ...camp, id, title, status } });
     } catch (err: any) {
-      await client.query('ROLLBACK');
+      if (client) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
       console.error('[PUT /api/campaigns/:id error]:', err.message);
       res.status(500).json({ success: false, error: err.message || 'Database update failed' });
     } finally {
-      client.release();
+      if (client) client.release();
     }
   });
 

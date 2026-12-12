@@ -336,87 +336,86 @@ export default function App() {
   const [previewContent, setPreviewContent] = useState({ subject: '', body: '', recipientName: '', recipientEmail: '' });
   const [stepPreviewDevice, setStepPreviewDevice] = useState<'desktop' | 'mobile'>('desktop');
 
-  // Multi-campaign state (persisted in localStorage)
-  const [campaigns, setCampaigns] = useState<any[]>(() => {
-    try {
-      const saved = localStorage.getItem('outreach_studio_campaigns_v1');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch {
-      // ignore storage errors
-    }
-    return [
-      {
-        id: 'camp-1',
-        title: 'University Deans Outreach #1',
-        status: 'Draft',
-        leads: INITIAL_LEADS,
-        steps: INITIAL_STEPS,
-        settings: DEFAULT_CAMPAIGN_SETTINGS,
-        activeTab: 'leads'
-      },
-      {
-        id: 'camp-2',
-        title: 'Student Support Follow-ups #2',
-        status: 'Draft',
-        leads: [INITIAL_LEADS[0]],
-        steps: INITIAL_STEPS,
-        settings: DEFAULT_CAMPAIGN_SETTINGS,
-        activeTab: 'leads'
-      }
-    ];
-  });
+  // Multi-campaign state (loaded from PostgreSQL via /api/campaigns)
+  const [campaigns, setCampaigns] = useState<any[]>([]);
+  const [campaignsHydrated, setCampaignsHydrated] = useState(false);
   const [activeCampaignId, setActiveCampaignId] = useState<string | null>(null);
 
+  const persistCampaignToBackend = async (camp: any, method: 'POST' | 'PUT' = 'PUT') => {
+    const url = method === 'POST' ? '/api/campaigns' : `/api/campaigns/${encodeURIComponent(camp.id)}`;
+    const res = await fetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(camp)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.success === false) {
+      throw new Error(data.error || `Failed to save campaign (HTTP ${res.status})`);
+    }
+    return data.campaign || camp;
+  };
+
   useEffect(() => {
+    let cancelled = false;
     fetch('/api/campaigns')
-      .then(res => res.json())
-      .then(data => {
-        if (data.success && Array.isArray(data.campaigns)) {
-          setCampaigns(prev => {
-            const map = new Map<string, any>();
-            prev.forEach(c => map.set(c.id, c)); // local takes precedence
-            data.campaigns.forEach((c: any) => {
-              if (!map.has(c.id)) {
-                map.set(c.id, c);
-              }
-            });
-            return Array.from(map.values());
-          });
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+          throw new Error(data.error || 'Failed to load campaigns from database');
         }
+        return Array.isArray(data.campaigns) ? data.campaigns : [];
       })
-      .catch(() => {});
+      .then((dbCampaigns) => {
+        if (cancelled) return;
+        if (dbCampaigns.length > 0) {
+          setCampaigns(dbCampaigns);
+        } else {
+          const starter = {
+            id: 'camp-1',
+            title: 'University Deans Outreach #1',
+            status: 'Draft',
+            leads: INITIAL_LEADS,
+            steps: INITIAL_STEPS,
+            settings: DEFAULT_CAMPAIGN_SETTINGS,
+            activeTab: 'leads'
+          };
+          setCampaigns([starter]);
+          persistCampaignToBackend(starter, 'POST').catch(() => {});
+        }
+        setCampaignsHydrated(true);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        triggerToast(err?.message || 'Unable to load campaigns from server', 'error');
+        setCampaignsHydrated(true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
-    try {
-      localStorage.setItem('outreach_studio_campaigns_v1', JSON.stringify(campaigns));
-    } catch {
-      // ignore storage quota errors
-    }
-    campaigns.forEach(camp => {
-      fetch(`/api/campaigns/${encodeURIComponent(camp.id)}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(camp)
-      }).catch(() => {});
-    });
-  }, [campaigns]);
-
-  useEffect(() => {
-    if (activeCampaignId) {
-      setCampaigns(prev => prev.map(c => c.id === activeCampaignId ? {
-        ...c,
-        title: campaignTitle,
-        status: campaignStatus,
-        leads,
-        steps,
-        settings: campaignSettings
-      } : c));
-    }
-  }, [campaignTitle, campaignStatus, leads, steps, campaignSettings]);
+    if (!campaignsHydrated || !activeCampaignId) return;
+    const updatedCamp = {
+      id: activeCampaignId,
+      title: campaignTitle,
+      status: campaignStatus,
+      leads,
+      steps,
+      settings: campaignSettings
+    };
+    setCampaigns(prev => prev.map(c => c.id === activeCampaignId ? { ...c, ...updatedCamp } : c));
+    const timer = setTimeout(() => {
+      setSaveState('Saving...');
+      persistCampaignToBackend(updatedCamp, 'PUT')
+        .then(() => setSaveState('Saved to PostgreSQL'))
+        .catch((err) => {
+          setSaveState('Save failed');
+          triggerToast(err?.message || 'Failed to save campaign changes to database', 'error');
+        });
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [campaignsHydrated, activeCampaignId, campaignTitle, campaignStatus, leads, steps, campaignSettings]);
 
   // Analytics State
   const [dateRange, setDateRange] = useState('Last 4 weeks');
@@ -1952,7 +1951,7 @@ export default function App() {
                   <p className="text-xs text-slate-500 mt-0.5">Create multiple outreach campaigns, configure sending schedules, and launch sequences.</p>
                 </div>
                 <button
-                  onClick={() => {
+                  onClick={async () => {
                     const newCampId = 'camp-' + Date.now();
                     const newCamp = {
                       id: newCampId,
@@ -1963,15 +1962,20 @@ export default function App() {
                       settings: DEFAULT_CAMPAIGN_SETTINGS,
                       activeTab: 'leads'
                     };
-                    setCampaigns([...campaigns, newCamp]);
-                    setActiveCampaignId(newCampId);
-                    setCampaignTitle(newCamp.title);
-                    setCampaignStatus(newCamp.status);
-                    setLeads(newCamp.leads);
-                    setSteps(newCamp.steps);
-                    setCampaignSettings(newCamp.settings);
-                    setActiveTab('leads');
-                    triggerToast('New campaign created successfully!', 'success');
+                    try {
+                      const saved = await persistCampaignToBackend(newCamp, 'POST');
+                      setCampaigns(prev => [saved, ...prev]);
+                      setActiveCampaignId(saved.id);
+                      setCampaignTitle(saved.title);
+                      setCampaignStatus(saved.status);
+                      setLeads(saved.leads || INITIAL_LEADS);
+                      setSteps(saved.steps || INITIAL_STEPS);
+                      setCampaignSettings(saved.settings || DEFAULT_CAMPAIGN_SETTINGS);
+                      setActiveTab('leads');
+                      triggerToast('Campaign saved to PostgreSQL!', 'success');
+                    } catch (err: any) {
+                      triggerToast(err?.message || 'Failed to save new campaign to database', 'error');
+                    }
                   }}
                   className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-2 cursor-pointer shadow-sm"
                 >
@@ -2011,16 +2015,22 @@ export default function App() {
                       </div>
                       <div className="flex items-center gap-1">
                         <button
-                          onClick={(e) => {
+                          onClick={async (e) => {
                             e.stopPropagation();
                             const newName = prompt('Enter new campaign name:', camp.title);
                             if (!newName || !newName.trim()) return;
                             const trimmed = newName.trim();
-                            setCampaigns(campaigns.map(c => c.id === camp.id ? { ...c, title: trimmed } : c));
-                            if (activeCampaignId === camp.id) {
-                              setCampaignTitle(trimmed);
+                            const updated = { ...camp, title: trimmed };
+                            try {
+                              await persistCampaignToBackend(updated, 'PUT');
+                              setCampaigns(prev => prev.map(c => c.id === camp.id ? updated : c));
+                              if (activeCampaignId === camp.id) {
+                                setCampaignTitle(trimmed);
+                              }
+                              triggerToast('Campaign renamed and saved!', 'success');
+                            } catch (err: any) {
+                              triggerToast(err?.message || 'Failed to rename campaign in database', 'error');
                             }
-                            triggerToast('Campaign renamed successfully', 'success');
                           }}
                           className="text-slate-400 hover:text-blue-600 p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer"
                           title="Rename campaign"
@@ -2028,14 +2038,23 @@ export default function App() {
                           <Settings className="w-3.5 h-3.5" />
                         </button>
                         <button
-                          onClick={(e) => {
+                          onClick={async (e) => {
                             e.stopPropagation();
                             if (campaigns.length <= 1) {
                               triggerToast('You must keep at least one campaign', 'warning');
                               return;
                             }
-                            setCampaigns(campaigns.filter(c => c.id !== camp.id));
-                            triggerToast('Campaign deleted', 'info');
+                            try {
+                              const res = await fetch(`/api/campaigns/${encodeURIComponent(camp.id)}`, { method: 'DELETE' });
+                              const data = await res.json().catch(() => ({}));
+                              if (!res.ok || data.success === false) {
+                                throw new Error(data.error || 'Failed to delete campaign');
+                              }
+                              setCampaigns(prev => prev.filter(c => c.id !== camp.id));
+                              triggerToast('Campaign deleted from database', 'info');
+                            } catch (err: any) {
+                              triggerToast(err?.message || 'Failed to delete campaign from database', 'error');
+                            }
                           }}
                           className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50 cursor-pointer"
                           title="Delete campaign"
@@ -4505,7 +4524,7 @@ export default function App() {
                 <div className="flex justify-end gap-2.5 pt-2">
                   <button onClick={() => setShowEnrollModal(false)} className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100">Cancel</button>
                   <button
-                    onClick={() => {
+                    onClick={async () => {
                       if (selectedCampaignIdsForEnroll.length === 0) {
                         triggerToast('Select at least one campaign', 'warning');
                         return;
@@ -4545,26 +4564,36 @@ export default function App() {
                         };
                       });
 
-                      setCampaigns((prev) =>
-                        prev.map((camp) => {
-                          if (!selectedCampaignIdsForEnroll.includes(camp.id)) return camp;
-                          const existing = new Set((camp.leads || []).map((x: any) => String(x.email).toLowerCase()));
-                          const toAdd = formattedLeads.filter((fl) => !existing.has(fl.email.toLowerCase()));
-                          return { ...camp, leads: [...toAdd, ...(camp.leads || [])] };
-                        })
-                      );
+                      const updatedCampaigns = campaigns.map((camp) => {
+                        if (!selectedCampaignIdsForEnroll.includes(camp.id)) return camp;
+                        const existing = new Set((camp.leads || []).map((x: any) => String(x.email).toLowerCase()));
+                        const toAdd = formattedLeads.filter((fl) => !existing.has(fl.email.toLowerCase()));
+                        return { ...camp, leads: [...toAdd, ...(camp.leads || [])] };
+                      });
 
-                      if (activeCampaignId && selectedCampaignIdsForEnroll.includes(activeCampaignId)) {
-                        setLeads((prev) => {
-                          const existing = new Set(prev.map((x) => x.email.toLowerCase()));
-                          const toAdd = formattedLeads.filter((fl) => !existing.has(fl.email.toLowerCase()));
-                          return [...toAdd, ...prev];
-                        });
+                      try {
+                        await Promise.all(
+                          updatedCampaigns
+                            .filter((camp) => selectedCampaignIdsForEnroll.includes(camp.id))
+                            .map((camp) => persistCampaignToBackend(camp, 'PUT'))
+                        );
+
+                        setCampaigns(updatedCampaigns);
+
+                        if (activeCampaignId && selectedCampaignIdsForEnroll.includes(activeCampaignId)) {
+                          setLeads((prev) => {
+                            const existing = new Set(prev.map((x) => x.email.toLowerCase()));
+                            const toAdd = formattedLeads.filter((fl) => !existing.has(fl.email.toLowerCase()));
+                            return [...toAdd, ...prev];
+                          });
+                        }
+
+                        setShowEnrollModal(false);
+                        triggerToast(`Successfully enrolled and saved ${eligible.length} verified leads into ${selectedCampaignIdsForEnroll.length} campaign(s)!`, 'success');
+                        setSelectedCampaignIdsForEnroll([]);
+                      } catch (err: any) {
+                        triggerToast(err?.message || 'Failed to save enrolled leads to database', 'error');
                       }
-
-                      setShowEnrollModal(false);
-                      triggerToast(`Successfully enrolled ${eligible.length} verified leads into ${selectedCampaignIdsForEnroll.length} campaign(s)!`, 'success');
-                      setSelectedCampaignIdsForEnroll([]);
                     }}
                     className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs cursor-pointer"
                   >
