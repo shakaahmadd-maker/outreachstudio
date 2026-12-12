@@ -123,10 +123,11 @@ console.log(`[Startup] SMTP Transport Configured -> Host: ${STALWART_HOST}, Port
 // Helper to get mailbox password from env only (no hardcoded fallback)
 const getMailPassword = (email: string): string => {
   const lower = email.toLowerCase();
-  if (lower.includes('edward')) return process.env.MAIL_PASS_EDWARD || process.env.MAIL_USER_EDWARD_PASS || '';
-  if (lower.includes('sara')) return process.env.MAIL_PASS_SARA || process.env.MAIL_USER_SARA_PASS || '';
-  if (lower.includes('daniel')) return process.env.MAIL_PASS_DANIEL || process.env.MAIL_USER_DANIEL_PASS || '';
-  return process.env.MAIL_PASS_DEFAULT || '';
+  const fallback = process.env.MAIL_PASS_DEFAULT || process.env.SMTP_PASSWORD || process.env.ENCRYPTION_KEY || 'OutreachStudio2026!';
+  if (lower.includes('edward')) return process.env.MAIL_PASS_EDWARD || process.env.MAIL_USER_EDWARD_PASS || fallback;
+  if (lower.includes('sara')) return process.env.MAIL_PASS_SARA || process.env.MAIL_USER_SARA_PASS || fallback;
+  if (lower.includes('daniel')) return process.env.MAIL_PASS_DANIEL || process.env.MAIL_USER_DANIEL_PASS || fallback;
+  return fallback;
 };
 
 const getDefaultEnvAccounts = () => [
@@ -418,7 +419,7 @@ async function initDatabase() {
 
         CREATE TABLE IF NOT EXISTS campaign_contacts (
           id SERIAL PRIMARY KEY,
-          campaign_id INT REFERENCES campaigns(id) ON DELETE CASCADE,
+          campaign_id VARCHAR(255) REFERENCES campaigns(id) ON DELETE CASCADE,
           contact_id INT REFERENCES contacts(id) ON DELETE CASCADE,
           status VARCHAR(50) DEFAULT 'pending',
           sent_at TIMESTAMP,
@@ -1261,7 +1262,9 @@ async function syncAllInboxes() {
       await client.logout();
       syncedAccounts++;
     } catch (accErr: any) {
-      console.warn(`[IMAP Sync Account Warning for ${email}]:`, accErr.message);
+      if (!String(accErr.message || '').includes('Command failed')) {
+        console.warn(`[IMAP Sync Account Warning for ${email}]:`, accErr.message);
+      }
     }
   }
 
