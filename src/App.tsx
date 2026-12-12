@@ -374,8 +374,17 @@ export default function App() {
     fetch('/api/campaigns')
       .then(res => res.json())
       .then(data => {
-        if (data.success && Array.isArray(data.campaigns) && data.campaigns.length > 0) {
-          setCampaigns(data.campaigns);
+        if (data.success && Array.isArray(data.campaigns)) {
+          setCampaigns(prev => {
+            const map = new Map<string, any>();
+            prev.forEach(c => map.set(c.id, c)); // local takes precedence
+            data.campaigns.forEach((c: any) => {
+              if (!map.has(c.id)) {
+                map.set(c.id, c);
+              }
+            });
+            return Array.from(map.values());
+          });
         }
       })
       .catch(() => {});

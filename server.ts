@@ -103,17 +103,7 @@ const memoryWarmupLogs: any[] = [];
 const memoryWarmupTemplates: any[] = [];
 const memoryWarmupPeers: any[] = [];
 const memoryAliases: any[] = [];
-const memoryCampaigns: any[] = [
-  {
-    id: 'camp-1',
-    title: 'University Deans Outreach #1',
-    status: 'Draft',
-    leads: [],
-    steps: [],
-    settings: {},
-    activeTab: 'leads'
-  }
-];
+const memoryCampaigns: any[] = [];
 
 const rawStalwartHost = (process.env.STALWART_HOST || '').trim();
 const isDisallowedInternalHost = !rawStalwartHost || /^(stalwart-mail|localhost|127\.0\.0\.1)$/i.test(rawStalwartHost);
@@ -3514,30 +3504,32 @@ async function startServer() {
 
   // Campaigns CRUD REST APIs for Multi-Browser Persistence & Sync
   app.get('/api/campaigns', async (_req, res) => {
-    if (!dbConnected) {
-      return res.json({ success: true, campaigns: memoryCampaigns });
+    let dbCamps: any[] = [];
+    if (dbConnected) {
+      try {
+        const { rows } = await pool.query('SELECT * FROM campaigns ORDER BY created_at DESC');
+        dbCamps = rows.map((r) => {
+          let parsedData = {};
+          try {
+            parsedData = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
+          } catch {
+            parsedData = {};
+          }
+          return {
+            id: r.id,
+            title: r.title,
+            status: r.status,
+            ...(typeof parsedData === 'object' && parsedData !== null ? parsedData : {})
+          };
+        });
+      } catch (err: any) {
+        console.error('[GET /api/campaigns error]:', err.message);
+      }
     }
-    try {
-      const { rows } = await pool.query('SELECT * FROM campaigns ORDER BY created_at DESC');
-      const campaigns = rows.map((r) => {
-        let parsedData = {};
-        try {
-          parsedData = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
-        } catch {
-          parsedData = {};
-        }
-        return {
-          id: r.id,
-          title: r.title,
-          status: r.status,
-          ...(typeof parsedData === 'object' && parsedData !== null ? parsedData : {})
-        };
-      });
-      res.json({ success: true, campaigns: campaigns.length > 0 ? campaigns : memoryCampaigns });
-    } catch (err: any) {
-      console.error('[GET /api/campaigns error]:', err.message);
-      res.json({ success: true, campaigns: memoryCampaigns });
-    }
+    const combinedMap = new Map<string, any>();
+    memoryCampaigns.forEach(c => combinedMap.set(c.id, c));
+    dbCamps.forEach(c => combinedMap.set(c.id, c));
+    res.json({ success: true, campaigns: Array.from(combinedMap.values()) });
   });
 
   app.post('/api/campaigns', async (req, res) => {
