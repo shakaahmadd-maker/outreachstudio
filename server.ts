@@ -410,11 +410,61 @@ async function initDatabase() {
 
         CREATE TABLE IF NOT EXISTS campaigns (
           id VARCHAR(255) PRIMARY KEY,
-          title VARCHAR(255) NOT NULL,
+          title VARCHAR(255),
+          name VARCHAR(255),
+          subject TEXT,
+          body TEXT,
           status VARCHAR(50) DEFAULT 'Draft',
+          daily_limit INT DEFAULT 50,
           data TEXT,
           created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        );
+
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS title VARCHAR(255);
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS name VARCHAR(255);
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS subject TEXT;
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS body TEXT;
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS daily_limit INT DEFAULT 50;
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS status VARCHAR(50) DEFAULT 'Draft';
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS data TEXT;
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP;
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP;
+
+        CREATE TABLE IF NOT EXISTS campaign_leads (
+          id SERIAL PRIMARY KEY,
+          campaign_id VARCHAR(255) REFERENCES campaigns(id) ON DELETE CASCADE,
+          email VARCHAR(320) NOT NULL,
+          first_name VARCHAR(255),
+          last_name VARCHAR(255),
+          company VARCHAR(255),
+          job_title VARCHAR(255),
+          status VARCHAR(50) DEFAULT 'pending',
+          sent_at TIMESTAMPTZ,
+          UNIQUE(campaign_id, email)
+        );
+
+        CREATE TABLE IF NOT EXISTS campaign_sends (
+          id SERIAL PRIMARY KEY,
+          campaign_id VARCHAR(255) REFERENCES campaigns(id) ON DELETE CASCADE,
+          lead_email VARCHAR(320) NOT NULL,
+          sender_email VARCHAR(255) NOT NULL,
+          subject TEXT,
+          body TEXT,
+          status VARCHAR(50) DEFAULT 'sent',
+          message_id VARCHAR(255),
+          smtp_response TEXT,
+          error_message TEXT,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS campaign_events (
+          id SERIAL PRIMARY KEY,
+          campaign_id VARCHAR(255) REFERENCES campaigns(id) ON DELETE CASCADE,
+          email VARCHAR(320) NOT NULL,
+          event_type VARCHAR(50) NOT NULL,
+          detail TEXT,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         );
 
         CREATE TABLE IF NOT EXISTS campaign_contacts (
@@ -3505,12 +3555,12 @@ async function startServer() {
     }
   });
 
-  // Campaigns CRUD REST APIs for Multi-Browser Persistence & Sync
+  // Campaigns CRUD REST APIs with schema resilience and transaction support
   app.get('/api/campaigns', async (_req, res) => {
     let dbCamps: any[] = [];
     if (dbConnected) {
       try {
-        const { rows } = await pool.query('SELECT * FROM campaigns ORDER BY created_at DESC');
+        const { rows } = await pool.query('SELECT id, COALESCE(title, name, \'Untitled Campaign\') as title, status, subject, body, daily_limit, data, created_at, updated_at FROM campaigns ORDER BY created_at DESC');
         dbCamps = rows.map((r) => {
           let parsedData = {};
           try {
@@ -3521,7 +3571,11 @@ async function startServer() {
           return {
             id: r.id,
             title: r.title,
-            status: r.status,
+            name: r.title,
+            status: r.status || 'Draft',
+            subject: r.subject || '',
+            body: r.body || '',
+            dailyLimit: r.daily_limit || 50,
             ...(typeof parsedData === 'object' && parsedData !== null ? parsedData : {})
           };
         });
@@ -3535,12 +3589,50 @@ async function startServer() {
     res.json({ success: true, campaigns: Array.from(combinedMap.values()) });
   });
 
-  app.post('/api/campaigns', async (req, res) => {
+  app.get('/api/campaigns/:id', async (req, res) => {
     try {
+      const id = req.params.id;
+      if (!dbConnected) {
+        const found = memoryCampaigns.find(c => c.id === id);
+        if (!found) return res.status(404).json({ success: false, error: 'Campaign not found' });
+        return res.json({ success: true, campaign: found });
+      }
+      const { rows } = await pool.query('SELECT id, COALESCE(title, name, \'Untitled Campaign\') as title, status, subject, body, daily_limit, data, created_at, updated_at FROM campaigns WHERE id = $1', [id]);
+      if (rows.length === 0) {
+        return res.status(404).json({ success: false, error: 'Campaign not found' });
+      }
+      const r = rows[0];
+      let parsedData = {};
+      try {
+        parsedData = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
+      } catch {}
+      const campaign = {
+        id: r.id,
+        title: r.title,
+        name: r.title,
+        status: r.status || 'Draft',
+        subject: r.subject || '',
+        body: r.body || '',
+        dailyLimit: r.daily_limit || 50,
+        ...(typeof parsedData === 'object' && parsedData !== null ? parsedData : {})
+      };
+      res.json({ success: true, campaign });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/campaigns', async (req, res) => {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
       const camp = req.body || {};
       const id = camp.id || 'camp-' + Date.now();
-      const title = camp.title || 'Outreach Campaign';
+      const title = camp.title || camp.name || 'Untitled Campaign';
       const status = camp.status || 'Draft';
+      const subject = camp.subject || '';
+      const body = camp.body || '';
+      const dailyLimit = Number(camp.dailyLimit || camp.daily_limit || 50);
       const payload = JSON.stringify(camp);
 
       if (!dbConnected) {
@@ -3550,32 +3642,64 @@ async function startServer() {
         } else {
           memoryCampaigns.unshift({ ...camp, id, title, status });
         }
+        await client.query('ROLLBACK');
         return res.json({ success: true, campaign: camp });
       }
 
-      await pool.query(
-        `INSERT INTO campaigns (id, title, status, data, updated_at)
-         VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
+      await client.query(
+        `INSERT INTO campaigns (id, title, name, status, subject, body, daily_limit, data, updated_at)
+         VALUES ($1, $2, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
          ON CONFLICT (id) DO UPDATE SET
            title = EXCLUDED.title,
+           name = EXCLUDED.name,
            status = EXCLUDED.status,
+           subject = EXCLUDED.subject,
+           body = EXCLUDED.body,
+           daily_limit = EXCLUDED.daily_limit,
            data = EXCLUDED.data,
            updated_at = CURRENT_TIMESTAMP`,
-        [id, title, status, payload]
+        [id, title, status, subject, body, dailyLimit, payload]
       );
-      res.json({ success: true, campaign: camp });
+
+      if (Array.isArray(camp.leads)) {
+        for (const lead of camp.leads) {
+          if (lead && lead.email) {
+            await client.query(
+              `INSERT INTO campaign_leads (campaign_id, email, first_name, last_name, company, job_title, status)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)
+               ON CONFLICT (campaign_id, email) DO UPDATE SET
+                 first_name = EXCLUDED.first_name,
+                 last_name = EXCLUDED.last_name,
+                 company = EXCLUDED.company,
+                 job_title = EXCLUDED.job_title`,
+              [id, lead.email.trim(), lead.firstName || lead.first_name || '', lead.lastName || lead.last_name || '', lead.company || '', lead.jobTitle || lead.job_title || '', lead.status || 'pending']
+            );
+          }
+        }
+      }
+
+      await client.query('COMMIT');
+      res.json({ success: true, campaign: { ...camp, id, title, status } });
     } catch (err: any) {
+      await client.query('ROLLBACK');
       console.error('[POST /api/campaigns error]:', err.message);
-      res.status(500).json({ success: false, error: err.message });
+      res.status(500).json({ success: false, error: err.message || 'Database save failed' });
+    } finally {
+      client.release();
     }
   });
 
   app.put('/api/campaigns/:id', async (req, res) => {
+    const client = await pool.connect();
     try {
+      await client.query('BEGIN');
       const id = req.params.id;
       const camp = req.body || {};
-      const title = camp.title || 'Outreach Campaign';
+      const title = camp.title || camp.name || 'Untitled Campaign';
       const status = camp.status || 'Draft';
+      const subject = camp.subject || '';
+      const body = camp.body || '';
+      const dailyLimit = Number(camp.dailyLimit || camp.daily_limit || 50);
       const payload = JSON.stringify({ ...camp, id });
 
       if (!dbConnected) {
@@ -3585,23 +3709,50 @@ async function startServer() {
         } else {
           memoryCampaigns.unshift({ ...camp, id, title, status });
         }
+        await client.query('ROLLBACK');
         return res.json({ success: true, campaign: memoryCampaigns.find(c => c.id === id) });
       }
 
-      await pool.query(
-        `INSERT INTO campaigns (id, title, status, data, updated_at)
-         VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
+      await client.query(
+        `INSERT INTO campaigns (id, title, name, status, subject, body, daily_limit, data, updated_at)
+         VALUES ($1, $2, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
          ON CONFLICT (id) DO UPDATE SET
            title = EXCLUDED.title,
+           name = EXCLUDED.name,
            status = EXCLUDED.status,
+           subject = EXCLUDED.subject,
+           body = EXCLUDED.body,
+           daily_limit = EXCLUDED.daily_limit,
            data = EXCLUDED.data,
            updated_at = CURRENT_TIMESTAMP`,
-        [id, title, status, payload]
+        [id, title, status, subject, body, dailyLimit, payload]
       );
-      res.json({ success: true, campaign: camp });
+
+      if (Array.isArray(camp.leads)) {
+        for (const lead of camp.leads) {
+          if (lead && lead.email) {
+            await client.query(
+              `INSERT INTO campaign_leads (campaign_id, email, first_name, last_name, company, job_title, status)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)
+               ON CONFLICT (campaign_id, email) DO UPDATE SET
+                 first_name = EXCLUDED.first_name,
+                 last_name = EXCLUDED.last_name,
+                 company = EXCLUDED.company,
+                 job_title = EXCLUDED.job_title`,
+              [id, lead.email.trim(), lead.firstName || lead.first_name || '', lead.lastName || lead.last_name || '', lead.company || '', lead.jobTitle || lead.job_title || '', lead.status || 'pending']
+            );
+          }
+        }
+      }
+
+      await client.query('COMMIT');
+      res.json({ success: true, campaign: { ...camp, id, title, status } });
     } catch (err: any) {
+      await client.query('ROLLBACK');
       console.error('[PUT /api/campaigns/:id error]:', err.message);
-      res.status(500).json({ success: false, error: err.message });
+      res.status(500).json({ success: false, error: err.message || 'Database update failed' });
+    } finally {
+      client.release();
     }
   });
 
