@@ -121,10 +121,10 @@ if (smtpPortOverriddenFrom465) {
 }
 console.log(`[Startup] SMTP Transport Configured -> Host: ${STALWART_HOST}, Port: ${STALWART_SMTP_PORT}, Secure: ${SMTP_SECURE}, Security: ${SMTP_SECURE ? 'SSL/TLS' : 'STARTTLS'}`);
 
-// Helper to get mailbox password from env only (no hardcoded fallback)
+// Helper to get mailbox password from real env vars only (never send dummy passwords to Stalwart)
 const getMailPassword = (email: string): string => {
   const lower = email.toLowerCase();
-  const fallback = process.env.MAIL_PASS_DEFAULT || process.env.SMTP_PASSWORD || process.env.ENCRYPTION_KEY || 'OutreachStudio2026!';
+  const fallback = process.env.MAIL_PASS_DEFAULT || process.env.SMTP_PASSWORD || '';
   if (lower.includes('edward')) return process.env.MAIL_PASS_EDWARD || process.env.MAIL_USER_EDWARD_PASS || fallback;
   if (lower.includes('sara')) return process.env.MAIL_PASS_SARA || process.env.MAIL_USER_SARA_PASS || fallback;
   if (lower.includes('daniel')) return process.env.MAIL_PASS_DANIEL || process.env.MAIL_USER_DANIEL_PASS || fallback;
@@ -1188,9 +1188,20 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
 }
 
 // IMAP Sync Function for background sync and manual /api/unibox/sync
-async function syncAllInboxes() {
-  let inboxes: any[] = [];
+const imapAccountBackoffUntil = new Map<string, number>();
+const clearImapBackoff = (email?: string) => {
+  if (!email) {
+    imapAccountBackoffUntil.clear();
+    return;
+  }
+  const needle = email.trim().toLowerCase();
+  for (const key of Array.from(imapAccountBackoffUntil.keys())) {
+    if (key.endsWith(`:${needle}`)) imapAccountBackoffUntil.delete(key);
+  }
+};
 
+async function syncAllInboxes(force = false) {
+  let inboxes: any[] = [];
   if (dbConnected) {
     try {
       const { rows } = await pool.query('SELECT * FROM sending_inboxes');
@@ -1239,14 +1250,21 @@ async function syncAllInboxes() {
     if (syncedImapKeys.has(imapKey)) continue;
     syncedImapKeys.add(imapKey);
 
+    // Back off after an auth/connection failure so background sync never triggers Stalwart Fail2Ban
+    const backoffUntil = imapAccountBackoffUntil.get(imapKey) || 0;
+    if (!force && backoffUntil > Date.now()) continue;
+
     try {
       const client = new ImapFlow({
         host: imapHost,
         port: imapPort,
         secure: true,
         auth: { user: imapUser, pass },
-        tls: { rejectUnauthorized: false },
+        tls: { rejectUnauthorized: false, servername: imapHost },
         logger: false
+      });
+      client.on('error', () => {
+        // Handled cleanly by try/catch around connect/sync
       });
 
       await client.connect();
@@ -1415,24 +1433,27 @@ async function syncAllInboxes() {
       }
 
       await client.logout();
+      imapAccountBackoffUntil.delete(imapKey);
       syncedAccounts++;
     } catch (accErr: any) {
-      if (!String(accErr.message || '').includes('Command failed')) {
-        console.warn(`[IMAP Sync Account Warning for ${email}]:`, accErr.message);
-      }
+      // Pause background IMAP sync for 30 minutes on failure to avoid triggering Stalwart Fail2Ban
+      imapAccountBackoffUntil.set(imapKey, Date.now() + 30 * 60_000);
+      const reason = accErr?.responseText || (accErr?.authenticationFailed ? 'Invalid IMAP credentials' : accErr?.message || 'IMAP connection failed');
+      console.log(`[IMAP Sync] Paused background retries for ${email} for 30m (${reason}).`);
     }
   }
 
-  console.log(`[IMAP Sync] Completed sync for ${syncedAccounts} inbox(es).`);
+  if (syncedAccounts > 0) {
+    console.log(`[IMAP Sync] Completed sync for ${syncedAccounts} inbox(es).`);
+  }
   return { syncedAccounts, skipped: false };
 }
 
 // Background Sync Interval with Overlap Lock
 let isSyncing = false;
 function startBackgroundSyncWorker() {
-  const hasAnyEnvPassword = getDefaultEnvAccounts().some((acc) => Boolean(getMailPassword(acc.email)));
-  if (!dbConnected && !hasAnyEnvPassword) {
-    console.log('[IMAP Sync] Background worker paused (PostgreSQL and mailbox credentials unavailable in preview).');
+  if (!dbConnected) {
+    console.log('[IMAP Sync] Background worker paused (PostgreSQL not connected in preview; use manual Sync Now when ready).');
     return;
   }
 
@@ -1440,13 +1461,13 @@ function startBackgroundSyncWorker() {
     if (isSyncing) return;
     isSyncing = true;
     try {
-      await syncAllInboxes();
+      await syncAllInboxes(false);
     } catch (err: any) {
-      console.warn('[IMAP Background Sync Warning]:', err.message);
+      console.log('[IMAP Background Sync]:', err.message);
     } finally {
       isSyncing = false;
     }
-  }, 30000); // every 30 seconds
+  }, 120000); // every 2 minutes
 }
 
 // =========================================================================
@@ -2717,6 +2738,7 @@ async function startServer() {
           FROM sending_inboxes
           ORDER BY id ASC
         `);
+        clearImapBackoff();
         res.json({ success: true, updatedCount, accounts: rows });
       } catch (txErr: any) {
         await client.query('ROLLBACK');
@@ -2820,6 +2842,7 @@ async function startServer() {
       if (rows.length === 0) {
         return res.status(404).json({ success: false, error: 'Sending inbox not found.' });
       }
+      clearImapBackoff(rows[0].email);
       res.json({
         success: true,
         ...rows[0]
@@ -3543,7 +3566,7 @@ async function startServer() {
 
   app.post('/api/unibox/sync', async (_req, res) => {
     try {
-      const result = await syncAllInboxes();
+      const result = await syncAllInboxes(true);
       if (result.skipped) {
         return res.json({
           success: true,
