@@ -192,7 +192,7 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
     enabledRules: 0,
     totalRules: 0,
     smtpHost: 'mail.myclass.website',
-    smtpPort: 465,
+    smtpPort: 587,
     imapPort: 993
   });
   const [scheduler, setScheduler] = useState<{

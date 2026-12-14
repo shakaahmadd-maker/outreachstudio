@@ -512,9 +512,9 @@ export default function App() {
 
   // Inboxes & Other pages state (hydrated from backend /api/accounts)
   const [inboxes, setInboxes] = useState<any[]>([
-    { id: 'inbox-1', senderName: 'Edward | Academic Advisor', email: 'edward@myclass.website', host: 'mail.myclass.website', port: 465, sentToday: 0, dailyLimit: 50 },
-    { id: 'inbox-2', senderName: 'Sara | Student Support', email: 'sara@myclass.website', host: 'mail.myclass.website', port: 465, sentToday: 0, dailyLimit: 50 },
-    { id: 'inbox-3', senderName: 'Daniel | Outreach Studio', email: 'daniel@myclass.website', host: 'mail.myclass.website', port: 465, sentToday: 0, dailyLimit: 50 }
+    { id: 'inbox-1', senderName: 'Edward | Academic Advisor', email: 'edward@myclass.website', user: 'edward@myclass.website', host: 'mail.myclass.website', port: 587, sentToday: 0, dailyLimit: 50 },
+    { id: 'inbox-2', senderName: 'Sara | Student Support', email: 'sara@myclass.website', user: 'sara@myclass.website', host: 'mail.myclass.website', port: 587, sentToday: 0, dailyLimit: 50 },
+    { id: 'inbox-3', senderName: 'Daniel | Outreach Studio', email: 'daniel@myclass.website', user: 'daniel@myclass.website', host: 'mail.myclass.website', port: 587, sentToday: 0, dailyLimit: 50 }
   ]);
   const [activeAccountEmail, setActiveAccountEmail] = useState<string>('edward@myclass.website');
   const [bulkInboxDailyLimit, setBulkInboxDailyLimit] = useState<number>(200);
@@ -535,8 +535,9 @@ export default function App() {
             id: acc.id,
             senderName: acc.sender_name || acc.email,
             email: acc.email,
+            user: acc.user || acc.email,
             host: acc.host || 'mail.myclass.website',
-            port: acc.port || 465,
+            port: acc.port || 587,
             sentToday: acc.sent_today || 0,
             dailyLimit: acc.daily_limit || 50
           }))
@@ -3006,7 +3007,7 @@ export default function App() {
                             </button>
 
                             <p className="text-[11px] text-slate-500 leading-relaxed">
-                              Launching dispatches personalized emails with Spintax &amp; Merge Tags via Stalwart SMTP (port 465), appends sent copies to IMAP Sent, and logs live progress in Analytics &amp; Unibox.
+                              Launching dispatches personalized emails with Spintax &amp; Merge Tags via Stalwart SMTP (port 587 · STARTTLS), appends sent copies to IMAP Sent, and logs live progress in Analytics &amp; Unibox.
                             </p>
                           </>
                         );
@@ -3065,7 +3066,7 @@ export default function App() {
                           SMTP &amp; Delivery Troubleshooter
                         </h4>
                         <p className="text-xs text-slate-500 mt-0.5">
-                          Tests live port 465 connectivity, SMTP authentication for your selected sender inboxes, and MX/SPF/DMARC/DKIM DNS alignment.
+                          Tests live port 587 (STARTTLS) connectivity, SMTP authentication for your selected sender inboxes, and MX/SPF/DMARC/DKIM DNS alignment.
                         </p>
                       </div>
                       {!campaignDiagnostics && (
@@ -3089,7 +3090,7 @@ export default function App() {
                             </div>
                             <div className={`mt-1 font-semibold ${campaignDiagnostics.transport.smtpPortProbe.open ? 'text-emerald-700' : 'text-rose-600'}`}>
                               {campaignDiagnostics.transport.smtpPortProbe.open
-                                ? `Port Open (${campaignDiagnostics.transport.smtpPortProbe.latencyMs}ms · SSL)`
+                                ? `Port Open (${campaignDiagnostics.transport.smtpPortProbe.latencyMs}ms · ${campaignDiagnostics.transport.secure ? 'SSL' : 'STARTTLS'})`
                                 : campaignDiagnostics.transport.smtpPortProbe.error}
                             </div>
                           </div>
@@ -4022,7 +4023,12 @@ export default function App() {
                               <div className="font-bold font-mono text-slate-900">{i.email}</div>
                               <div className="text-slate-500 mt-0.5">{i.senderName}</div>
                             </td>
-                            <td className="p-3.5 font-mono text-slate-600">{i.host}:{i.port}</td>
+                            <td className="p-3.5">
+                              <div className="font-mono font-semibold text-slate-800">{i.host}:{i.port}</div>
+                              <div className="text-[11px] text-slate-500 mt-0.5">
+                                {Number(i.port) === 465 ? 'SSL/TLS (implicit)' : 'STARTTLS · SSL/TLS immediately: Off'}
+                              </div>
+                            </td>
                             <td className="p-3.5 min-w-[150px]">
                               <div className="font-semibold text-slate-800 tabular-nums">
                                 {i.sentToday} / {Number(i.dailyLimit).toLocaleString()}

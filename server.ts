@@ -109,16 +109,17 @@ const rawStalwartHost = (process.env.STALWART_HOST || '').trim();
 const isDisallowedInternalHost = !rawStalwartHost || /^(stalwart-mail|localhost|127\.0\.0\.1)$/i.test(rawStalwartHost);
 const STALWART_HOST = isDisallowedInternalHost ? 'mail.myclass.website' : rawStalwartHost;
 const rawSmtpPort = Number(process.env.STALWART_SMTP_PORT);
-const smtpPortOverriddenFrom587 = rawSmtpPort === 587;
-const STALWART_SMTP_PORT = rawSmtpPort && rawSmtpPort !== 587 ? rawSmtpPort : 465;
+const smtpPortOverriddenFrom465 = rawSmtpPort === 465;
+const STALWART_SMTP_PORT = rawSmtpPort && rawSmtpPort !== 465 ? rawSmtpPort : 587;
 const STALWART_IMAP_PORT = Number(process.env.STALWART_IMAP_PORT) || 993;
 
+// Port 587 uses STARTTLS (SSL/TLS immediately: Off -> secure: false, requireTLS: true)
 const SMTP_SECURE = STALWART_SMTP_PORT === 465;
 
-if (smtpPortOverriddenFrom587) {
-  console.warn('[Startup] Ignored legacy STALWART_SMTP_PORT=587 and enforced port 465 (secure: true) for production delivery.');
+if (smtpPortOverriddenFrom465) {
+  console.warn('[Startup] Ignored legacy STALWART_SMTP_PORT=465 and enforced port 587 (STARTTLS, secure: false) for delivery.');
 }
-console.log(`[Startup] SMTP Transport Configured -> Host: ${STALWART_HOST}, Port: ${STALWART_SMTP_PORT}, Secure: ${SMTP_SECURE}`);
+console.log(`[Startup] SMTP Transport Configured -> Host: ${STALWART_HOST}, Port: ${STALWART_SMTP_PORT}, Secure: ${SMTP_SECURE}, Security: ${SMTP_SECURE ? 'SSL/TLS' : 'STARTTLS'}`);
 
 // Helper to get mailbox password from env only (no hardcoded fallback)
 const getMailPassword = (email: string): string => {
@@ -739,6 +740,16 @@ async function initDatabase() {
         `, [acc.name, acc.email, STALWART_HOST, STALWART_SMTP_PORT, encPass, STALWART_IMAP_PORT]);
       }
 
+      // Ensure all three myclass.website senders use mail.myclass.website:587 (STARTTLS) with full email username, preserving existing passwords
+      await client.query(`
+        UPDATE sending_inboxes
+        SET host = $1,
+            port = $2,
+            user_name = email
+        WHERE LOWER(email) IN ('edward@myclass.website', 'sara@myclass.website', 'daniel@myclass.website')
+          AND (host IS DISTINCT FROM $1 OR port IS DISTINCT FROM $2 OR user_name IS DISTINCT FROM email);
+      `, [STALWART_HOST, STALWART_SMTP_PORT]);
+
         dbConnected = true;
         dbLastError = null;
         await seedWarmupDefaults(client);
@@ -1052,10 +1063,11 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
   const generatedMessageId = `<${crypto.randomUUID()}@${senderDomain}>`;
 
   const smtpHost = inbox?.host || STALWART_HOST;
-  const smtpPort = inbox?.port && Number(inbox.port) !== 587 ? Number(inbox.port) : STALWART_SMTP_PORT;
+  const rawInboxPort = Number(inbox?.port);
+  const smtpPort = rawInboxPort && rawInboxPort !== 465 ? rawInboxPort : STALWART_SMTP_PORT;
   const smtpSecure = smtpPort === 465;
 
-  console.log(`[SMTP] Sending email from ${effectiveFrom} (auth: ${authUser}) to ${recipientEmail} via ${smtpHost}:${smtpPort} (secure: ${smtpSecure})`);
+  console.log(`[SMTP] Sending email from ${effectiveFrom} (auth: ${authUser}) to ${recipientEmail} via ${smtpHost}:${smtpPort} (${smtpSecure ? 'SSL/TLS' : 'STARTTLS'}, secure: ${smtpSecure})`);
 
   const transporter = nodemailer.createTransport({
     host: smtpHost,
@@ -1066,7 +1078,7 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
     greetingTimeout: 10000,
     socketTimeout: 15000,
     auth: { user: authUser, pass },
-    tls: { rejectUnauthorized: false }
+    tls: { rejectUnauthorized: false, servername: smtpHost }
   });
 
   await transporter.verify();
@@ -1777,7 +1789,7 @@ async function markRuleTriggered(ruleKeyOrId: string | number) {
   }
 }
 
-async function resolveInboxCredentials(email: string): Promise<{ email: string; senderName: string; pass: string; host: string; port: number; imapHost: string; imapPort: number }> {
+async function resolveInboxCredentials(email: string): Promise<{ email: string; userName: string; senderName: string; pass: string; host: string; port: number; imapHost: string; imapPort: number }> {
   let inbox: any = null;
   if (dbConnected) {
     const { rows } = await pool.query('SELECT * FROM sending_inboxes WHERE LOWER(email) = LOWER($1)', [email]);
@@ -1789,14 +1801,19 @@ async function resolveInboxCredentials(email: string): Promise<{ email: string; 
   let pass = inbox?.pass_encrypted ? decrypt(inbox.pass_encrypted) : '';
   if (!pass) pass = getMailPassword(email);
 
+  const resolvedHost = inbox?.host || STALWART_HOST;
+  const rawInboxPort = Number(inbox?.port);
+  const resolvedPort = rawInboxPort && rawInboxPort !== 465 ? rawInboxPort : STALWART_SMTP_PORT;
+
   return {
     email: inbox?.email || email,
+    userName: inbox?.user_name || inbox?.email || email,
     senderName: inbox?.sender_name || email.split('@')[0],
     pass,
-    host: STALWART_HOST,
-    port: STALWART_SMTP_PORT,
-    imapHost: STALWART_HOST,
-    imapPort: STALWART_IMAP_PORT
+    host: resolvedHost,
+    port: resolvedPort,
+    imapHost: inbox?.imap_host || STALWART_HOST,
+    imapPort: Number(inbox?.imap_port) || STALWART_IMAP_PORT
   };
 }
 
@@ -1819,13 +1836,14 @@ async function sendWarmupSmtpEmail(params: {
     : `${params.subject} ${refCode}`;
   const html = formatBodyToHtml(params.bodyText);
 
+  const smtpSecure = creds.port === 465;
   const transporter = nodemailer.createTransport({
     host: creds.host,
     port: creds.port,
-    secure: SMTP_SECURE,
-    requireTLS: !SMTP_SECURE,
-    auth: { user: creds.email, pass: creds.pass },
-    tls: { rejectUnauthorized: false }
+    secure: smtpSecure,
+    requireTLS: !smtpSecure,
+    auth: { user: creds.userName || creds.email, pass: creds.pass },
+    tls: { rejectUnauthorized: false, servername: creds.host }
   });
 
   await transporter.verify();
@@ -2548,6 +2566,77 @@ async function startServer() {
     }
   });
 
+  app.put('/api/accounts/:id/smtp', requireApiKey, async (req, res) => {
+    try {
+      const idOrEmail = decodeURIComponent(req.params.id).trim();
+      const sHost = String(req.body?.host || STALWART_HOST).trim();
+      const sPort = Number(req.body?.port) || STALWART_SMTP_PORT;
+      const uName = req.body?.user ? String(req.body.user).trim() : null;
+      const newPass = typeof req.body?.pass === 'string' && req.body.pass.length > 0 ? encrypt(req.body.pass) : null;
+
+      if (!dbConnected) {
+        const inbox = memoryInboxes.find(
+          (i) => String(i.id) === idOrEmail || i.email.toLowerCase() === idOrEmail.toLowerCase()
+        );
+        if (!inbox) {
+          return res.status(404).json({ success: false, error: 'Sending inbox not found.' });
+        }
+        inbox.host = sHost;
+        inbox.port = sPort;
+        if (uName) {
+          inbox.user_name = uName;
+          inbox.user = uName;
+        }
+        if (newPass) {
+          inbox.pass_encrypted = newPass;
+        }
+        return res.json({
+          success: true,
+          id: inbox.id,
+          email: inbox.email,
+          host: inbox.host,
+          port: inbox.port,
+          user: inbox.user_name || inbox.email,
+          security: sPort === 465 ? 'SSL/TLS' : 'STARTTLS'
+        });
+      }
+
+      const isNumeric = /^\d+$/.test(idOrEmail);
+      const { rows } = isNumeric
+        ? await pool.query(
+            `UPDATE sending_inboxes
+             SET host = $1,
+                 port = $2,
+                 user_name = COALESCE($3, email),
+                 pass_encrypted = COALESCE($4, pass_encrypted)
+             WHERE id = $5
+             RETURNING id, email, host, port, user_name AS "user"`,
+            [sHost, sPort, uName, newPass, Number(idOrEmail)]
+          )
+        : await pool.query(
+            `UPDATE sending_inboxes
+             SET host = $1,
+                 port = $2,
+                 user_name = COALESCE($3, email),
+                 pass_encrypted = COALESCE($4, pass_encrypted)
+             WHERE LOWER(email) = LOWER($5)
+             RETURNING id, email, host, port, user_name AS "user"`,
+            [sHost, sPort, uName, newPass, idOrEmail]
+          );
+
+      if (rows.length === 0) {
+        return res.status(404).json({ success: false, error: 'Sending inbox not found.' });
+      }
+      res.json({
+        success: true,
+        ...rows[0],
+        security: Number(rows[0].port) === 465 ? 'SSL/TLS' : 'STARTTLS'
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
   app.put('/api/accounts/:id/limit', requireApiKey, async (req, res) => {
     try {
       const idOrEmail = decodeURIComponent(req.params.id).trim();
@@ -2626,7 +2715,7 @@ async function startServer() {
     }
   });
 
-  // Helper: Live Stalwart SMTP TLS RCPT TO check (no email is sent; stops with RSET + QUIT)
+  // Helper: Live Stalwart SMTP RCPT TO check supporting STARTTLS (587) and implicit TLS (465)
   const probeStalwartRecipient = (
     host: string,
     port: number,
@@ -2636,103 +2725,135 @@ async function startServer() {
   ): Promise<{ code: number; message: string; accepted: boolean | null }> => {
     return new Promise((resolve) => {
       let settled = false;
+      const useImplicitTls = port === 465;
+      let activeSocket: net.Socket | tls.TLSSocket = useImplicitTls
+        ? tls.connect({ host, port, servername: host, rejectUnauthorized: false, timeout: 10000 })
+        : net.connect({ host, port, timeout: 10000 });
+
       const done = (result: { code: number; message: string; accepted: boolean | null }) => {
         if (settled) return;
         settled = true;
-        try { socket.destroy(); } catch { /* ignore */ }
+        try { activeSocket.destroy(); } catch { /* ignore */ }
         resolve(result);
       };
 
-      const socket = tls.connect({
-        host,
-        port,
-        rejectUnauthorized: false,
-        timeout: 10000
-      });
-
       let buffer = '';
-      let step = 0; // 0:greeting, 1:EHLO, 2:AUTH LOGIN, 3:USER, 4:PASS, 5:MAIL FROM, 6:RCPT TO
-
-      socket.setTimeout(10000, () => {
-        done({ code: 0, message: `Connection timed out to ${host}:${port}`, accepted: null });
-      });
-
-      socket.on('error', (err) => {
-        done({ code: 0, message: err.message || 'TLS connection failed', accepted: null });
-      });
+      // Steps: 0:greeting, 1:EHLO(pre-STARTTLS or TLS), 15:STARTTLS, 16:EHLO(post-STARTTLS), 2:AUTH LOGIN, 3:USER, 4:PASS, 5:MAIL FROM, 6:RCPT TO
+      let step = 0;
 
       const sendCmd = (cmd: string) => {
-        try { socket.write(`${cmd}\r\n`); } catch { /* ignore */ }
+        try { activeSocket.write(`${cmd}\r\n`); } catch { /* ignore */ }
       };
 
-      socket.on('data', (chunk) => {
-        buffer += chunk.toString('utf8');
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          // Wait for final line of multi-line SMTP reply (e.g. "250 OK" not "250-...")
-          if (/^\d{3}-/.test(line)) continue;
-          const match = line.match(/^(\d{3})\s*(.*)$/);
-          if (!match) continue;
-          const code = Number(match[1]);
-          const msg = match[2] || line;
+      const attachListeners = (sock: net.Socket | tls.TLSSocket) => {
+        sock.setTimeout(10000, () => {
+          done({ code: 0, message: `Connection timed out to ${host}:${port}`, accepted: null });
+        });
+        sock.on('error', (err) => {
+          done({ code: 0, message: err.message || 'SMTP connection failed', accepted: null });
+        });
+        sock.on('data', (chunk) => {
+          buffer += chunk.toString('utf8');
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            if (/^\d{3}-/.test(line)) continue;
+            const match = line.match(/^(\d{3})\s*(.*)$/);
+            if (!match) continue;
+            const code = Number(match[1]);
+            const msg = match[2] || line;
 
-          if (step === 0) {
-            if (code >= 200 && code < 300) {
-              step = 1;
-              sendCmd(`EHLO ${host}`);
-            } else {
+            if (step === 0) {
+              if (code >= 200 && code < 300) {
+                step = 1;
+                sendCmd(`EHLO ${host}`);
+              } else {
+                return done({ code, message: msg, accepted: null });
+              }
+            } else if (step === 1) {
+              if (code >= 200 && code < 300) {
+                if (!useImplicitTls) {
+                  step = 15;
+                  sendCmd('STARTTLS');
+                } else {
+                  step = 2;
+                  sendCmd('AUTH LOGIN');
+                }
+              } else {
+                return done({ code, message: msg, accepted: null });
+              }
+            } else if (step === 15) {
+              if (code === 220) {
+                step = 16;
+                sock.removeAllListeners('data');
+                sock.removeAllListeners('error');
+                sock.removeAllListeners('timeout');
+                const upgraded = tls.connect({
+                  socket: sock as net.Socket,
+                  servername: host,
+                  rejectUnauthorized: false
+                });
+                activeSocket = upgraded;
+                attachListeners(upgraded);
+                upgraded.once('secureConnect', () => {
+                  sendCmd(`EHLO ${host}`);
+                });
+                return;
+              } else {
+                return done({ code, message: `STARTTLS rejected: ${msg}`, accepted: null });
+              }
+            } else if (step === 16) {
+              if (code >= 200 && code < 300) {
+                step = 2;
+                sendCmd('AUTH LOGIN');
+              } else {
+                return done({ code, message: msg, accepted: null });
+              }
+            } else if (step === 2) {
+              if (code === 334) {
+                step = 3;
+                sendCmd(Buffer.from(authUser, 'utf8').toString('base64'));
+              } else {
+                return done({ code, message: `SMTP AUTH rejected: ${msg}`, accepted: null });
+              }
+            } else if (step === 3) {
+              if (code === 334) {
+                step = 4;
+                sendCmd(Buffer.from(authPass, 'utf8').toString('base64'));
+              } else {
+                return done({ code, message: `SMTP AUTH user rejected: ${msg}`, accepted: null });
+              }
+            } else if (step === 4) {
+              if (code === 235) {
+                step = 5;
+                sendCmd(`MAIL FROM:<${authUser}>`);
+              } else {
+                return done({ code, message: `SMTP AUTH failed: ${msg}`, accepted: null });
+              }
+            } else if (step === 5) {
+              if (code >= 200 && code < 300) {
+                step = 6;
+                sendCmd(`RCPT TO:<${testRecipient}>`);
+              } else {
+                return done({ code, message: `MAIL FROM rejected: ${msg}`, accepted: null });
+              }
+            } else if (step === 6) {
+              sendCmd('RSET');
+              sendCmd('QUIT');
+              if (code >= 200 && code < 300) {
+                return done({ code, message: msg || 'Recipient accepted', accepted: true });
+              }
+              if (code >= 500 && code < 600) {
+                return done({ code, message: msg || 'Recipient rejected (alias not configured on server)', accepted: false });
+              }
               return done({ code, message: msg, accepted: null });
             }
-          } else if (step === 1) {
-            if (code >= 200 && code < 300) {
-              step = 2;
-              sendCmd('AUTH LOGIN');
-            } else {
-              return done({ code, message: msg, accepted: null });
-            }
-          } else if (step === 2) {
-            if (code === 334) {
-              step = 3;
-              sendCmd(Buffer.from(authUser, 'utf8').toString('base64'));
-            } else {
-              return done({ code, message: `SMTP AUTH rejected: ${msg}`, accepted: null });
-            }
-          } else if (step === 3) {
-            if (code === 334) {
-              step = 4;
-              sendCmd(Buffer.from(authPass, 'utf8').toString('base64'));
-            } else {
-              return done({ code, message: `SMTP AUTH user rejected: ${msg}`, accepted: null });
-            }
-          } else if (step === 4) {
-            if (code === 235) {
-              step = 5;
-              sendCmd(`MAIL FROM:<${authUser}>`);
-            } else {
-              return done({ code, message: `SMTP AUTH failed: ${msg}`, accepted: null });
-            }
-          } else if (step === 5) {
-            if (code >= 200 && code < 300) {
-              step = 6;
-              sendCmd(`RCPT TO:<${testRecipient}>`);
-            } else {
-              return done({ code, message: `MAIL FROM rejected: ${msg}`, accepted: null });
-            }
-          } else if (step === 6) {
-            sendCmd('RSET');
-            sendCmd('QUIT');
-            if (code >= 200 && code < 300) {
-              return done({ code, message: msg || 'Recipient accepted', accepted: true });
-            }
-            if (code >= 500 && code < 600) {
-              return done({ code, message: msg || 'Recipient rejected (alias not configured on server)', accepted: false });
-            }
-            return done({ code, message: msg, accepted: null });
           }
-        }
-      });
+        });
+      };
+
+      attachListeners(activeSocket);
     });
   };
 
@@ -4071,8 +4192,12 @@ async function startServer() {
           sock.on('error', (err) => finish(false, err.message));
         });
 
+      const diagnosticSmtpHost = STALWART_HOST;
+      const diagnosticSmtpPort = 587;
+      const diagnosticSmtpSecure = false; // STARTTLS on port 587 (SSL/TLS immediately: Off)
+
       const [smtpPortProbe, imapPortProbe] = await Promise.all([
-        probePort(STALWART_HOST, STALWART_SMTP_PORT),
+        probePort(diagnosticSmtpHost, diagnosticSmtpPort),
         probePort(STALWART_HOST, STALWART_IMAP_PORT)
       ]);
 
@@ -4089,22 +4214,24 @@ async function startServer() {
           continue;
         }
         try {
+          const checkHost = creds.host || diagnosticSmtpHost;
+          const checkPort = creds.port && creds.port !== 465 ? creds.port : diagnosticSmtpPort;
           const transporter = nodemailer.createTransport({
-            host: STALWART_HOST,
-            port: STALWART_SMTP_PORT,
-            secure: SMTP_SECURE,
-            requireTLS: !SMTP_SECURE,
+            host: checkHost,
+            port: checkPort,
+            secure: false,
+            requireTLS: true,
             connectionTimeout: 8000,
             greetingTimeout: 8000,
-            auth: { user: creds.email, pass: creds.pass },
-            tls: { rejectUnauthorized: false }
+            auth: { user: creds.userName || creds.email, pass: creds.pass },
+            tls: { rejectUnauthorized: false, servername: checkHost }
           });
           await transporter.verify();
           senderChecks.push({
             email,
             hasPassword: true,
             smtpAuthOk: true,
-            detail: `Authenticated via ${STALWART_HOST}:${STALWART_SMTP_PORT} (SSL/TLS)`
+            detail: `Authenticated via ${checkHost}:${checkPort} (STARTTLS)`
           });
         } catch (err: any) {
           senderChecks.push({
@@ -4156,7 +4283,7 @@ async function startServer() {
 
       const issues: string[] = [];
       if (!smtpPortProbe.open) {
-        issues.push(`SMTP port ${STALWART_SMTP_PORT} on ${STALWART_HOST} is unreachable: ${smtpPortProbe.error}`);
+        issues.push(`SMTP port ${diagnosticSmtpPort} on ${diagnosticSmtpHost} is unreachable: ${smtpPortProbe.error}`);
       }
       senderChecks.forEach((sc) => {
         if (!sc.hasPassword) issues.push(sc.error || `Missing password for ${sc.email}`);
@@ -4182,14 +4309,15 @@ async function startServer() {
         success: true,
         checkedAt: new Date().toISOString(),
         transport: {
-          host: STALWART_HOST,
+          host: diagnosticSmtpHost,
           ip: mailServerIp,
           ptrRecords,
           ptrMatchesHost,
           blacklists,
-          smtpPort: STALWART_SMTP_PORT,
-          secure: SMTP_SECURE,
-          overriddenFrom587: smtpPortOverriddenFrom587,
+          smtpPort: diagnosticSmtpPort,
+          secure: diagnosticSmtpSecure,
+          securityMode: 'STARTTLS',
+          overriddenFrom465: smtpPortOverriddenFrom465,
           smtpPortProbe,
           imapPort: STALWART_IMAP_PORT,
           imapPortProbe,
