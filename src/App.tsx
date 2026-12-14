@@ -32,6 +32,8 @@ import {
   BarChart3,
   Copy,
   Eye,
+  EyeOff,
+  Lock,
   Bold,
   Italic,
   Link,
@@ -512,36 +514,56 @@ export default function App() {
 
   // Inboxes & Other pages state (hydrated from backend /api/accounts)
   const [inboxes, setInboxes] = useState<any[]>([
-    { id: 'inbox-1', senderName: 'Edward | Academic Advisor', email: 'edward@myclass.website', user: 'edward@myclass.website', host: 'mail.myclass.website', port: 587, sentToday: 0, dailyLimit: 50 },
-    { id: 'inbox-2', senderName: 'Sara | Student Support', email: 'sara@myclass.website', user: 'sara@myclass.website', host: 'mail.myclass.website', port: 587, sentToday: 0, dailyLimit: 50 },
-    { id: 'inbox-3', senderName: 'Daniel | Outreach Studio', email: 'daniel@myclass.website', user: 'daniel@myclass.website', host: 'mail.myclass.website', port: 587, sentToday: 0, dailyLimit: 50 }
+    { id: 'inbox-1', senderName: 'Edward | Academic Advisor', email: 'edward@myclass.website', user: 'edward@myclass.website', host: 'mail.myclass.website', port: 587, securityMode: 'STARTTLS', imapHost: 'mail.myclass.website', imapPort: 993, hasPassword: false, sentToday: 0, dailyLimit: 50 },
+    { id: 'inbox-2', senderName: 'Sara | Student Support', email: 'sara@myclass.website', user: 'sara@myclass.website', host: 'mail.myclass.website', port: 587, securityMode: 'STARTTLS', imapHost: 'mail.myclass.website', imapPort: 993, hasPassword: false, sentToday: 0, dailyLimit: 50 },
+    { id: 'inbox-3', senderName: 'Daniel | Outreach Studio', email: 'daniel@myclass.website', user: 'daniel@myclass.website', host: 'mail.myclass.website', port: 587, securityMode: 'STARTTLS', imapHost: 'mail.myclass.website', imapPort: 993, hasPassword: false, sentToday: 0, dailyLimit: 50 }
   ]);
   const [activeAccountEmail, setActiveAccountEmail] = useState<string>('edward@myclass.website');
   const [bulkInboxDailyLimit, setBulkInboxDailyLimit] = useState<number>(200);
   const [savingInboxLimitId, setSavingInboxLimitId] = useState<string | number | null>(null);
+  const [savingInboxSettingsId, setSavingInboxSettingsId] = useState<string | number | null>(null);
+  const [savingAllInboxSettings, setSavingAllInboxSettings] = useState<boolean>(false);
+  const [testingInboxId, setTestingInboxId] = useState<string | number | null>(null);
+  const [inboxTestResults, setInboxTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
+  const [inboxPasswordDrafts, setInboxPasswordDrafts] = useState<Record<string, string>>({});
+  const [visibleInboxPasswords, setVisibleInboxPasswords] = useState<Record<string, boolean>>({});
   const [showAddInboxForm, setShowAddInboxForm] = useState<boolean>(false);
   const [newInboxName, setNewInboxName] = useState<string>('');
   const [newInboxEmail, setNewInboxEmail] = useState<string>('');
+  const [newInboxHost, setNewInboxHost] = useState<string>('mail.myclass.website');
+  const [newInboxPort, setNewInboxPort] = useState<number>(587);
+  const [newInboxSecurity, setNewInboxSecurity] = useState<'STARTTLS' | 'SSL/TLS'>('STARTTLS');
   const [newInboxPass, setNewInboxPass] = useState<string>('');
   const [newInboxDailyLimit, setNewInboxDailyLimit] = useState<number>(200);
 
+  const mapBackendAccounts = (accounts: any[]) =>
+    accounts.map((acc: any) => {
+      const port = Number(acc.port) || 587;
+      const securityMode = acc.security_mode
+        ? (String(acc.security_mode).toUpperCase() === 'SSL/TLS' ? 'SSL/TLS' : 'STARTTLS')
+        : (port === 465 ? 'SSL/TLS' : 'STARTTLS');
+      return {
+        id: acc.id,
+        senderName: acc.sender_name || acc.email,
+        email: acc.email,
+        user: acc.user || acc.email,
+        host: acc.host || 'mail.myclass.website',
+        port,
+        securityMode,
+        imapHost: acc.imap_host || acc.host || 'mail.myclass.website',
+        imapPort: Number(acc.imap_port) || 993,
+        hasPassword: Boolean(acc.has_password),
+        sentToday: acc.sent_today || 0,
+        dailyLimit: acc.daily_limit || 50
+      };
+    });
+
   const loadAccountsFromBackend = async () => {
     try {
-      const res = await fetch('/api/accounts');
+      const res = await fetch(`/api/accounts?_t=${Date.now()}`, { cache: 'no-store' });
       const data = await res.json();
       if (Array.isArray(data.accounts) && data.accounts.length > 0) {
-        setInboxes(
-          data.accounts.map((acc: any) => ({
-            id: acc.id,
-            senderName: acc.sender_name || acc.email,
-            email: acc.email,
-            user: acc.user || acc.email,
-            host: acc.host || 'mail.myclass.website',
-            port: acc.port || 587,
-            sentToday: acc.sent_today || 0,
-            dailyLimit: acc.daily_limit || 50
-          }))
-        );
+        setInboxes(mapBackendAccounts(data.accounts));
       }
     } catch {
       // keep existing state
@@ -611,6 +633,141 @@ export default function App() {
     }
   };
 
+  const handleSaveSingleInboxSettings = async (inbox: any) => {
+    setSavingInboxSettingsId(inbox.id);
+    try {
+      const identifier = encodeURIComponent(String(inbox.email || inbox.id));
+      const draftPass = inboxPasswordDrafts[inbox.email] || '';
+      const res = await fetch(`/api/accounts/${identifier}/smtp`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          senderName: inbox.senderName,
+          host: inbox.host,
+          port: Number(inbox.port) || 587,
+          securityMode: inbox.securityMode || (Number(inbox.port) === 465 ? 'SSL/TLS' : 'STARTTLS'),
+          imapHost: inbox.imapHost || inbox.host,
+          imapPort: Number(inbox.imapPort) || 993,
+          user: inbox.user || inbox.email,
+          pass: draftPass || undefined,
+          dailyLimit: Math.max(1, Math.min(50000, Number(inbox.dailyLimit) || 50))
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to save inbox settings');
+      }
+      setInboxes((prev) =>
+        prev.map((item) =>
+          item.email === inbox.email
+            ? {
+                ...item,
+                senderName: data.sender_name || item.senderName,
+                host: data.host || item.host,
+                port: Number(data.port) || item.port,
+                securityMode: data.security_mode || item.securityMode,
+                imapHost: data.imap_host || item.imapHost,
+                imapPort: Number(data.imap_port) || item.imapPort,
+                user: data.user || item.user,
+                dailyLimit: Number(data.daily_limit) || item.dailyLimit,
+                hasPassword: Boolean(data.has_password)
+              }
+            : item
+        )
+      );
+      if (draftPass) {
+        setInboxPasswordDrafts((prev) => {
+          const next = { ...prev };
+          delete next[inbox.email];
+          return next;
+        });
+      }
+      triggerToast(`Saved settings${draftPass ? ' & encrypted password' : ''} for ${inbox.email} in PostgreSQL`, 'success');
+    } catch (err: any) {
+      triggerToast(err.message || 'Could not save inbox settings', 'error');
+    } finally {
+      setSavingInboxSettingsId(null);
+    }
+  };
+
+  const handleSaveAllInboxSettings = async () => {
+    setSavingAllInboxSettings(true);
+    try {
+      const payload = inboxes.map((inbox) => ({
+        id: inbox.id,
+        email: inbox.email,
+        senderName: inbox.senderName,
+        host: inbox.host || 'mail.myclass.website',
+        port: Number(inbox.port) || 587,
+        securityMode: inbox.securityMode || (Number(inbox.port) === 465 ? 'SSL/TLS' : 'STARTTLS'),
+        imapHost: inbox.imapHost || inbox.host || 'mail.myclass.website',
+        imapPort: Number(inbox.imapPort) || 993,
+        user: inbox.user || inbox.email,
+        pass: inboxPasswordDrafts[inbox.email] || undefined,
+        dailyLimit: Math.max(1, Math.min(50000, Number(inbox.dailyLimit) || 50))
+      }));
+      const res = await fetch('/api/accounts/bulk-settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accounts: payload })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to save all inbox settings');
+      }
+      if (Array.isArray(data.accounts)) {
+        setInboxes(mapBackendAccounts(data.accounts));
+      }
+      setInboxPasswordDrafts({});
+      triggerToast(`Saved all settings & passwords for ${data.updatedCount || payload.length} inbox(es) to PostgreSQL`, 'success');
+    } catch (err: any) {
+      triggerToast(err.message || 'Could not save all inbox settings', 'error');
+    } finally {
+      setSavingAllInboxSettings(false);
+    }
+  };
+
+  const handleTestInboxSmtp = async (inbox: any) => {
+    setTestingInboxId(inbox.id);
+    try {
+      const identifier = encodeURIComponent(String(inbox.email || inbox.id));
+      const draftPass = inboxPasswordDrafts[inbox.email] || '';
+      const res = await fetch(`/api/accounts/${identifier}/test-smtp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          host: inbox.host,
+          port: Number(inbox.port) || 587,
+          securityMode: inbox.securityMode || (Number(inbox.port) === 465 ? 'SSL/TLS' : 'STARTTLS'),
+          user: inbox.user || inbox.email,
+          pass: draftPass || undefined
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        setInboxTestResults((prev) => ({
+          ...prev,
+          [inbox.email]: { ok: true, message: `${data.detail} (${data.latencyMs}ms)` }
+        }));
+        triggerToast(`${inbox.email}: ${data.detail}`, 'success');
+      } else {
+        setInboxTestResults((prev) => ({
+          ...prev,
+          [inbox.email]: { ok: false, message: data.error || 'SMTP test failed' }
+        }));
+        triggerToast(`${inbox.email} failed: ${data.error || 'SMTP test failed'}`, 'error');
+      }
+    } catch (err: any) {
+      setInboxTestResults((prev) => ({
+        ...prev,
+        [inbox.email]: { ok: false, message: err.message || 'SMTP test failed' }
+      }));
+      triggerToast(err.message || 'SMTP test failed', 'error');
+    } finally {
+      setTestingInboxId(null);
+    }
+  };
+
   const handleCreateSendingInbox = async (e: React.FormEvent) => {
     e.preventDefault();
     const email = newInboxEmail.trim();
@@ -625,6 +782,11 @@ export default function App() {
         body: JSON.stringify({
           senderName: newInboxName.trim() || email.split('@')[0],
           email,
+          host: newInboxHost.trim() || 'mail.myclass.website',
+          port: Number(newInboxPort) || 587,
+          securityMode: newInboxSecurity,
+          imapHost: newInboxHost.trim() || 'mail.myclass.website',
+          imapPort: 993,
           user: email,
           pass: newInboxPass,
           dailyLimit: Math.max(1, Math.min(50000, Number(newInboxDailyLimit) || 100))
@@ -636,6 +798,9 @@ export default function App() {
       }
       setNewInboxName('');
       setNewInboxEmail('');
+      setNewInboxHost('mail.myclass.website');
+      setNewInboxPort(587);
+      setNewInboxSecurity('STARTTLS');
       setNewInboxPass('');
       setNewInboxDailyLimit(200);
       setShowAddInboxForm(false);
@@ -3886,10 +4051,10 @@ export default function App() {
                   <div>
                     <h3 className="text-lg font-bold text-slate-900 flex items-center gap-2">
                       <Server className="w-5 h-5 text-blue-600" />
-                      Sending Accounts &amp; Daily Email Limits ({inboxes.length})
+                      Sending Accounts, SMTP/IMAP Settings &amp; Passwords ({inboxes.length})
                     </h3>
                     <p className="text-xs text-slate-500 mt-1 tabular-nums">
-                      Combined daily sending capacity:{' '}
+                      All settings &amp; encrypted passwords are stored in PostgreSQL and shared across all browsers · Combined capacity:{' '}
                       <strong className="text-slate-900">
                         {inboxes.reduce((sum, i) => sum + (Number(i.dailyLimit) || 50), 0).toLocaleString()} emails/day
                       </strong>{' '}
@@ -3899,19 +4064,37 @@ export default function App() {
                       </strong>
                     </p>
                   </div>
-                  <button
-                    onClick={() => setShowAddInboxForm((v) => !v)}
-                    className="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-xl text-xs cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                  >
-                    <Plus className="w-3.5 h-3.5" /> {showAddInboxForm ? 'Close Form' : 'Add Sending Account'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={loadAccountsFromBackend}
+                      className="bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold px-3.5 py-2 rounded-xl text-xs cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" /> Sync
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveAllInboxSettings}
+                      disabled={savingAllInboxSettings}
+                      className="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-4 py-2 rounded-xl text-xs cursor-pointer flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 shadow-xs"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      {savingAllInboxSettings ? 'Saving All to PostgreSQL...' : 'Save All Inbox Settings'}
+                    </button>
+                    <button
+                      onClick={() => setShowAddInboxForm((v) => !v)}
+                      className="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-xl text-xs cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> {showAddInboxForm ? 'Close Form' : 'Add Sending Account'}
+                    </button>
+                  </div>
                 </div>
 
                 {/* Add Sending Account Inline Form */}
                 {showAddInboxForm && (
                   <form onSubmit={handleCreateSendingInbox} className="border border-slate-200 rounded-xl p-4 bg-slate-50 flex flex-col gap-3">
                     <div className="text-xs font-bold text-slate-900">Connect New Sending Mailbox</div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                       <input
                         type="text"
                         value={newInboxName}
@@ -3935,6 +4118,38 @@ export default function App() {
                         placeholder="Mailbox SMTP Password"
                         className="px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white text-slate-900"
                       />
+                      <input
+                        type="text"
+                        value={newInboxHost}
+                        onChange={(e) => setNewInboxHost(e.target.value)}
+                        placeholder="SMTP Host (mail.myclass.website)"
+                        className="px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white font-mono text-slate-900"
+                      />
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          value={newInboxPort}
+                          onChange={(e) => {
+                            const p = Number(e.target.value) || 587;
+                            setNewInboxPort(p);
+                            setNewInboxSecurity(p === 465 ? 'SSL/TLS' : 'STARTTLS');
+                          }}
+                          placeholder="Port (587)"
+                          className="w-24 px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white font-mono text-slate-900"
+                        />
+                        <select
+                          value={newInboxSecurity}
+                          onChange={(e) => {
+                            const mode = e.target.value === 'SSL/TLS' ? 'SSL/TLS' : 'STARTTLS';
+                            setNewInboxSecurity(mode);
+                            setNewInboxPort(mode === 'SSL/TLS' ? 465 : 587);
+                          }}
+                          className="flex-1 px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white text-slate-900"
+                        >
+                          <option value="STARTTLS">STARTTLS (SSL/TLS immediately: Off)</option>
+                          <option value="SSL/TLS">SSL/TLS (Implicit)</option>
+                        </select>
+                      </div>
                       <div className="flex items-center gap-2">
                         <input
                           type="number"
@@ -4002,118 +4217,231 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Per-Inbox Table with Custom Daily Limit Editor */}
-                <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="bg-slate-50 text-slate-600 text-xs font-semibold border-b border-slate-200">
-                        <th className="p-3.5">Mailbox</th>
-                        <th className="p-3.5">SMTP Server</th>
-                        <th className="p-3.5">Sent Today</th>
-                        <th className="p-3.5">Custom Daily Limit (Emails / Day)</th>
-                        <th className="p-3.5 text-right">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="text-xs divide-y divide-slate-100">
-                      {inboxes.map((i) => {
-                        const pct = Math.min(100, Math.round(((i.sentToday || 0) / Math.max(1, i.dailyLimit || 50)) * 100));
-                        return (
-                          <tr key={i.id} className="hover:bg-slate-50/70">
-                            <td className="p-3.5">
-                              <div className="font-bold font-mono text-slate-900">{i.email}</div>
-                              <div className="text-slate-500 mt-0.5">{i.senderName}</div>
-                            </td>
-                            <td className="p-3.5">
-                              <div className="font-mono font-semibold text-slate-800">{i.host}:{i.port}</div>
-                              <div className="text-[11px] text-slate-500 mt-0.5">
-                                {Number(i.port) === 465 ? 'SSL/TLS (implicit)' : 'STARTTLS · SSL/TLS immediately: Off'}
-                              </div>
-                            </td>
-                            <td className="p-3.5 min-w-[150px]">
-                              <div className="font-semibold text-slate-800 tabular-nums">
-                                {i.sentToday} / {Number(i.dailyLimit).toLocaleString()}
-                              </div>
-                              <div className="mt-1.5 h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
-                                <div className="h-full bg-blue-600 rounded-full" style={{ width: `${pct}%` }} />
-                              </div>
-                            </td>
-                            <td className="p-3.5">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const next = Math.max(1, (Number(i.dailyLimit) || 50) - 25);
-                                    setInboxes((prev) => prev.map((x) => (x.email === i.email ? { ...x, dailyLimit: next } : x)));
-                                  }}
-                                  className="px-2 py-1 border border-slate-200 hover:bg-slate-100 rounded-lg font-bold text-slate-700 cursor-pointer"
-                                >
-                                  -25
-                                </button>
-                                <input
-                                  type="number"
-                                  min={1}
-                                  max={50000}
-                                  value={i.dailyLimit}
-                                  onChange={(e) => {
-                                    const next = Math.max(1, Math.min(50000, Number(e.target.value) || 1));
-                                    setInboxes((prev) => prev.map((x) => (x.email === i.email ? { ...x, dailyLimit: next } : x)));
-                                  }}
-                                  className="w-24 px-2.5 py-1 border border-slate-300 rounded-lg font-mono font-semibold text-slate-900 tabular-nums bg-white"
-                                  aria-label={`Daily limit for ${i.email}`}
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const next = Math.min(50000, (Number(i.dailyLimit) || 50) + 50);
-                                    setInboxes((prev) => prev.map((x) => (x.email === i.email ? { ...x, dailyLimit: next } : x)));
-                                  }}
-                                  className="px-2 py-1 border border-slate-200 hover:bg-slate-100 rounded-lg font-bold text-slate-700 cursor-pointer"
-                                >
-                                  +50
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleSaveInboxDailyLimit(i)}
-                                  disabled={savingInboxLimitId === i.id}
-                                  className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-semibold cursor-pointer disabled:opacity-50"
-                                >
-                                  {savingInboxLimitId === i.id ? 'Saving...' : 'Save'}
-                                </button>
-                              </div>
-                            </td>
-                            <td className="p-3.5 text-right whitespace-nowrap">
-                              <div className="inline-flex items-center gap-2">
-                                {i.sentToday > 0 && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleResetInboxTodayCount(i)}
-                                    className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg hover:bg-slate-100 cursor-pointer"
-                                  >
-                                    Reset Today
-                                  </button>
+                {/* Per-Inbox Full Settings & Credentials Editor Cards */}
+                <div className="flex flex-col gap-4">
+                  {inboxes.map((i) => {
+                    const pct = Math.min(100, Math.round(((i.sentToday || 0) / Math.max(1, i.dailyLimit || 50)) * 100));
+                    const passDraft = inboxPasswordDrafts[i.email] || '';
+                    const isPassVisible = Boolean(visibleInboxPasswords[i.email]);
+                    const testResult = inboxTestResults[i.email];
+                    const updateField = (patch: Record<string, any>) => {
+                      setInboxes((prev) => prev.map((x) => (x.email === i.email ? { ...x, ...patch } : x)));
+                    };
+
+                    return (
+                      <div key={i.id} className="border border-slate-200 rounded-xl p-4 bg-white hover:border-slate-300 transition-colors flex flex-col gap-4">
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0 font-bold text-sm">
+                              {(i.senderName || i.email).charAt(0).toUpperCase()}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="font-bold font-mono text-sm text-slate-900 truncate">{i.email}</div>
+                              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 mt-0.5">
+                                <span>Sent today: <strong className="text-slate-800 tabular-nums">{i.sentToday} / {Number(i.dailyLimit).toLocaleString()}</strong> ({pct}%)</span>
+                                <span>·</span>
+                                {i.hasPassword ? (
+                                  <span className="text-emerald-700 font-semibold inline-flex items-center gap-1">
+                                    <Lock className="w-3 h-3" /> Password saved in PostgreSQL
+                                  </span>
+                                ) : (
+                                  <span className="text-amber-700 font-semibold inline-flex items-center gap-1">
+                                    <AlertCircle className="w-3 h-3" /> Password not saved yet
+                                  </span>
                                 )}
-                                <button
-                                  onClick={async () => {
-                                    try {
-                                      await fetch(`/api/accounts/${i.id}`, { method: 'DELETE' });
-                                    } catch {
-                                      // ignore
-                                    }
-                                    setInboxes(inboxes.filter((x) => x.id !== i.id));
-                                    triggerToast(`Removed ${i.email}`, 'info');
-                                  }}
-                                  className="text-rose-500 hover:text-rose-700 p-1 cursor-pointer"
-                                  title="Remove inbox"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
                               </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleTestInboxSmtp(i)}
+                              disabled={testingInboxId === i.id}
+                              className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
+                            >
+                              <Stethoscope className={`w-3.5 h-3.5 ${testingInboxId === i.id ? 'animate-spin' : ''}`} />
+                              {testingInboxId === i.id ? 'Testing...' : 'Test SMTP'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSaveSingleInboxSettings(i)}
+                              disabled={savingInboxSettingsId === i.id || savingAllInboxSettings}
+                              className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
+                            >
+                              <Save className="w-3.5 h-3.5" />
+                              {savingInboxSettingsId === i.id ? 'Saving...' : 'Save Settings'}
+                            </button>
+                            {i.sentToday > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => handleResetInboxTodayCount(i)}
+                                className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg hover:bg-slate-100 cursor-pointer"
+                              >
+                                Reset Today
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await fetch(`/api/accounts/${i.id}`, { method: 'DELETE' });
+                                } catch {
+                                  // ignore
+                                }
+                                setInboxes(inboxes.filter((x) => x.id !== i.id));
+                                triggerToast(`Removed ${i.email}`, 'info');
+                              }}
+                              className="text-rose-500 hover:text-rose-700 p-1.5 cursor-pointer"
+                              title="Remove inbox"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                          <label className="flex flex-col gap-1">
+                            <span className="text-[11px] font-semibold text-slate-600">Sender Display Name</span>
+                            <input
+                              type="text"
+                              value={i.senderName || ''}
+                              onChange={(e) => updateField({ senderName: e.target.value })}
+                              className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-900"
+                            />
+                          </label>
+
+                          <label className="flex flex-col gap-1">
+                            <span className="text-[11px] font-semibold text-slate-600">SMTP Host</span>
+                            <input
+                              type="text"
+                              value={i.host || 'mail.myclass.website'}
+                              onChange={(e) => updateField({ host: e.target.value })}
+                              className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-mono text-slate-900"
+                            />
+                          </label>
+
+                          <div className="grid grid-cols-3 gap-2">
+                            <label className="flex flex-col gap-1">
+                              <span className="text-[11px] font-semibold text-slate-600">SMTP Port</span>
+                              <input
+                                type="number"
+                                value={i.port ?? 587}
+                                onChange={(e) => {
+                                  const nextPort = Number(e.target.value) || 587;
+                                  updateField({
+                                    port: nextPort,
+                                    securityMode: nextPort === 465 ? 'SSL/TLS' : 'STARTTLS'
+                                  });
+                                }}
+                                className="px-2 py-1.5 border border-slate-300 rounded-lg bg-white font-mono text-slate-900 tabular-nums"
+                              />
+                            </label>
+                            <label className="col-span-2 flex flex-col gap-1">
+                              <span className="text-[11px] font-semibold text-slate-600">Security</span>
+                              <select
+                                value={i.securityMode || (Number(i.port) === 465 ? 'SSL/TLS' : 'STARTTLS')}
+                                onChange={(e) => {
+                                  const mode = e.target.value === 'SSL/TLS' ? 'SSL/TLS' : 'STARTTLS';
+                                  updateField({
+                                    securityMode: mode,
+                                    port: mode === 'SSL/TLS' ? 465 : 587
+                                  });
+                                }}
+                                className="px-2 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-900"
+                              >
+                                <option value="STARTTLS">STARTTLS (SSL Off)</option>
+                                <option value="SSL/TLS">SSL/TLS (Implicit)</option>
+                              </select>
+                            </label>
+                          </div>
+
+                          <label className="flex flex-col gap-1">
+                            <span className="text-[11px] font-semibold text-slate-600">Daily Limit (Emails / Day)</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={50000}
+                              value={i.dailyLimit}
+                              onChange={(e) => updateField({ dailyLimit: Math.max(1, Math.min(50000, Number(e.target.value) || 1)) })}
+                              className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-mono font-semibold text-slate-900 tabular-nums"
+                            />
+                          </label>
+
+                          <label className="flex flex-col gap-1">
+                            <span className="text-[11px] font-semibold text-slate-600">SMTP / IMAP Username</span>
+                            <input
+                              type="text"
+                              value={i.user || i.email}
+                              onChange={(e) => updateField({ user: e.target.value })}
+                              className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-mono text-slate-900"
+                            />
+                          </label>
+
+                          <label className="flex flex-col gap-1">
+                            <span className="text-[11px] font-semibold text-slate-600">
+                              Mailbox Password {i.hasPassword ? '(leave blank to keep saved)' : '(required)'}
+                            </span>
+                            <div className="relative">
+                              <input
+                                type={isPassVisible ? 'text' : 'password'}
+                                value={passDraft}
+                                autoComplete="new-password"
+                                onChange={(e) =>
+                                  setInboxPasswordDrafts((prev) => ({ ...prev, [i.email]: e.target.value }))
+                                }
+                                placeholder={i.hasPassword ? '•••••••• (saved — enter new to change)' : 'Enter mailbox password'}
+                                className="w-full pl-2.5 pr-8 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-900"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setVisibleInboxPasswords((prev) => ({ ...prev, [i.email]: !prev[i.email] }))
+                                }
+                                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                title={isPassVisible ? 'Hide password' : 'Show password'}
+                              >
+                                {isPassVisible ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                              </button>
+                            </div>
+                          </label>
+
+                          <label className="flex flex-col gap-1">
+                            <span className="text-[11px] font-semibold text-slate-600">IMAP Host</span>
+                            <input
+                              type="text"
+                              value={i.imapHost || i.host || 'mail.myclass.website'}
+                              onChange={(e) => updateField({ imapHost: e.target.value })}
+                              className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-mono text-slate-900"
+                            />
+                          </label>
+
+                          <label className="flex flex-col gap-1">
+                            <span className="text-[11px] font-semibold text-slate-600">IMAP Port</span>
+                            <input
+                              type="number"
+                              value={i.imapPort ?? 993}
+                              onChange={(e) => updateField({ imapPort: Number(e.target.value) || 993 })}
+                              className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-mono text-slate-900 tabular-nums"
+                            />
+                          </label>
+                        </div>
+
+                        {testResult && (
+                          <div
+                            className={`px-3 py-2 rounded-lg text-xs font-medium flex items-center gap-2 ${
+                              testResult.ok
+                                ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                                : 'bg-rose-50 border border-rose-200 text-rose-700'
+                            }`}
+                          >
+                            {testResult.ok ? <CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> : <AlertCircle className="w-3.5 h-3.5 shrink-0" />}
+                            <span>{testResult.message}</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             </div>

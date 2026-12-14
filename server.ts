@@ -730,25 +730,30 @@ async function initDatabase() {
       // Seed default sending inboxes (Edward, Sara, Daniel)
       const accountsToSeed = getDefaultEnvAccounts();
 
+      // Ensure security_mode column exists on sending_inboxes
+      await client.query(`
+        ALTER TABLE sending_inboxes ADD COLUMN IF NOT EXISTS security_mode VARCHAR(20);
+      `);
+
       for (const acc of accountsToSeed) {
         const pass = getMailPassword(acc.email);
         const encPass = pass ? encrypt(pass) : '';
         await client.query(`
-          INSERT INTO sending_inboxes (sender_name, email, host, port, user_name, pass_encrypted, imap_host, imap_port, daily_limit, sent_today, last_reset_date, warmup_active)
-          VALUES ($1, $2, $3, $4, $2, $5, $3, $6, 50, 0, CURRENT_DATE, TRUE)
+          INSERT INTO sending_inboxes (sender_name, email, host, port, security_mode, user_name, pass_encrypted, imap_host, imap_port, daily_limit, sent_today, last_reset_date, warmup_active)
+          VALUES ($1, $2, $3, $4, $5, $2, $6, $3, $7, 50, 0, CURRENT_DATE, TRUE)
           ON CONFLICT (email) DO NOTHING;
-        `, [acc.name, acc.email, STALWART_HOST, STALWART_SMTP_PORT, encPass, STALWART_IMAP_PORT]);
+        `, [acc.name, acc.email, STALWART_HOST, STALWART_SMTP_PORT, SMTP_SECURE ? 'SSL/TLS' : 'STARTTLS', encPass, STALWART_IMAP_PORT]);
       }
 
-      // Ensure all three myclass.website senders use mail.myclass.website:587 (STARTTLS) with full email username, preserving existing passwords
+      // One-time migration for legacy rows (where security_mode is NULL) to mail.myclass.website:587 STARTTLS, preserving existing passwords
       await client.query(`
         UPDATE sending_inboxes
         SET host = $1,
             port = $2,
-            user_name = email
-        WHERE LOWER(email) IN ('edward@myclass.website', 'sara@myclass.website', 'daniel@myclass.website')
-          AND (host IS DISTINCT FROM $1 OR port IS DISTINCT FROM $2 OR user_name IS DISTINCT FROM email);
-      `, [STALWART_HOST, STALWART_SMTP_PORT]);
+            security_mode = $3,
+            user_name = COALESCE(NULLIF(TRIM(user_name), ''), email)
+        WHERE security_mode IS NULL;
+      `, [STALWART_HOST, STALWART_SMTP_PORT, SMTP_SECURE ? 'SSL/TLS' : 'STARTTLS']);
 
         dbConnected = true;
         dbLastError = null;
@@ -784,6 +789,7 @@ async function initDatabase() {
         email: acc.email,
         host: STALWART_HOST,
         port: STALWART_SMTP_PORT,
+        security_mode: SMTP_SECURE ? 'SSL/TLS' : 'STARTTLS',
         user_name: acc.email,
         user: acc.email,
         pass_encrypted: pass ? encrypt(pass) : '',
@@ -1063,9 +1069,10 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
   const generatedMessageId = `<${crypto.randomUUID()}@${senderDomain}>`;
 
   const smtpHost = inbox?.host || STALWART_HOST;
-  const rawInboxPort = Number(inbox?.port);
-  const smtpPort = rawInboxPort && rawInboxPort !== 465 ? rawInboxPort : STALWART_SMTP_PORT;
-  const smtpSecure = smtpPort === 465;
+  const smtpPort = Number(inbox?.port) || STALWART_SMTP_PORT;
+  const smtpSecure = inbox?.security_mode
+    ? String(inbox.security_mode).toUpperCase() === 'SSL/TLS'
+    : smtpPort === 465;
 
   console.log(`[SMTP] Sending email from ${effectiveFrom} (auth: ${authUser}) to ${recipientEmail} via ${smtpHost}:${smtpPort} (${smtpSecure ? 'SSL/TLS' : 'STARTTLS'}, secure: ${smtpSecure})`);
 
@@ -1789,7 +1796,7 @@ async function markRuleTriggered(ruleKeyOrId: string | number) {
   }
 }
 
-async function resolveInboxCredentials(email: string): Promise<{ email: string; userName: string; senderName: string; pass: string; host: string; port: number; imapHost: string; imapPort: number }> {
+async function resolveInboxCredentials(email: string): Promise<{ email: string; userName: string; senderName: string; pass: string; host: string; port: number; securityMode: string; imapHost: string; imapPort: number }> {
   let inbox: any = null;
   if (dbConnected) {
     const { rows } = await pool.query('SELECT * FROM sending_inboxes WHERE LOWER(email) = LOWER($1)', [email]);
@@ -1802,8 +1809,10 @@ async function resolveInboxCredentials(email: string): Promise<{ email: string; 
   if (!pass) pass = getMailPassword(email);
 
   const resolvedHost = inbox?.host || STALWART_HOST;
-  const rawInboxPort = Number(inbox?.port);
-  const resolvedPort = rawInboxPort && rawInboxPort !== 465 ? rawInboxPort : STALWART_SMTP_PORT;
+  const resolvedPort = Number(inbox?.port) || STALWART_SMTP_PORT;
+  const resolvedSecurity = inbox?.security_mode
+    ? String(inbox.security_mode).toUpperCase()
+    : (resolvedPort === 465 ? 'SSL/TLS' : 'STARTTLS');
 
   return {
     email: inbox?.email || email,
@@ -1812,6 +1821,7 @@ async function resolveInboxCredentials(email: string): Promise<{ email: string; 
     pass,
     host: resolvedHost,
     port: resolvedPort,
+    securityMode: resolvedSecurity,
     imapHost: inbox?.imap_host || STALWART_HOST,
     imapPort: Number(inbox?.imap_port) || STALWART_IMAP_PORT
   };
@@ -1836,7 +1846,7 @@ async function sendWarmupSmtpEmail(params: {
     : `${params.subject} ${refCode}`;
   const html = formatBodyToHtml(params.bodyText);
 
-  const smtpSecure = creds.port === 465;
+  const smtpSecure = creds.securityMode === 'SSL/TLS';
   const transporter = nodemailer.createTransport({
     host: creds.host,
     port: creds.port,
@@ -2510,12 +2520,37 @@ async function startServer() {
 
   // Accounts API
   app.get('/api/accounts', requireApiKey, async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
     if (!dbConnected) {
-      const safeAccounts = memoryInboxes.map(({ pass_encrypted, ...rest }) => rest);
+      const safeAccounts = memoryInboxes.map(({ pass_encrypted, ...rest }) => ({
+        ...rest,
+        security_mode: rest.security_mode || (Number(rest.port) === 465 ? 'SSL/TLS' : 'STARTTLS'),
+        has_password: Boolean(pass_encrypted && String(pass_encrypted).length > 0)
+      }));
       return res.json({ accounts: safeAccounts });
     }
     try {
-      const { rows } = await pool.query('SELECT id, sender_name, email, host, port, user_name as "user", imap_host, imap_port, daily_limit, sent_today, warmup_active FROM sending_inboxes ORDER BY id ASC');
+      const { rows } = await pool.query(`
+        SELECT
+          id,
+          sender_name,
+          email,
+          host,
+          port,
+          COALESCE(security_mode, CASE WHEN port = 465 THEN 'SSL/TLS' ELSE 'STARTTLS' END) AS security_mode,
+          user_name AS "user",
+          imap_host,
+          imap_port,
+          daily_limit,
+          sent_today,
+          warmup_active,
+          (pass_encrypted IS NOT NULL AND LENGTH(pass_encrypted) > 0) AS has_password
+        FROM sending_inboxes
+        ORDER BY id ASC
+      `);
       res.json({ accounts: rows });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -2524,25 +2559,29 @@ async function startServer() {
 
   app.post('/api/accounts', requireApiKey, async (req, res) => {
     try {
-      const { senderName, email, host, port, user, pass, imapHost, imapPort, dailyLimit } = req.body;
+      const { senderName, email, host, port, securityMode, user, pass, imapHost, imapPort, dailyLimit } = req.body;
       if (!email || !user || !pass) {
         return res.status(400).json({ error: 'Email, user, and password are required.' });
       }
-      const sHost = host ? host.trim() : STALWART_HOST;
-      const sPort = port ? Number(port) : STALWART_SMTP_PORT;
-      const iHost = imapHost ? imapHost.trim() : STALWART_HOST;
-      const iPort = imapPort ? Number(imapPort) : STALWART_IMAP_PORT;
-      const encPass = encrypt(pass);
+      const sHost = host ? String(host).trim() : STALWART_HOST;
+      const sPort = Number(port) || STALWART_SMTP_PORT;
+      const sMode = securityMode
+        ? (String(securityMode).toUpperCase() === 'SSL/TLS' ? 'SSL/TLS' : 'STARTTLS')
+        : (sPort === 465 ? 'SSL/TLS' : 'STARTTLS');
+      const iHost = imapHost ? String(imapHost).trim() : sHost;
+      const iPort = Number(imapPort) || STALWART_IMAP_PORT;
+      const encPass = encrypt(String(pass));
 
       if (!dbConnected) {
         const newInbox = {
           id: memoryInboxes.length + 1,
           sender_name: senderName || 'Outreach Studio',
-          email: email.trim(),
+          email: String(email).trim(),
           host: sHost,
           port: sPort,
-          user_name: user.trim(),
-          user: user.trim(),
+          security_mode: sMode,
+          user_name: String(user).trim(),
+          user: String(user).trim(),
           pass_encrypted: encPass,
           imap_host: iHost,
           imap_port: iPort,
@@ -2555,14 +2594,138 @@ async function startServer() {
       }
 
       const { rows } = await pool.query(
-        `INSERT INTO sending_inboxes (sender_name, email, host, port, user_name, pass_encrypted, imap_host, imap_port, daily_limit)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        `INSERT INTO sending_inboxes (sender_name, email, host, port, security_mode, user_name, pass_encrypted, imap_host, imap_port, daily_limit)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING id, email`,
-        [senderName || 'Outreach Studio', email.trim(), sHost, sPort, user.trim(), encPass, iHost, iPort, Number(dailyLimit) || 50]
+        [senderName || 'Outreach Studio', String(email).trim(), sHost, sPort, sMode, String(user).trim(), encPass, iHost, iPort, Number(dailyLimit) || 50]
       );
       res.json({ success: true, id: rows[0].id, email: rows[0].email });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.put('/api/accounts/bulk-settings', requireApiKey, async (req, res) => {
+    try {
+      const items = Array.isArray(req.body?.accounts) ? req.body.accounts : [];
+      if (items.length === 0) {
+        return res.status(400).json({ success: false, error: 'No inbox settings provided.' });
+      }
+
+      if (!dbConnected) {
+        if (isProduction) {
+          return res.status(503).json({ success: false, error: 'Database unavailable. Cannot persist inbox settings.' });
+        }
+        for (const item of items) {
+          const email = String(item.email || '').trim();
+          if (!email) continue;
+          const inbox = memoryInboxes.find(
+            (i) => (item.id !== undefined && String(i.id) === String(item.id)) || i.email.toLowerCase() === email.toLowerCase()
+          );
+          const sHost = String(item.host || STALWART_HOST).trim();
+          const sPort = Number(item.port) || STALWART_SMTP_PORT;
+          const sMode = item.securityMode
+            ? (String(item.securityMode).toUpperCase() === 'SSL/TLS' ? 'SSL/TLS' : 'STARTTLS')
+            : (sPort === 465 ? 'SSL/TLS' : 'STARTTLS');
+          const iHost = String(item.imapHost || sHost).trim();
+          const iPort = Number(item.imapPort) || STALWART_IMAP_PORT;
+          const uName = String(item.user || email).trim();
+          const sName = String(item.senderName || email).trim();
+          const limit = Math.max(1, Math.min(50000, Number(item.dailyLimit) || 50));
+          const encPass = typeof item.pass === 'string' && item.pass.length > 0 ? encrypt(item.pass) : null;
+
+          if (inbox) {
+            inbox.sender_name = sName;
+            inbox.host = sHost;
+            inbox.port = sPort;
+            inbox.security_mode = sMode;
+            inbox.imap_host = iHost;
+            inbox.imap_port = iPort;
+            inbox.user_name = uName;
+            inbox.user = uName;
+            inbox.daily_limit = limit;
+            if (encPass) inbox.pass_encrypted = encPass;
+          }
+        }
+        const safeAccounts = memoryInboxes.map(({ pass_encrypted, ...rest }) => ({
+          ...rest,
+          security_mode: rest.security_mode || (Number(rest.port) === 465 ? 'SSL/TLS' : 'STARTTLS'),
+          has_password: Boolean(pass_encrypted && String(pass_encrypted).length > 0)
+        }));
+        return res.json({ success: true, updatedCount: items.length, accounts: safeAccounts });
+      }
+
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        let updatedCount = 0;
+        for (const item of items) {
+          const email = String(item.email || '').trim();
+          if (!email) continue;
+          const sHost = String(item.host || STALWART_HOST).trim();
+          const sPort = Number(item.port) || STALWART_SMTP_PORT;
+          const sMode = item.securityMode
+            ? (String(item.securityMode).toUpperCase() === 'SSL/TLS' ? 'SSL/TLS' : 'STARTTLS')
+            : (sPort === 465 ? 'SSL/TLS' : 'STARTTLS');
+          const iHost = String(item.imapHost || sHost).trim();
+          const iPort = Number(item.imapPort) || STALWART_IMAP_PORT;
+          const uName = String(item.user || email).trim();
+          const sName = String(item.senderName || email).trim();
+          const limit = Math.max(1, Math.min(50000, Number(item.dailyLimit) || 50));
+          const encPass = typeof item.pass === 'string' && item.pass.length > 0 ? encrypt(item.pass) : null;
+
+          const result = await client.query(
+            `UPDATE sending_inboxes
+             SET sender_name = $1,
+                 host = $2,
+                 port = $3,
+                 security_mode = $4,
+                 imap_host = $5,
+                 imap_port = $6,
+                 user_name = $7,
+                 daily_limit = $8,
+                 pass_encrypted = COALESCE($9, pass_encrypted)
+             WHERE LOWER(email) = LOWER($10)`,
+            [sName, sHost, sPort, sMode, iHost, iPort, uName, limit, encPass, email]
+          );
+          if ((result.rowCount || 0) === 0) {
+            await client.query(
+              `INSERT INTO sending_inboxes (sender_name, email, host, port, security_mode, user_name, pass_encrypted, imap_host, imap_port, daily_limit, sent_today, last_reset_date, warmup_active)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, CURRENT_DATE, TRUE)`,
+              [sName, email, sHost, sPort, sMode, uName, encPass || '', iHost, iPort, limit]
+            );
+          }
+          updatedCount += 1;
+        }
+        await client.query('COMMIT');
+
+        const { rows } = await client.query(`
+          SELECT
+            id,
+            sender_name,
+            email,
+            host,
+            port,
+            COALESCE(security_mode, CASE WHEN port = 465 THEN 'SSL/TLS' ELSE 'STARTTLS' END) AS security_mode,
+            user_name AS "user",
+            imap_host,
+            imap_port,
+            daily_limit,
+            sent_today,
+            warmup_active,
+            (pass_encrypted IS NOT NULL AND LENGTH(pass_encrypted) > 0) AS has_password
+          FROM sending_inboxes
+          ORDER BY id ASC
+        `);
+        res.json({ success: true, updatedCount, accounts: rows });
+      } catch (txErr: any) {
+        await client.query('ROLLBACK');
+        throw txErr;
+      } finally {
+        client.release();
+      }
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
     }
   });
 
@@ -2571,33 +2734,53 @@ async function startServer() {
       const idOrEmail = decodeURIComponent(req.params.id).trim();
       const sHost = String(req.body?.host || STALWART_HOST).trim();
       const sPort = Number(req.body?.port) || STALWART_SMTP_PORT;
+      const sMode = req.body?.securityMode
+        ? (String(req.body.securityMode).toUpperCase() === 'SSL/TLS' ? 'SSL/TLS' : 'STARTTLS')
+        : (sPort === 465 ? 'SSL/TLS' : 'STARTTLS');
+      const iHost = req.body?.imapHost ? String(req.body.imapHost).trim() : null;
+      const iPort = req.body?.imapPort ? Number(req.body.imapPort) : null;
+      const sName = req.body?.senderName ? String(req.body.senderName).trim() : null;
       const uName = req.body?.user ? String(req.body.user).trim() : null;
+      const limit = req.body?.dailyLimit !== undefined ? Math.max(1, Math.min(50000, Number(req.body.dailyLimit) || 50)) : null;
       const newPass = typeof req.body?.pass === 'string' && req.body.pass.length > 0 ? encrypt(req.body.pass) : null;
 
       if (!dbConnected) {
+        if (isProduction) {
+          return res.status(503).json({ success: false, error: 'Database unavailable. Cannot persist inbox settings.' });
+        }
         const inbox = memoryInboxes.find(
           (i) => String(i.id) === idOrEmail || i.email.toLowerCase() === idOrEmail.toLowerCase()
         );
         if (!inbox) {
           return res.status(404).json({ success: false, error: 'Sending inbox not found.' });
         }
+        if (sName) inbox.sender_name = sName;
         inbox.host = sHost;
         inbox.port = sPort;
+        inbox.security_mode = sMode;
+        if (iHost) inbox.imap_host = iHost;
+        if (iPort) inbox.imap_port = iPort;
         if (uName) {
           inbox.user_name = uName;
           inbox.user = uName;
         }
+        if (limit !== null) inbox.daily_limit = limit;
         if (newPass) {
           inbox.pass_encrypted = newPass;
         }
         return res.json({
           success: true,
           id: inbox.id,
+          sender_name: inbox.sender_name,
           email: inbox.email,
           host: inbox.host,
           port: inbox.port,
+          security_mode: inbox.security_mode,
+          imap_host: inbox.imap_host,
+          imap_port: inbox.imap_port,
           user: inbox.user_name || inbox.email,
-          security: sPort === 465 ? 'SSL/TLS' : 'STARTTLS'
+          daily_limit: inbox.daily_limit,
+          has_password: Boolean(inbox.pass_encrypted && String(inbox.pass_encrypted).length > 0)
         });
       }
 
@@ -2605,23 +2788,33 @@ async function startServer() {
       const { rows } = isNumeric
         ? await pool.query(
             `UPDATE sending_inboxes
-             SET host = $1,
-                 port = $2,
-                 user_name = COALESCE($3, email),
-                 pass_encrypted = COALESCE($4, pass_encrypted)
-             WHERE id = $5
-             RETURNING id, email, host, port, user_name AS "user"`,
-            [sHost, sPort, uName, newPass, Number(idOrEmail)]
+             SET sender_name = COALESCE($1, sender_name),
+                 host = $2,
+                 port = $3,
+                 security_mode = $4,
+                 imap_host = COALESCE($5, imap_host),
+                 imap_port = COALESCE($6, imap_port),
+                 user_name = COALESCE($7, email),
+                 daily_limit = COALESCE($8, daily_limit),
+                 pass_encrypted = COALESCE($9, pass_encrypted)
+             WHERE id = $10
+             RETURNING id, sender_name, email, host, port, security_mode, imap_host, imap_port, user_name AS "user", daily_limit, (pass_encrypted IS NOT NULL AND LENGTH(pass_encrypted) > 0) AS has_password`,
+            [sName, sHost, sPort, sMode, iHost, iPort, uName, limit, newPass, Number(idOrEmail)]
           )
         : await pool.query(
             `UPDATE sending_inboxes
-             SET host = $1,
-                 port = $2,
-                 user_name = COALESCE($3, email),
-                 pass_encrypted = COALESCE($4, pass_encrypted)
-             WHERE LOWER(email) = LOWER($5)
-             RETURNING id, email, host, port, user_name AS "user"`,
-            [sHost, sPort, uName, newPass, idOrEmail]
+             SET sender_name = COALESCE($1, sender_name),
+                 host = $2,
+                 port = $3,
+                 security_mode = $4,
+                 imap_host = COALESCE($5, imap_host),
+                 imap_port = COALESCE($6, imap_port),
+                 user_name = COALESCE($7, email),
+                 daily_limit = COALESCE($8, daily_limit),
+                 pass_encrypted = COALESCE($9, pass_encrypted)
+             WHERE LOWER(email) = LOWER($10)
+             RETURNING id, sender_name, email, host, port, security_mode, imap_host, imap_port, user_name AS "user", daily_limit, (pass_encrypted IS NOT NULL AND LENGTH(pass_encrypted) > 0) AS has_password`,
+            [sName, sHost, sPort, sMode, iHost, iPort, uName, limit, newPass, idOrEmail]
           );
 
       if (rows.length === 0) {
@@ -2629,11 +2822,64 @@ async function startServer() {
       }
       res.json({
         success: true,
-        ...rows[0],
-        security: Number(rows[0].port) === 465 ? 'SSL/TLS' : 'STARTTLS'
+        ...rows[0]
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/accounts/:id/test-smtp', requireApiKey, async (req, res) => {
+    try {
+      const idOrEmail = decodeURIComponent(req.params.id).trim();
+      let email = idOrEmail;
+      if (/^\d+$/.test(idOrEmail)) {
+        const list = dbConnected
+          ? (await pool.query('SELECT email FROM sending_inboxes WHERE id = $1', [Number(idOrEmail)])).rows
+          : memoryInboxes.filter((i) => String(i.id) === idOrEmail);
+        if (list[0]?.email) email = list[0].email;
+      }
+
+      const creds = await resolveInboxCredentials(email);
+      const testHost = String(req.body?.host || creds.host || STALWART_HOST).trim();
+      const testPort = Number(req.body?.port) || creds.port || STALWART_SMTP_PORT;
+      const testMode = req.body?.securityMode
+        ? (String(req.body.securityMode).toUpperCase() === 'SSL/TLS' ? 'SSL/TLS' : 'STARTTLS')
+        : (creds.securityMode || (testPort === 465 ? 'SSL/TLS' : 'STARTTLS'));
+      const testSecure = testMode === 'SSL/TLS';
+      const testUser = String(req.body?.user || creds.userName || creds.email).trim();
+      const testPass = typeof req.body?.pass === 'string' && req.body.pass.length > 0 ? req.body.pass : creds.pass;
+
+      if (!testPass) {
+        return res.status(400).json({ success: false, error: `No password saved or entered for ${testUser}.` });
+      }
+
+      const started = Date.now();
+      const transporter = nodemailer.createTransport({
+        host: testHost,
+        port: testPort,
+        secure: testSecure,
+        requireTLS: !testSecure,
+        connectionTimeout: 8000,
+        greetingTimeout: 8000,
+        auth: { user: testUser, pass: testPass },
+        tls: { rejectUnauthorized: false, servername: testHost }
+      });
+      await transporter.verify();
+
+      res.json({
+        success: true,
+        host: testHost,
+        port: testPort,
+        securityMode: testMode,
+        latencyMs: Date.now() - started,
+        detail: `Authenticated via ${testHost}:${testPort} (${testMode})`
+      });
+    } catch (err: any) {
+      res.status(200).json({
+        success: false,
+        error: err.message || 'SMTP connection failed'
+      });
     }
   });
 
@@ -4192,13 +4438,14 @@ async function startServer() {
           sock.on('error', (err) => finish(false, err.message));
         });
 
-      const diagnosticSmtpHost = STALWART_HOST;
-      const diagnosticSmtpPort = 587;
-      const diagnosticSmtpSecure = false; // STARTTLS on port 587 (SSL/TLS immediately: Off)
+      const primaryCreds = await resolveInboxCredentials(requestedSenders[0] || 'edward@myclass.website');
+      const diagnosticSmtpHost = primaryCreds.host || STALWART_HOST;
+      const diagnosticSmtpPort = Number(primaryCreds.port) || 587;
+      const diagnosticSmtpSecure = primaryCreds.securityMode === 'SSL/TLS';
 
       const [smtpPortProbe, imapPortProbe] = await Promise.all([
         probePort(diagnosticSmtpHost, diagnosticSmtpPort),
-        probePort(STALWART_HOST, STALWART_IMAP_PORT)
+        probePort(primaryCreds.imapHost || STALWART_HOST, Number(primaryCreds.imapPort) || STALWART_IMAP_PORT)
       ]);
 
       const senderChecks = [];
@@ -4209,18 +4456,19 @@ async function startServer() {
             email,
             hasPassword: false,
             smtpAuthOk: false,
-            error: `Missing mailbox password for ${email}. Configure MAIL_PASS_* on server or add password in Email Accounts.`
+            error: `Missing mailbox password for ${email}. Enter and save the password in Sending Inboxes.`
           });
           continue;
         }
         try {
           const checkHost = creds.host || diagnosticSmtpHost;
-          const checkPort = creds.port && creds.port !== 465 ? creds.port : diagnosticSmtpPort;
+          const checkPort = Number(creds.port) || diagnosticSmtpPort;
+          const checkSecure = creds.securityMode === 'SSL/TLS';
           const transporter = nodemailer.createTransport({
             host: checkHost,
             port: checkPort,
-            secure: false,
-            requireTLS: true,
+            secure: checkSecure,
+            requireTLS: !checkSecure,
             connectionTimeout: 8000,
             greetingTimeout: 8000,
             auth: { user: creds.userName || creds.email, pass: creds.pass },
@@ -4231,7 +4479,7 @@ async function startServer() {
             email,
             hasPassword: true,
             smtpAuthOk: true,
-            detail: `Authenticated via ${checkHost}:${checkPort} (STARTTLS)`
+            detail: `Authenticated via ${checkHost}:${checkPort} (${checkSecure ? 'SSL/TLS' : 'STARTTLS'})`
           });
         } catch (err: any) {
           senderChecks.push({
@@ -4316,10 +4564,10 @@ async function startServer() {
           blacklists,
           smtpPort: diagnosticSmtpPort,
           secure: diagnosticSmtpSecure,
-          securityMode: 'STARTTLS',
+          securityMode: diagnosticSmtpSecure ? 'SSL/TLS' : 'STARTTLS',
           overriddenFrom465: smtpPortOverriddenFrom465,
           smtpPortProbe,
-          imapPort: STALWART_IMAP_PORT,
+          imapPort: Number(primaryCreds.imapPort) || STALWART_IMAP_PORT,
           imapPortProbe,
           databaseMode: dbConnected ? 'PostgreSQL Connected' : 'In-Memory Fallback'
         },
