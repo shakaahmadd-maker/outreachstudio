@@ -223,9 +223,552 @@ interface CampaignRunState {
   steps: any[];
   settings: any;
   cursor: number;
+  rotationIndex: number;
+  isProcessing?: boolean;
+  lastPauseLogKey?: string;
+  exhaustedSendersNotified?: Record<string, string>;
+}
+
+interface InboxQuotaStatus {
+  email: string;
+  dailyLimit: number;
+  sentToday: number;
+  remaining: number;
+  foundInStore: boolean;
 }
 
 const campaignRuns = new Map<string, CampaignRunState>();
+const memoryCampaignSends: Array<{
+  campaign_id: string;
+  lead_email: string;
+  sender_email: string;
+  subject: string;
+  status: string;
+  message_id?: string;
+  smtp_response?: string;
+  created_at: string;
+}> = [];
+
+function getUtcDateKey(date: Date = new Date()): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function parsePositiveInt(val: any): number | null {
+  if (val === undefined || val === null || val === '') return null;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.max(1, Math.min(50000, Math.floor(n)));
+}
+
+function extractCampaignDailyLimit(camp: any, parsedData?: Record<string, any>): number | null {
+  // Prefer the explicit settings.dailyLimit edited in Campaign Settings over legacy top-level columns
+  return (
+    parsePositiveInt(camp?.settings?.dailyLimit) ??
+    parsePositiveInt(parsedData?.settings?.dailyLimit) ??
+    parsePositiveInt(camp?.dailyLimit) ??
+    parsePositiveInt(camp?.daily_limit) ??
+    parsePositiveInt(parsedData?.dailyLimit) ??
+    parsePositiveInt(parsedData?.daily_limit) ??
+    null
+  );
+}
+
+function clearCampaignPauseCaches(campaignId?: string) {
+  if (campaignId) {
+    const run = campaignRuns.get(campaignId);
+    if (run) {
+      run.lastPauseLogKey = undefined;
+      run.exhaustedSendersNotified = {};
+    }
+    return;
+  }
+  for (const run of campaignRuns.values()) {
+    run.lastPauseLogKey = undefined;
+    run.exhaustedSendersNotified = {};
+  }
+}
+
+async function resetStaleInboxDailyCounters(todayUtc: string = getUtcDateKey()): Promise<void> {
+  if (!dbConnected) {
+    for (const inbox of memoryInboxes) {
+      if (!inbox.last_reset_date || String(inbox.last_reset_date).trim() !== todayUtc) {
+        inbox.sent_today = 0;
+        inbox.last_reset_date = todayUtc;
+      }
+    }
+    return;
+  }
+  try {
+    await pool.query(
+      `UPDATE sending_inboxes
+       SET sent_today = 0, last_reset_date = $1
+       WHERE last_reset_date IS NULL OR TRIM(last_reset_date) <> $1`,
+      [todayUtc]
+    );
+  } catch (err: any) {
+    console.warn('[Quota] Failed to reset stale inbox daily counters:', err?.message);
+  }
+}
+
+async function loadFreshInboxQuotas(
+  senderEmails: string[],
+  todayUtc: string = getUtcDateKey()
+): Promise<{
+  quotas: InboxQuotaStatus[];
+  totalCombinedCapacity: number;
+  totalSelectedSentToday: number;
+  totalSelectedRemaining: number;
+}> {
+  await resetStaleInboxDailyCounters(todayUtc);
+
+  const uniqueSenders: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of senderEmails || []) {
+    const email = String(raw || '').trim();
+    if (!email) continue;
+    const key = email.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      uniqueSenders.push(email);
+    }
+  }
+
+  const inboxMap = new Map<string, { email: string; dailyLimit: number; sentToday: number }>();
+
+  if (dbConnected) {
+    try {
+      const { rows } = await pool.query(
+        `SELECT email, daily_limit, sent_today, last_reset_date FROM sending_inboxes`
+      );
+      for (const r of rows) {
+        const key = String(r.email || '').trim().toLowerCase();
+        if (!key) continue;
+        const limit = parsePositiveInt(r.daily_limit) ?? 50;
+        const sent = String(r.last_reset_date || '').trim() === todayUtc ? Math.max(0, Number(r.sent_today) || 0) : 0;
+        inboxMap.set(key, { email: String(r.email).trim(), dailyLimit: limit, sentToday: sent });
+      }
+    } catch (err: any) {
+      console.warn('[Quota] Failed to query sending_inboxes from PostgreSQL:', err?.message);
+    }
+  } else {
+    for (const r of memoryInboxes) {
+      const key = String(r.email || '').trim().toLowerCase();
+      if (!key) continue;
+      const limit = parsePositiveInt(r.daily_limit) ?? 50;
+      const sent = String(r.last_reset_date || '').trim() === todayUtc ? Math.max(0, Number(r.sent_today) || 0) : 0;
+      inboxMap.set(key, { email: String(r.email).trim(), dailyLimit: limit, sentToday: sent });
+    }
+  }
+
+  const quotas: InboxQuotaStatus[] = uniqueSenders.map((email) => {
+    const record = inboxMap.get(email.toLowerCase());
+    if (!record) {
+      return {
+        email,
+        dailyLimit: 50,
+        sentToday: 0,
+        remaining: 50,
+        foundInStore: false
+      };
+    }
+    return {
+      email: record.email,
+      dailyLimit: record.dailyLimit,
+      sentToday: record.sentToday,
+      remaining: Math.max(0, record.dailyLimit - record.sentToday),
+      foundInStore: true
+    };
+  });
+
+  const totalCombinedCapacity = quotas.reduce((sum, q) => sum + q.dailyLimit, 0);
+  const totalSelectedSentToday = quotas.reduce((sum, q) => sum + q.sentToday, 0);
+  const totalSelectedRemaining = quotas.reduce((sum, q) => sum + q.remaining, 0);
+
+  return { quotas, totalCombinedCapacity, totalSelectedSentToday, totalSelectedRemaining };
+}
+
+async function loadFreshCampaignRecord(campaignId: string): Promise<any | null> {
+  if (!campaignId) return null;
+  if (!dbConnected) {
+    return memoryCampaigns.find((c) => c.id === campaignId) || null;
+  }
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, COALESCE(title, name, 'Untitled Campaign') AS title, status, subject, body, daily_limit, data, updated_at
+       FROM campaigns WHERE id = $1`,
+      [campaignId]
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    let parsedData: Record<string, any> = {};
+    try {
+      const parsed = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
+      if (parsed && typeof parsed === 'object') parsedData = parsed;
+    } catch {
+      parsedData = {};
+    }
+    const resolvedDailyLimit = extractCampaignDailyLimit(
+      { daily_limit: r.daily_limit, settings: parsedData.settings },
+      parsedData
+    );
+    const mergedSettings = {
+      ...(parsedData.settings || {}),
+      ...(resolvedDailyLimit !== null ? { dailyLimit: resolvedDailyLimit } : {})
+    };
+    return {
+      ...parsedData,
+      id: r.id,
+      title: r.title,
+      name: r.title,
+      status: r.status || parsedData.status || 'Draft',
+      subject: r.subject || parsedData.subject || '',
+      body: r.body || parsedData.body || '',
+      dailyLimit: resolvedDailyLimit,
+      settings: mergedSettings,
+      updatedAt: r.updated_at || parsedData.updatedAt
+    };
+  } catch (err: any) {
+    console.warn(`[Campaign] Failed to load fresh campaign ${campaignId} from PostgreSQL:`, err?.message);
+    return null;
+  }
+}
+
+async function persistCampaignStatusOnly(campaignId: string, status: string): Promise<void> {
+  if (!campaignId) return;
+  if (!dbConnected) {
+    const idx = memoryCampaigns.findIndex((c) => c.id === campaignId);
+    if (idx >= 0) {
+      memoryCampaigns[idx] = { ...memoryCampaigns[idx], status, updatedAt: new Date().toISOString() };
+    }
+    return;
+  }
+  try {
+    await pool.query(
+      `UPDATE campaigns SET status = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+      [campaignId, status]
+    );
+  } catch {
+    // non-fatal status sync
+  }
+}
+
+async function getCampaignSentTodayCount(
+  campaignId: string,
+  run: CampaignRunState | undefined,
+  todayUtc: string = getUtcDateKey()
+): Promise<number> {
+  let dbCount = 0;
+  if (dbConnected) {
+    try {
+      const { rows } = await pool.query(
+        `SELECT COUNT(*)::int AS cnt
+         FROM campaign_sends
+         WHERE campaign_id = $1
+           AND LOWER(status) = 'sent'
+           AND TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') = $2`,
+        [campaignId, todayUtc]
+      );
+      dbCount = Number(rows[0]?.cnt) || 0;
+    } catch {
+      dbCount = 0;
+    }
+  } else {
+    dbCount = memoryCampaignSends.filter(
+      (s) => s.campaign_id === campaignId && s.status.toLowerCase() === 'sent' && String(s.created_at || '').slice(0, 10) === todayUtc
+    ).length;
+  }
+
+  const runLogTodayCount = run
+    ? run.logs.filter(
+        (l) => l.status === 'sent' && String(l.timestamp || '').slice(0, 10) === todayUtc
+      ).length
+    : 0;
+
+  return Math.max(dbCount, runLogTodayCount);
+}
+
+async function backfillLegacyCampaignSends(client: any): Promise<void> {
+  try {
+    const { rows: camps } = await client.query(
+      `SELECT id, COALESCE(NULLIF(TRIM(title), ''), NULLIF(TRIM(name), '')) AS title FROM campaigns`
+    );
+    let backfilledTotal = 0;
+
+    for (const c of camps) {
+      const campId = String(c.id || '').trim();
+      const campTitle = String(c.title || '').trim();
+      if (!campId || !campTitle) continue;
+
+      const prefix = `Campaign: ${campTitle} (%`;
+      const { rows: legacyRows } = await client.query(
+        `SELECT e.message_id,
+                e.recipient,
+                e.detail,
+                e.created_at,
+                COALESCE(u.sender_email, u.account_email, '') AS sender_email,
+                COALESCE(u.subject, '') AS subject
+         FROM email_events e
+         LEFT JOIN unibox_messages u ON u.message_id = e.message_id
+         WHERE LOWER(e.event_type) = 'sent'
+           AND e.detail LIKE $1
+         ORDER BY e.created_at ASC`,
+        [prefix]
+      );
+
+      for (const row of legacyRows) {
+        const leadEmail = String(row.recipient || '').trim();
+        if (!leadEmail) continue;
+        const msgId = row.message_id ? String(row.message_id).trim() : null;
+        const senderEmail = String(row.sender_email || '').trim() || 'outreach@myclass.website';
+        const smtpMatch = String(row.detail || '').match(/SMTP:\s*(.+)$/);
+        const smtpResponse = smtpMatch ? smtpMatch[1].trim() : '250 OK';
+        const subject = String(row.subject || '').trim() || campTitle;
+
+        const existsCheck = msgId
+          ? await client.query(
+              `SELECT 1 FROM campaign_sends WHERE campaign_id = $1 AND message_id = $2 LIMIT 1`,
+              [campId, msgId]
+            )
+          : await client.query(
+              `SELECT 1 FROM campaign_sends WHERE campaign_id = $1 AND LOWER(lead_email) = LOWER($2) LIMIT 1`,
+              [campId, leadEmail]
+            );
+
+        if (existsCheck.rows.length === 0) {
+          await client.query(
+            `INSERT INTO campaign_sends (campaign_id, lead_email, sender_email, subject, body, status, message_id, smtp_response, created_at)
+             VALUES ($1, $2, $3, $4, '', 'sent', $5, $6, COALESCE($7::timestamptz, CURRENT_TIMESTAMP))`,
+            [campId, leadEmail, senderEmail, subject, msgId, smtpResponse, row.created_at || null]
+          );
+          backfilledTotal += 1;
+        }
+
+        await client.query(
+          `UPDATE campaign_leads
+           SET status = 'sent', sent_at = COALESCE(sent_at, $3::timestamptz, CURRENT_TIMESTAMP)
+           WHERE campaign_id = $1 AND LOWER(email) = LOWER($2) AND LOWER(COALESCE(status, '')) <> 'sent'`,
+          [campId, leadEmail, row.created_at || null]
+        );
+      }
+    }
+
+    if (backfilledTotal > 0) {
+      console.log(`[Migration] Preserved ${backfilledTotal} legacy campaign send record(s) into campaign_sends.`);
+    }
+  } catch (err: any) {
+    console.warn('[Migration] Non-fatal legacy campaign sends backfill warning:', err?.message);
+  }
+}
+
+async function loadPersistedCampaignHistory(
+  campaignId: string,
+  campaignTitle: string,
+  storedLeads: any[] = []
+): Promise<{
+  sentEmailSet: Set<string>;
+  leadStatuses: CampaignRunState['leadStatuses'];
+  logs: CampaignDispatchLog[];
+  lifetimeSent: number;
+  pendingCount: number;
+}> {
+  const sentEmailSet = new Set<string>();
+  const leadStatuses: CampaignRunState['leadStatuses'] = {};
+  const logs: CampaignDispatchLog[] = [];
+  const leadNameMap = new Map<string, string>();
+
+  const validLeads = Array.isArray(storedLeads)
+    ? storedLeads.filter((l: any) => l && typeof l.email === 'string' && l.email.includes('@'))
+    : [];
+  for (const l of validLeads) {
+    const em = l.email.trim();
+    const nm = [l.firstName || l.first_name, l.lastName || l.last_name].filter(Boolean).join(' ') || em;
+    leadNameMap.set(em.toLowerCase(), nm);
+    leadStatuses[em] = { status: 'pending' };
+  }
+
+  if (dbConnected) {
+    try {
+      const { rows: sendRows } = await pool.query(
+        `SELECT id, lead_email, sender_email, subject, status, message_id, smtp_response, error_message, created_at
+         FROM campaign_sends
+         WHERE campaign_id = $1
+         ORDER BY created_at DESC, id DESC
+         LIMIT 500`,
+        [campaignId]
+      );
+
+      for (const r of sendRows) {
+        const em = String(r.lead_email || '').trim();
+        if (!em) continue;
+        const lower = em.toLowerCase();
+        const st = String(r.status || 'sent').toLowerCase() as 'sent' | 'failed' | 'skipped';
+        const ts = r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString();
+        if (st === 'sent') {
+          sentEmailSet.add(lower);
+          const originalKey = validLeads.find((l) => l.email.trim().toLowerCase() === lower)?.email?.trim() || em;
+          if (!leadStatuses[originalKey] || leadStatuses[originalKey].status !== 'sent') {
+            leadStatuses[originalKey] = {
+              status: 'sent',
+              sender: r.sender_email || undefined,
+              variant: 'A',
+              sentAt: ts
+            };
+          }
+        }
+        logs.push({
+          id: `db-send-${r.id}`,
+          timestamp: ts,
+          leadEmail: em,
+          leadName: leadNameMap.get(lower) || em,
+          senderEmail: String(r.sender_email || ''),
+          stepNumber: 1,
+          variantLabel: 'A',
+          subject: String(r.subject || campaignTitle || ''),
+          status: st === 'failed' ? 'failed' : st === 'skipped' ? 'skipped' : 'sent',
+          messageId: r.message_id || undefined,
+          smtpResponse: r.smtp_response || undefined,
+          error: r.error_message || undefined
+        });
+      }
+
+      const { rows: sentLeadRows } = await pool.query(
+        `SELECT email, sent_at FROM campaign_leads WHERE campaign_id = $1 AND LOWER(status) = 'sent'`,
+        [campaignId]
+      );
+      for (const lr of sentLeadRows) {
+        const em = String(lr.email || '').trim();
+        if (!em) continue;
+        const lower = em.toLowerCase();
+        sentEmailSet.add(lower);
+        const originalKey = validLeads.find((l) => l.email.trim().toLowerCase() === lower)?.email?.trim() || em;
+        if (!leadStatuses[originalKey] || leadStatuses[originalKey].status !== 'sent') {
+          leadStatuses[originalKey] = {
+            status: 'sent',
+            sentAt: lr.sent_at ? new Date(lr.sent_at).toISOString() : undefined
+          };
+        }
+      }
+
+      // Also check legacy email_events if any rows weren't backfilled yet
+      if (campaignTitle) {
+        const { rows: evRows } = await pool.query(
+          `SELECT e.id, e.message_id, e.recipient, e.detail, e.created_at,
+                  COALESCE(u.sender_email, u.account_email, '') AS sender_email,
+                  COALESCE(u.subject, '') AS subject
+           FROM email_events e
+           LEFT JOIN unibox_messages u ON u.message_id = e.message_id
+           WHERE LOWER(e.event_type) = 'sent'
+             AND e.detail LIKE $1
+           ORDER BY e.created_at DESC`,
+          [`Campaign: ${campaignTitle} (%`]
+        );
+        const seenMsgIds = new Set(logs.map((l) => l.messageId).filter(Boolean));
+        for (const ev of evRows) {
+          const em = String(ev.recipient || '').trim();
+          if (!em) continue;
+          const lower = em.toLowerCase();
+          const ts = ev.created_at ? new Date(ev.created_at).toISOString() : new Date().toISOString();
+          sentEmailSet.add(lower);
+          const originalKey = validLeads.find((l) => l.email.trim().toLowerCase() === lower)?.email?.trim() || em;
+          if (!leadStatuses[originalKey] || leadStatuses[originalKey].status !== 'sent') {
+            leadStatuses[originalKey] = {
+              status: 'sent',
+              sender: ev.sender_email || undefined,
+              variant: 'A',
+              sentAt: ts
+            };
+          }
+          if (ev.message_id && seenMsgIds.has(ev.message_id)) continue;
+          if (ev.message_id) seenMsgIds.add(ev.message_id);
+          const smtpMatch = String(ev.detail || '').match(/SMTP:\s*(.+)$/);
+          logs.push({
+            id: `db-ev-${ev.id}`,
+            timestamp: ts,
+            leadEmail: em,
+            leadName: leadNameMap.get(lower) || em,
+            senderEmail: String(ev.sender_email || ''),
+            stepNumber: 1,
+            variantLabel: 'A',
+            subject: String(ev.subject || campaignTitle || ''),
+            status: 'sent',
+            messageId: ev.message_id || undefined,
+            smtpResponse: smtpMatch ? smtpMatch[1].trim() : '250 OK'
+          });
+        }
+      }
+    } catch (err: any) {
+      console.warn(`[Campaign] Failed to load persisted history for ${campaignId}:`, err?.message);
+    }
+  } else {
+    const memSends = memoryCampaignSends.filter((s) => s.campaign_id === campaignId);
+    for (let i = 0; i < memSends.length; i++) {
+      const s = memSends[i];
+      const em = String(s.lead_email || '').trim();
+      if (!em) continue;
+      const lower = em.toLowerCase();
+      if (s.status.toLowerCase() === 'sent') {
+        sentEmailSet.add(lower);
+        const originalKey = validLeads.find((l) => l.email.trim().toLowerCase() === lower)?.email?.trim() || em;
+        leadStatuses[originalKey] = {
+          status: 'sent',
+          sender: s.sender_email,
+          variant: 'A',
+          sentAt: s.created_at
+        };
+      }
+      logs.push({
+        id: `mem-send-${i}`,
+        timestamp: s.created_at,
+        leadEmail: em,
+        leadName: leadNameMap.get(lower) || em,
+        senderEmail: s.sender_email,
+        stepNumber: 1,
+        variantLabel: 'A',
+        subject: s.subject,
+        status: s.status.toLowerCase() === 'sent' ? 'sent' : 'failed',
+        messageId: s.message_id,
+        smtpResponse: s.smtp_response
+      });
+    }
+  }
+
+  logs.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+  const pendingCount = validLeads.filter((l) => !sentEmailSet.has(l.email.trim().toLowerCase())).length;
+  const lifetimeSent = Math.max(sentEmailSet.size, logs.filter((l) => l.status === 'sent').length);
+
+  return {
+    sentEmailSet,
+    leadStatuses,
+    logs,
+    lifetimeSent,
+    pendingCount
+  };
+}
+
+function recordCampaignPauseLog(
+  run: CampaignRunState,
+  pauseKey: string,
+  senderLabel: string,
+  leadNameLabel: string,
+  reasonMessage: string
+) {
+  if (run.lastPauseLogKey === pauseKey) {
+    return;
+  }
+  run.lastPauseLogKey = pauseKey;
+  run.logs.unshift({
+    id: `log-${Date.now()}-limit`,
+    timestamp: new Date().toISOString(),
+    leadEmail: '-',
+    leadName: leadNameLabel,
+    senderEmail: senderLabel,
+    stepNumber: 1,
+    variantLabel: '-',
+    subject: reasonMessage,
+    status: 'skipped'
+  });
+}
 
 function formatBodyToHtml(body: string): string {
   if (!body) return '';
@@ -240,141 +783,272 @@ function formatBodyToHtml(body: string): string {
 }
 
 async function processCampaignQueue(run: CampaignRunState) {
-  const step1 = run.steps?.[0];
-  if (!step1) {
-    run.status = 'Completed';
-    run.updatedAt = new Date().toISOString();
+  if (run.isProcessing) {
     return;
   }
+  run.isProcessing = true;
 
-  const enabledVariants = (step1.variants || []).filter((v: any) => v.enabled !== false && (v.subject || v.body));
-  const activeVariants = enabledVariants.length > 0 ? enabledVariants : (step1.variants || []).slice(0, 1);
-  const senderEmails: string[] = Array.isArray(run.settings?.senderEmails) && run.settings.senderEmails.length > 0
-    ? run.settings.senderEmails
-    : [process.env.MAIL_USER_EDWARD || 'edward@myclass.website'];
-  const dailyLimit = Math.max(1, Number(run.settings?.dailyLimit) || 50);
-  const delayMs = Math.max(1000, Math.min(60000, (Number(run.settings?.delaySeconds) || 3) * 1000));
+  try {
+    while (run.cursor < run.queue.length) {
+      if (run.abortRequested || run.status !== 'Active') {
+        return;
+      }
 
-  while (run.cursor < run.queue.length) {
-    if (run.abortRequested || run.status !== 'Active') {
-      return;
-    }
-
-    if (run.sent >= dailyLimit) {
-      run.status = 'Paused';
-      run.updatedAt = new Date().toISOString();
-      run.logs.unshift({
-        id: `log-${Date.now()}-limit`,
-        timestamp: new Date().toISOString(),
-        leadEmail: '-',
-        leadName: 'System',
-        senderEmail: senderEmails[0],
-        stepNumber: 1,
-        variantLabel: '-',
-        subject: `Daily sending limit (${dailyLimit}) reached — campaign paused automatically`,
-        status: 'skipped'
-      });
-      return;
-    }
-
-    const lead = run.queue[run.cursor];
-    const leadEmail = String(lead.email || '').trim();
-    const leadName = [lead.firstName, lead.lastName].filter(Boolean).join(' ') || leadEmail;
-    const senderEmail = senderEmails[run.cursor % senderEmails.length];
-    const variant = activeVariants[run.cursor % activeVariants.length] || { label: 'A', subject: '', body: '' };
-    const subjectRaw = variant.subject || run.title || 'Hello {{firstName}}';
-    const htmlRaw = formatBodyToHtml(variant.body || '');
-
-    run.leadStatuses[leadEmail] = { status: 'sending', sender: senderEmail, variant: variant.label };
-    run.updatedAt = new Date().toISOString();
-
-    try {
-      const result = await sendAndLogEmail(senderEmail, leadEmail, subjectRaw, htmlRaw, {
-        firstName: lead.firstName || leadEmail.split('@')[0],
-        lastName: lead.lastName || '',
-        company: lead.company || '',
-        jobTitle: lead.jobTitle || '',
-        email: leadEmail
-      });
-
-      run.sent += 1;
-      run.pending = Math.max(0, run.queue.length - (run.cursor + 1));
-      const nowIso = new Date().toISOString();
-      run.leadStatuses[leadEmail] = {
-        status: 'sent',
-        sender: senderEmail,
-        variant: variant.label,
-        sentAt: nowIso
-      };
-      run.logs.unshift({
-        id: `log-${Date.now()}-${run.cursor}`,
-        timestamp: nowIso,
-        leadEmail,
-        leadName,
-        senderEmail,
-        stepNumber: 1,
-        variantLabel: variant.label || 'A',
-        subject: applyMergeTags(subjectRaw, lead),
-        status: 'sent',
-        messageId: result.messageId,
-        smtpResponse: result.smtpResponse
-      });
-
-      if (dbConnected) {
-        try {
-          await pool.query(
-            `INSERT INTO email_events (message_id, recipient, event_type, detail) VALUES ($1, $2, 'sent', $3)`,
-            [result.messageId, leadEmail, `Campaign: ${run.title} (Step 1, Variant ${variant.label}) | SMTP: ${result.smtpResponse || '250 OK'}`]
-          );
-          await pool.query(
-            `UPDATE sending_inboxes SET sent_today = sent_today + 1 WHERE email = $1`,
-            [senderEmail]
-          );
-        } catch {
-          // non-fatal analytics update
+      // Reload latest campaign settings & steps fresh from PostgreSQL/store on every dispatch tick
+      const freshCampaign = await loadFreshCampaignRecord(run.campaignId);
+      if (freshCampaign) {
+        if (freshCampaign.title) run.title = freshCampaign.title;
+        if (Array.isArray(freshCampaign.steps) && freshCampaign.steps.length > 0) {
+          run.steps = freshCampaign.steps;
+        }
+        if (freshCampaign.settings && typeof freshCampaign.settings === 'object') {
+          run.settings = { ...(run.settings || {}), ...freshCampaign.settings };
         }
       }
-    } catch (err: any) {
-      run.failed += 1;
-      run.pending = Math.max(0, run.queue.length - (run.cursor + 1));
-      const nowIso = new Date().toISOString();
-      const errMsg = err?.message || 'SMTP send failed';
-      run.leadStatuses[leadEmail] = {
-        status: 'failed',
-        sender: senderEmail,
-        variant: variant.label,
-        error: errMsg
-      };
-      run.logs.unshift({
-        id: `log-${Date.now()}-${run.cursor}`,
-        timestamp: nowIso,
-        leadEmail,
-        leadName,
-        senderEmail,
-        stepNumber: 1,
-        variantLabel: variant.label || 'A',
-        subject: applyMergeTags(subjectRaw, lead),
-        status: 'failed',
-        error: errMsg
-      });
+
+      const step1 = run.steps?.[0];
+      if (!step1) {
+        run.status = 'Completed';
+        run.updatedAt = new Date().toISOString();
+        await persistCampaignStatusOnly(run.campaignId, 'Completed');
+        return;
+      }
+
+      const enabledVariants = (step1.variants || []).filter((v: any) => v.enabled !== false && (v.subject || v.body));
+      const activeVariants = enabledVariants.length > 0 ? enabledVariants : (step1.variants || []).slice(0, 1);
+
+      const senderEmails: string[] = Array.isArray(run.settings?.senderEmails) && run.settings.senderEmails.length > 0
+        ? run.settings.senderEmails
+        : [process.env.MAIL_USER_EDWARD || 'edward@myclass.website'];
+
+      const delayMs = Math.max(1000, Math.min(60000, (Number(run.settings?.delaySeconds) || 3) * 1000));
+      const todayUtc = getUtcDateKey();
+
+      // Load fresh per-mailbox daily limits and UTC-day sent counters from PostgreSQL
+      const {
+        quotas,
+        totalCombinedCapacity,
+        totalSelectedSentToday
+      } = await loadFreshInboxQuotas(senderEmails, todayUtc);
+
+      const campaignSentToday = await getCampaignSentTodayCount(run.campaignId, run, todayUtc);
+      const explicitCampaignCap = extractCampaignDailyLimit({ settings: run.settings });
+
+      // 1. Check explicit campaign-level daily cap ONLY against today's UTC sent count (never lifetime run.sent)
+      if (explicitCampaignCap !== null && campaignSentToday >= explicitCampaignCap) {
+        run.status = 'Paused';
+        run.updatedAt = new Date().toISOString();
+        await persistCampaignStatusOnly(run.campaignId, 'Paused');
+        const pauseKey = `campaign-cap:${todayUtc}:${explicitCampaignCap}:${campaignSentToday}`;
+        recordCampaignPauseLog(
+          run,
+          pauseKey,
+          `Campaign Cap (${quotas.length} inboxes)`,
+          'Campaign Quota',
+          `Campaign daily cap reached (${campaignSentToday} / ${explicitCampaignCap} sent today UTC; combined inbox capacity: ${totalCombinedCapacity}/day) — campaign paused automatically`
+        );
+        return;
+      }
+
+      // 2. Rotate across selected mailboxes and pick the first mailbox that still has remaining daily quota
+      if (!run.exhaustedSendersNotified) {
+        run.exhaustedSendersNotified = {};
+      }
+      const totalSenders = quotas.length;
+      const startIndex = totalSenders > 0 ? (run.rotationIndex || 0) % totalSenders : 0;
+      let chosenQuota: InboxQuotaStatus | null = null;
+      let chosenIndex = -1;
+      const skippedThisTick: InboxQuotaStatus[] = [];
+
+      for (let offset = 0; offset < totalSenders; offset++) {
+        const idx = (startIndex + offset) % totalSenders;
+        const candidate = quotas[idx];
+        if (candidate.remaining > 0) {
+          chosenQuota = candidate;
+          chosenIndex = idx;
+          break;
+        }
+        skippedThisTick.push(candidate);
+      }
+
+      // 3. Only pause the campaign if ALL selected mailboxes have hit their individual daily limits
+      if (!chosenQuota) {
+        run.status = 'Paused';
+        run.updatedAt = new Date().toISOString();
+        await persistCampaignStatusOnly(run.campaignId, 'Paused');
+        const pauseKey = `all-inboxes:${todayUtc}:${totalSelectedSentToday}:${totalCombinedCapacity}`;
+        recordCampaignPauseLog(
+          run,
+          pauseKey,
+          `All ${totalSenders} Selected Inboxes`,
+          'Inbox Quota',
+          `All ${totalSenders} selected mailboxes reached their daily limits (${totalSelectedSentToday} / ${totalCombinedCapacity} sent today UTC) — campaign paused automatically`
+        );
+        return;
+      }
+
+      // If one or more individual mailboxes were maxed out while another selected mailbox took over, log once per mailbox/day
+      for (const maxed of skippedThisTick) {
+        const notifyKey = `${todayUtc}:${maxed.dailyLimit}`;
+        const emailKey = maxed.email.toLowerCase();
+        if (run.exhaustedSendersNotified[emailKey] !== notifyKey) {
+          run.exhaustedSendersNotified[emailKey] = notifyKey;
+          run.logs.unshift({
+            id: `log-${Date.now()}-skip-${emailKey}`,
+            timestamp: new Date().toISOString(),
+            leadEmail: '-',
+            leadName: 'Mailbox Rotation',
+            senderEmail: maxed.email,
+            stepNumber: 1,
+            variantLabel: '-',
+            subject: `Mailbox daily limit reached (${maxed.sentToday} / ${maxed.dailyLimit} sent today UTC) — skipped this inbox and rotated to ${chosenQuota.email}`,
+            status: 'skipped'
+          });
+        }
+      }
+
+      // Advance rotation pointer past the chosen mailbox and clear any stale pause dedupe key now that we are dispatching
+      run.rotationIndex = (chosenIndex + 1) % totalSenders;
+      run.lastPauseLogKey = undefined;
+
+      const lead = run.queue[run.cursor];
+      const leadEmail = String(lead.email || '').trim();
+      const leadName = [lead.firstName, lead.lastName].filter(Boolean).join(' ') || leadEmail;
+      const senderEmail = chosenQuota.email;
+      const variant = activeVariants[run.cursor % activeVariants.length] || { label: 'A', subject: '', body: '' };
+      const subjectRaw = variant.subject || run.title || 'Hello {{firstName}}';
+      const htmlRaw = formatBodyToHtml(variant.body || '');
+
+      run.leadStatuses[leadEmail] = { status: 'sending', sender: senderEmail, variant: variant.label };
+      run.updatedAt = new Date().toISOString();
+
+      try {
+        const result = await sendAndLogEmail(senderEmail, leadEmail, subjectRaw, htmlRaw, {
+          firstName: lead.firstName || leadEmail.split('@')[0],
+          lastName: lead.lastName || '',
+          company: lead.company || '',
+          jobTitle: lead.jobTitle || '',
+          email: leadEmail
+        });
+
+        run.sent += 1;
+        run.pending = Math.max(0, run.queue.length - (run.cursor + 1));
+        const nowIso = new Date().toISOString();
+        const sendDateUtc = getUtcDateKey(new Date(nowIso));
+        const resolvedSubject = applyMergeTags(subjectRaw, lead);
+
+        run.leadStatuses[leadEmail] = {
+          status: 'sent',
+          sender: senderEmail,
+          variant: variant.label,
+          sentAt: nowIso
+        };
+        run.logs.unshift({
+          id: `log-${Date.now()}-${run.cursor}`,
+          timestamp: nowIso,
+          leadEmail,
+          leadName,
+          senderEmail,
+          stepNumber: 1,
+          variantLabel: variant.label || 'A',
+          subject: resolvedSubject,
+          status: 'sent',
+          messageId: result.messageId,
+          smtpResponse: result.smtpResponse
+        });
+
+        if (dbConnected) {
+          try {
+            await pool.query(
+              `INSERT INTO campaign_sends (campaign_id, lead_email, sender_email, subject, body, status, message_id, smtp_response)
+               VALUES ($1, $2, $3, $4, $5, 'sent', $6, $7)`,
+              [run.campaignId, leadEmail, senderEmail, resolvedSubject, htmlRaw, result.messageId || null, result.smtpResponse || '250 OK']
+            );
+            await pool.query(
+              `UPDATE campaign_leads SET status = 'sent', sent_at = CURRENT_TIMESTAMP
+               WHERE campaign_id = $1 AND LOWER(email) = LOWER($2)`,
+              [run.campaignId, leadEmail]
+            );
+            await pool.query(
+              `INSERT INTO email_events (message_id, recipient, event_type, detail) VALUES ($1, $2, 'sent', $3)`,
+              [result.messageId, leadEmail, `Campaign: ${run.title} (Step 1, Variant ${variant.label}) | SMTP: ${result.smtpResponse || '250 OK'}`]
+            );
+            await pool.query(
+              `UPDATE sending_inboxes
+               SET sent_today = CASE WHEN last_reset_date = $2 THEN COALESCE(sent_today, 0) + 1 ELSE 1 END,
+                   last_reset_date = $2
+               WHERE LOWER(email) = LOWER($1)`,
+              [senderEmail, sendDateUtc]
+            );
+          } catch {
+            // non-fatal analytics update
+          }
+        } else {
+          memoryCampaignSends.unshift({
+            campaign_id: run.campaignId,
+            lead_email: leadEmail,
+            sender_email: senderEmail,
+            subject: resolvedSubject,
+            status: 'sent',
+            message_id: result.messageId,
+            smtp_response: result.smtpResponse,
+            created_at: nowIso
+          });
+          const memInbox = memoryInboxes.find((i) => i.email.toLowerCase() === senderEmail.toLowerCase());
+          if (memInbox) {
+            if (memInbox.last_reset_date !== sendDateUtc) {
+              memInbox.sent_today = 1;
+              memInbox.last_reset_date = sendDateUtc;
+            } else {
+              memInbox.sent_today = (Number(memInbox.sent_today) || 0) + 1;
+            }
+          }
+        }
+      } catch (err: any) {
+        run.failed += 1;
+        run.pending = Math.max(0, run.queue.length - (run.cursor + 1));
+        const nowIso = new Date().toISOString();
+        const errMsg = err?.message || 'SMTP send failed';
+        run.leadStatuses[leadEmail] = {
+          status: 'failed',
+          sender: senderEmail,
+          variant: variant.label,
+          error: errMsg
+        };
+        run.logs.unshift({
+          id: `log-${Date.now()}-${run.cursor}`,
+          timestamp: nowIso,
+          leadEmail,
+          leadName,
+          senderEmail,
+          stepNumber: 1,
+          variantLabel: variant.label || 'A',
+          subject: applyMergeTags(subjectRaw, lead),
+          status: 'failed',
+          error: errMsg
+        });
+      }
+
+      run.cursor += 1;
+      run.updatedAt = new Date().toISOString();
+
+      if (run.cursor < run.queue.length && !run.abortRequested && run.status === 'Active') {
+        // Add +/- 30% human jitter so sends never fire on a robotic metronome interval
+        const jitterFactor = 0.7 + Math.random() * 0.6;
+        const actualDelayMs = Math.max(2000, Math.round(delayMs * jitterFactor));
+        await new Promise((resolve) => setTimeout(resolve, actualDelayMs));
+      }
     }
 
-    run.cursor += 1;
-    run.updatedAt = new Date().toISOString();
-
-    if (run.cursor < run.queue.length && !run.abortRequested && run.status === 'Active') {
-      // Add +/- 30% human jitter so sends never fire on a robotic metronome interval
-      const jitterFactor = 0.7 + Math.random() * 0.6;
-      const actualDelayMs = Math.max(2000, Math.round(delayMs * jitterFactor));
-      await new Promise((resolve) => setTimeout(resolve, actualDelayMs));
+    if (!run.abortRequested && run.status === 'Active') {
+      run.status = 'Completed';
+      run.pending = 0;
+      run.updatedAt = new Date().toISOString();
+      await persistCampaignStatusOnly(run.campaignId, 'Completed');
+      console.log(`[Campaign] '${run.title}' completed -> Sent: ${run.sent}, Failed: ${run.failed}`);
     }
-  }
-
-  if (!run.abortRequested && run.status === 'Active') {
-    run.status = 'Completed';
-    run.pending = 0;
-    run.updatedAt = new Date().toISOString();
-    console.log(`[Campaign] '${run.title}' completed -> Sent: ${run.sent}, Failed: ${run.failed}`);
+  } finally {
+    run.isProcessing = false;
   }
 }
 
@@ -758,6 +1432,7 @@ async function initDatabase() {
         dbConnected = true;
         dbLastError = null;
         await seedWarmupDefaults(client);
+        await backfillLegacyCampaignSends(client);
         console.log('PostgreSQL database schema and sending inboxes initialized successfully.');
         return;
       } finally {
@@ -797,6 +1472,7 @@ async function initDatabase() {
         imap_port: STALWART_IMAP_PORT,
         daily_limit: 50,
         sent_today: 0,
+        last_reset_date: getUtcDateKey(),
         warmup_active: true
       });
     });
@@ -2545,13 +3221,16 @@ async function startServer() {
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
 
+    const todayUtc = getUtcDateKey();
+    await resetStaleInboxDailyCounters(todayUtc);
+
     if (!dbConnected) {
       const safeAccounts = memoryInboxes.map(({ pass_encrypted, ...rest }) => ({
         ...rest,
         security_mode: rest.security_mode || (Number(rest.port) === 465 ? 'SSL/TLS' : 'STARTTLS'),
         has_password: Boolean(pass_encrypted && String(pass_encrypted).length > 0)
       }));
-      return res.json({ accounts: safeAccounts });
+      return res.json({ accounts: safeAccounts, todayDateUtc: todayUtc });
     }
     try {
       const { rows } = await pool.query(`
@@ -2567,12 +3246,13 @@ async function startServer() {
           imap_port,
           daily_limit,
           sent_today,
+          last_reset_date,
           warmup_active,
           (pass_encrypted IS NOT NULL AND LENGTH(pass_encrypted) > 0) AS has_password
         FROM sending_inboxes
         ORDER BY id ASC
       `);
-      res.json({ accounts: rows });
+      res.json({ accounts: rows, todayDateUtc: todayUtc });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -2606,8 +3286,9 @@ async function startServer() {
           pass_encrypted: encPass,
           imap_host: iHost,
           imap_port: iPort,
-          daily_limit: Number(dailyLimit) || 50,
+          daily_limit: parsePositiveInt(dailyLimit) ?? 50,
           sent_today: 0,
+          last_reset_date: getUtcDateKey(),
           warmup_active: true
         };
         memoryInboxes.push(newInbox);
@@ -2615,10 +3296,10 @@ async function startServer() {
       }
 
       const { rows } = await pool.query(
-        `INSERT INTO sending_inboxes (sender_name, email, host, port, security_mode, user_name, pass_encrypted, imap_host, imap_port, daily_limit)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        `INSERT INTO sending_inboxes (sender_name, email, host, port, security_mode, user_name, pass_encrypted, imap_host, imap_port, daily_limit, sent_today, last_reset_date)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11)
          RETURNING id, email`,
-        [senderName || 'Outreach Studio', String(email).trim(), sHost, sPort, sMode, String(user).trim(), encPass, iHost, iPort, Number(dailyLimit) || 50]
+        [senderName || 'Outreach Studio', String(email).trim(), sHost, sPort, sMode, String(user).trim(), encPass, iHost, iPort, parsePositiveInt(dailyLimit) ?? 50, getUtcDateKey()]
       );
       res.json({ success: true, id: rows[0].id, email: rows[0].email });
     } catch (err: any) {
@@ -2739,6 +3420,7 @@ async function startServer() {
           ORDER BY id ASC
         `);
         clearImapBackoff();
+        clearCampaignPauseCaches();
         res.json({ success: true, updatedCount, accounts: rows });
       } catch (txErr: any) {
         await client.query('ROLLBACK');
@@ -2843,6 +3525,7 @@ async function startServer() {
         return res.status(404).json({ success: false, error: 'Sending inbox not found.' });
       }
       clearImapBackoff(rows[0].email);
+      clearCampaignPauseCaches();
       res.json({
         success: true,
         ...rows[0]
@@ -2909,7 +3592,7 @@ async function startServer() {
   app.put('/api/accounts/:id/limit', requireApiKey, async (req, res) => {
     try {
       const idOrEmail = decodeURIComponent(req.params.id).trim();
-      const nextLimit = Math.max(1, Math.min(50000, Number(req.body?.dailyLimit) || 50));
+      const nextLimit = parsePositiveInt(req.body?.dailyLimit) ?? 50;
       if (!dbConnected) {
         const inbox = memoryInboxes.find(
           (i) => String(i.id) === idOrEmail || i.email.toLowerCase() === idOrEmail.toLowerCase()
@@ -2918,6 +3601,7 @@ async function startServer() {
           return res.status(404).json({ success: false, error: 'Sending inbox not found.' });
         }
         inbox.daily_limit = nextLimit;
+        clearCampaignPauseCaches();
         return res.json({ success: true, id: inbox.id, email: inbox.email, dailyLimit: nextLimit });
       }
       const isNumeric = /^\d+$/.test(idOrEmail);
@@ -2927,6 +3611,7 @@ async function startServer() {
       if (rows.length === 0) {
         return res.status(404).json({ success: false, error: 'Sending inbox not found.' });
       }
+      clearCampaignPauseCaches();
       res.json({ success: true, id: rows[0].id, email: rows[0].email, dailyLimit: rows[0].daily_limit });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -2935,12 +3620,14 @@ async function startServer() {
 
   app.post('/api/accounts/bulk-limit', requireApiKey, async (req, res) => {
     try {
-      const nextLimit = Math.max(1, Math.min(50000, Number(req.body?.dailyLimit) || 50));
+      const nextLimit = parsePositiveInt(req.body?.dailyLimit) ?? 50;
       if (!dbConnected) {
         memoryInboxes.forEach((i) => { i.daily_limit = nextLimit; });
+        clearCampaignPauseCaches();
         return res.json({ success: true, dailyLimit: nextLimit, updatedCount: memoryInboxes.length });
       }
       const result = await pool.query('UPDATE sending_inboxes SET daily_limit = $1', [nextLimit]);
+      clearCampaignPauseCaches();
       res.json({ success: true, dailyLimit: nextLimit, updatedCount: result.rowCount || 0 });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -2950,20 +3637,26 @@ async function startServer() {
   app.post('/api/accounts/:id/reset-today', requireApiKey, async (req, res) => {
     try {
       const idOrEmail = decodeURIComponent(req.params.id).trim();
+      const todayUtc = getUtcDateKey();
       if (!dbConnected) {
         const inbox = memoryInboxes.find(
           (i) => String(i.id) === idOrEmail || i.email.toLowerCase() === idOrEmail.toLowerCase()
         );
-        if (inbox) inbox.sent_today = 0;
-        return res.json({ success: true });
+        if (inbox) {
+          inbox.sent_today = 0;
+          inbox.last_reset_date = todayUtc;
+        }
+        clearCampaignPauseCaches();
+        return res.json({ success: true, todayDateUtc: todayUtc });
       }
       const isNumeric = /^\d+$/.test(idOrEmail);
       if (isNumeric) {
-        await pool.query('UPDATE sending_inboxes SET sent_today = 0 WHERE id = $1', [Number(idOrEmail)]);
+        await pool.query('UPDATE sending_inboxes SET sent_today = 0, last_reset_date = $2 WHERE id = $1', [Number(idOrEmail), todayUtc]);
       } else {
-        await pool.query('UPDATE sending_inboxes SET sent_today = 0 WHERE LOWER(email) = LOWER($1)', [idOrEmail]);
+        await pool.query('UPDATE sending_inboxes SET sent_today = 0, last_reset_date = $2 WHERE LOWER(email) = LOWER($1)', [idOrEmail, todayUtc]);
       }
-      res.json({ success: true });
+      clearCampaignPauseCaches();
+      res.json({ success: true, todayDateUtc: todayUtc });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -4091,6 +4784,14 @@ async function startServer() {
         } catch {
           parsedData = {};
         }
+        const resolvedDailyLimit = extractCampaignDailyLimit(
+          { daily_limit: r.daily_limit, settings: parsedData.settings },
+          parsedData
+        );
+        const mergedSettings = {
+          ...(parsedData.settings || {}),
+          ...(resolvedDailyLimit !== null ? { dailyLimit: resolvedDailyLimit } : {})
+        };
         return {
           ...parsedData,
           id: r.id,
@@ -4099,7 +4800,8 @@ async function startServer() {
           status: r.status || parsedData.status || 'Draft',
           subject: r.subject || parsedData.subject || '',
           body: r.body || parsedData.body || '',
-          dailyLimit: r.daily_limit || parsedData.dailyLimit || 50,
+          dailyLimit: resolvedDailyLimit,
+          settings: mergedSettings,
           updatedAt: r.updated_at || parsedData.updatedAt
         };
       });
@@ -4122,31 +4824,10 @@ async function startServer() {
         if (!found) return res.status(404).json({ success: false, error: 'Campaign not found' });
         return res.json({ success: true, campaign: found });
       }
-      const { rows } = await pool.query(
-        `SELECT id, COALESCE(title, name, 'Untitled Campaign') AS title, status, subject, body, daily_limit, data, created_at, updated_at
-         FROM campaigns WHERE id = $1`,
-        [id]
-      );
-      if (rows.length === 0) {
+      const campaign = await loadFreshCampaignRecord(id);
+      if (!campaign) {
         return res.status(404).json({ success: false, error: 'Campaign not found' });
       }
-      const r = rows[0];
-      let parsedData: Record<string, any> = {};
-      try {
-        const parsed = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
-        if (parsed && typeof parsed === 'object') parsedData = parsed;
-      } catch {}
-      const campaign = {
-        ...parsedData,
-        id: r.id,
-        title: r.title,
-        name: r.title,
-        status: r.status || parsedData.status || 'Draft',
-        subject: r.subject || parsedData.subject || '',
-        body: r.body || parsedData.body || '',
-        dailyLimit: r.daily_limit || parsedData.dailyLimit || 50,
-        updatedAt: r.updated_at || parsedData.updatedAt
-      };
       res.json({ success: true, campaign });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -4160,8 +4841,28 @@ async function startServer() {
     const status = String(camp.status || 'Draft').trim();
     const subject = String(camp.subject || '');
     const body = String(camp.body || '');
-    const dailyLimit = Number(camp.dailyLimit || camp.daily_limit || 50) || 50;
-    const payload = JSON.stringify({ ...camp, id, title, status });
+
+    let dailyLimit = extractCampaignDailyLimit(camp);
+    if (dailyLimit === null) {
+      const senderList = Array.isArray(camp?.settings?.senderEmails) ? camp.settings.senderEmails : [];
+      if (senderList.length > 0) {
+        const { totalCombinedCapacity } = await loadFreshInboxQuotas(senderList);
+        if (totalCombinedCapacity > 0) dailyLimit = totalCombinedCapacity;
+      }
+    }
+    const normalizedSettings = {
+      ...(camp.settings || {}),
+      ...(dailyLimit !== null ? { dailyLimit } : {})
+    };
+    const normalizedCamp = {
+      ...camp,
+      id,
+      title,
+      status,
+      ...(dailyLimit !== null ? { dailyLimit } : {}),
+      settings: normalizedSettings
+    };
+    const payload = JSON.stringify(normalizedCamp);
 
     if (!dbConnected) {
       if (isProduction) {
@@ -4169,11 +4870,11 @@ async function startServer() {
       }
       const idx = memoryCampaigns.findIndex((c) => c.id === id);
       if (idx >= 0) {
-        memoryCampaigns[idx] = { ...memoryCampaigns[idx], ...camp, id, title, status };
+        memoryCampaigns[idx] = { ...memoryCampaigns[idx], ...normalizedCamp };
       } else {
-        memoryCampaigns.unshift({ ...camp, id, title, status });
+        memoryCampaigns.unshift(normalizedCamp);
       }
-      return res.json({ success: true, campaign: { ...camp, id, title, status } });
+      return res.json({ success: true, campaign: normalizedCamp });
     }
 
     let client: any = null;
@@ -4199,7 +4900,7 @@ async function startServer() {
       await upsertCampaignLeadsBatch(client, id, camp.leads);
 
       await client.query('COMMIT');
-      res.json({ success: true, campaign: { ...camp, id, title, status } });
+      res.json({ success: true, campaign: normalizedCamp });
     } catch (err: any) {
       if (client) {
         await client.query('ROLLBACK').catch(() => {});
@@ -4218,8 +4919,43 @@ async function startServer() {
     const status = String(camp.status || 'Draft').trim();
     const subject = String(camp.subject || '');
     const body = String(camp.body || '');
-    const dailyLimit = Number(camp.dailyLimit || camp.daily_limit || 50) || 50;
-    const payload = JSON.stringify({ ...camp, id, title, status });
+
+    let dailyLimit = extractCampaignDailyLimit(camp);
+    if (dailyLimit === null) {
+      const senderList = Array.isArray(camp?.settings?.senderEmails) ? camp.settings.senderEmails : [];
+      if (senderList.length > 0) {
+        const { totalCombinedCapacity } = await loadFreshInboxQuotas(senderList);
+        if (totalCombinedCapacity > 0) dailyLimit = totalCombinedCapacity;
+      }
+    }
+    const normalizedSettings = {
+      ...(camp.settings || {}),
+      ...(dailyLimit !== null ? { dailyLimit } : {})
+    };
+    const normalizedCamp = {
+      ...camp,
+      id,
+      title,
+      status,
+      ...(dailyLimit !== null ? { dailyLimit } : {}),
+      settings: normalizedSettings
+    };
+    const payload = JSON.stringify(normalizedCamp);
+
+    const syncLiveRun = () => {
+      const liveRun = campaignRuns.get(id);
+      if (liveRun) {
+        liveRun.title = title;
+        if (Array.isArray(camp.steps) && camp.steps.length > 0) {
+          liveRun.steps = camp.steps;
+        }
+        if (normalizedSettings && Object.keys(normalizedSettings).length > 0) {
+          liveRun.settings = { ...(liveRun.settings || {}), ...normalizedSettings };
+        }
+        liveRun.lastPauseLogKey = undefined;
+        liveRun.exhaustedSendersNotified = {};
+      }
+    };
 
     if (!dbConnected) {
       if (isProduction) {
@@ -4227,10 +4963,11 @@ async function startServer() {
       }
       const idx = memoryCampaigns.findIndex((c) => c.id === id);
       if (idx >= 0) {
-        memoryCampaigns[idx] = { ...memoryCampaigns[idx], ...camp, id, title, status };
+        memoryCampaigns[idx] = { ...memoryCampaigns[idx], ...normalizedCamp };
       } else {
-        memoryCampaigns.unshift({ ...camp, id, title, status });
+        memoryCampaigns.unshift(normalizedCamp);
       }
+      syncLiveRun();
       return res.json({ success: true, campaign: memoryCampaigns.find(c => c.id === id) });
     }
 
@@ -4257,7 +4994,8 @@ async function startServer() {
       await upsertCampaignLeadsBatch(client, id, camp.leads);
 
       await client.query('COMMIT');
-      res.json({ success: true, campaign: { ...camp, id, title, status } });
+      syncLiveRun();
+      res.json({ success: true, campaign: normalizedCamp });
     } catch (err: any) {
       if (client) {
         await client.query('ROLLBACK').catch(() => {});
@@ -4272,6 +5010,11 @@ async function startServer() {
   app.delete('/api/campaigns/:id', async (req, res) => {
     try {
       const id = req.params.id;
+      const run = campaignRuns.get(id);
+      if (run) {
+        run.abortRequested = true;
+        campaignRuns.delete(id);
+      }
       if (!dbConnected) {
         if (isProduction) {
           return res.status(503).json({ success: false, error: 'PostgreSQL database is unavailable.' });
@@ -4308,8 +5051,13 @@ async function startServer() {
         return res.status(400).json({ success: false, error: 'Step 1 needs at least one enabled variant with a subject and message body.' });
       }
 
-      const senderEmails: string[] = Array.isArray(settings?.senderEmails) && settings.senderEmails.length > 0
-        ? settings.senderEmails
+      const freshCamp = await loadFreshCampaignRecord(campaignId);
+      const mergedSettings = {
+        ...(freshCamp?.settings || {}),
+        ...(settings || {})
+      };
+      const senderEmails: string[] = Array.isArray(mergedSettings?.senderEmails) && mergedSettings.senderEmails.length > 0
+        ? mergedSettings.senderEmails
         : [];
       if (senderEmails.length === 0) {
         return res.status(400).json({ success: false, error: 'Select at least one sending inbox in Campaign Settings before launching.' });
@@ -4321,43 +5069,68 @@ async function startServer() {
       }
 
       const validLeads = leads.filter((l: any) => l && typeof l.email === 'string' && l.email.includes('@'));
+      const persistedHistory = await loadPersistedCampaignHistory(
+        campaignId,
+        title || freshCamp?.title || '',
+        validLeads
+      );
+
       let queue = validLeads;
       if (retryFailedOnly && existingRun) {
         queue = validLeads.filter((l: any) => existingRun.leadStatuses[l.email.trim()]?.status === 'failed');
-      } else if (settings?.skipAlreadySent && existingRun) {
-        queue = validLeads.filter((l: any) => existingRun.leadStatuses[l.email.trim()]?.status !== 'sent');
+      } else if (mergedSettings?.skipAlreadySent) {
+        const sentEmailSet = new Set<string>(persistedHistory.sentEmailSet);
+        if (existingRun) {
+          for (const [k, st] of Object.entries(existingRun.leadStatuses)) {
+            if (st.status === 'sent') sentEmailSet.add(k.toLowerCase());
+          }
+        }
+        queue = validLeads.filter((l: any) => !sentEmailSet.has(l.email.trim().toLowerCase()));
       }
 
       if (queue.length === 0) {
         return res.status(400).json({ success: false, error: 'All leads in this campaign have already been contacted. Add new leads or turn off "Skip already-sent leads" in Settings.' });
       }
 
-      const leadStatuses: CampaignRunState['leadStatuses'] = existingRun ? { ...existingRun.leadStatuses } : {};
+      const leadStatuses: CampaignRunState['leadStatuses'] = {
+        ...persistedHistory.leadStatuses,
+        ...(existingRun ? existingRun.leadStatuses : {})
+      };
       for (const l of queue) {
         leadStatuses[l.email.trim()] = { status: 'pending' };
       }
 
+      const preservedLogs = existingRun && existingRun.logs.length > 0
+        ? [...existingRun.logs.slice(0, 100)]
+        : [...persistedHistory.logs.slice(0, 100)];
+      const preservedSentCount = Math.max(existingRun ? existingRun.sent : 0, persistedHistory.lifetimeSent);
+
       const nowIso = new Date().toISOString();
       const run: CampaignRunState = {
         campaignId,
-        title: title || 'Outreach Campaign',
+        title: title || freshCamp?.title || 'Outreach Campaign',
         status: 'Active',
-        total: queue.length,
-        sent: 0,
-        failed: 0,
+        total: validLeads.length,
+        sent: preservedSentCount,
+        failed: existingRun ? existingRun.failed : 0,
         pending: queue.length,
-        startedAt: nowIso,
+        startedAt: existingRun?.startedAt || nowIso,
         updatedAt: nowIso,
         leadStatuses,
-        logs: existingRun ? [...existingRun.logs.slice(0, 50)] : [],
+        logs: preservedLogs,
         abortRequested: false,
         queue,
         steps,
-        settings,
-        cursor: 0
+        settings: mergedSettings,
+        cursor: 0,
+        rotationIndex: existingRun?.rotationIndex || 0,
+        isProcessing: false,
+        lastPauseLogKey: undefined,
+        exhaustedSendersNotified: {}
       };
 
       campaignRuns.set(campaignId, run);
+      await persistCampaignStatusOnly(campaignId, 'Active');
       console.log(`[Campaign] Launched '${run.title}' (${campaignId}) -> ${queue.length} lead(s) queued across ${senderEmails.join(', ')}`);
 
       // Execute dispatch asynchronously so the HTTP response returns immediately
@@ -4379,8 +5152,10 @@ async function startServer() {
     }
   });
 
-  app.post('/api/campaigns/:id/pause', (req, res) => {
-    const run = campaignRuns.get(req.params.id);
+  app.post('/api/campaigns/:id/pause', async (req, res) => {
+    const id = req.params.id;
+    const run = campaignRuns.get(id);
+    await persistCampaignStatusOnly(id, 'Paused');
     if (!run) {
       return res.json({ success: true, status: 'Paused', message: 'Campaign paused.' });
     }
@@ -4390,37 +5165,184 @@ async function startServer() {
     res.json({ success: true, status: 'Paused', sent: run.sent, failed: run.failed, pending: run.pending });
   });
 
-  app.post('/api/campaigns/:id/resume', (req, res) => {
-    const run = campaignRuns.get(req.params.id);
-    if (!run) {
-      return res.status(404).json({ success: false, error: 'No active campaign run found. Click Launch to start.' });
+  app.post('/api/campaigns/:id/resume', async (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const bodySettings = req.body?.settings && typeof req.body.settings === 'object' ? req.body.settings : null;
+      const bodySteps = Array.isArray(req.body?.steps) && req.body.steps.length > 0 ? req.body.steps : null;
+      const bodyTitle = typeof req.body?.title === 'string' && req.body.title.trim() ? req.body.title.trim() : null;
+
+      // Always load fresh campaign config from PostgreSQL / store
+      const freshCamp = await loadFreshCampaignRecord(id);
+      let run = campaignRuns.get(id);
+
+      const mergedSettings = {
+        ...(run?.settings || {}),
+        ...(freshCamp?.settings || {}),
+        ...(bodySettings || {})
+      };
+      const resolvedDailyLimit = extractCampaignDailyLimit({ settings: mergedSettings }, freshCamp || undefined);
+      if (resolvedDailyLimit !== null) {
+        mergedSettings.dailyLimit = resolvedDailyLimit;
+      }
+
+      // If client passed updated settings on Resume, persist them to PostgreSQL immediately so ticks see them too
+      if (bodySettings && freshCamp) {
+        const updatedCamp = {
+          ...freshCamp,
+          title: bodyTitle || freshCamp.title,
+          steps: bodySteps || freshCamp.steps,
+          settings: mergedSettings,
+          ...(resolvedDailyLimit !== null ? { dailyLimit: resolvedDailyLimit } : {})
+        };
+        if (dbConnected) {
+          try {
+            await pool.query(
+              `UPDATE campaigns
+               SET title = $2, name = $2, daily_limit = $3, data = $4, updated_at = CURRENT_TIMESTAMP
+               WHERE id = $1`,
+              [id, updatedCamp.title, resolvedDailyLimit, JSON.stringify(updatedCamp)]
+            );
+          } catch {}
+        } else {
+          const idx = memoryCampaigns.findIndex((c) => c.id === id);
+          if (idx >= 0) memoryCampaigns[idx] = updatedCamp;
+        }
+      }
+
+      // If run was evicted after a container restart, reconstruct it from PostgreSQL campaign + preserved send history
+      if (!run && freshCamp) {
+        const storedLeads = Array.isArray(freshCamp.leads) ? freshCamp.leads : [];
+        const validLeads = storedLeads.filter((l: any) => l && typeof l.email === 'string' && l.email.includes('@'));
+        const history = await loadPersistedCampaignHistory(id, bodyTitle || freshCamp.title || '', validLeads);
+
+        const pendingQueue = mergedSettings.skipAlreadySent === false
+          ? validLeads
+          : validLeads.filter((l: any) => !history.sentEmailSet.has(l.email.trim().toLowerCase()));
+
+        if (pendingQueue.length > 0 && Array.isArray(freshCamp.steps) && freshCamp.steps.length > 0) {
+          const nowIso = new Date().toISOString();
+          run = {
+            campaignId: id,
+            title: bodyTitle || freshCamp.title || 'Outreach Campaign',
+            status: 'Paused',
+            total: validLeads.length,
+            sent: history.lifetimeSent,
+            failed: 0,
+            pending: pendingQueue.length,
+            startedAt: nowIso,
+            updatedAt: nowIso,
+            leadStatuses: history.leadStatuses,
+            logs: history.logs.slice(0, 200),
+            abortRequested: false,
+            queue: pendingQueue,
+            steps: bodySteps || freshCamp.steps,
+            settings: mergedSettings,
+            cursor: 0,
+            rotationIndex: 0,
+            isProcessing: false,
+            lastPauseLogKey: undefined,
+            exhaustedSendersNotified: {}
+          };
+          campaignRuns.set(id, run);
+        }
+      }
+
+      if (!run) {
+        return res.status(404).json({ success: false, error: 'No active campaign run found. Click Launch to start.' });
+      }
+
+      // Sync latest fresh config onto the run object before resuming
+      run.settings = mergedSettings;
+      if (bodySteps || (Array.isArray(freshCamp?.steps) && freshCamp.steps.length > 0)) {
+        run.steps = bodySteps || freshCamp.steps;
+      }
+      if (bodyTitle || freshCamp?.title) {
+        run.title = bodyTitle || freshCamp.title;
+      }
+
+      if (run.cursor >= run.queue.length) {
+        run.status = 'Completed';
+        run.pending = 0;
+        await persistCampaignStatusOnly(id, 'Completed');
+        return res.json({ success: true, status: 'Completed', message: 'All queued leads were already processed.' });
+      }
+
+      const todayUtc = getUtcDateKey();
+      const senderEmails: string[] = Array.isArray(run.settings?.senderEmails) && run.settings.senderEmails.length > 0
+        ? run.settings.senderEmails
+        : [process.env.MAIL_USER_EDWARD || 'edward@myclass.website'];
+      const { quotas, totalCombinedCapacity, totalSelectedSentToday } = await loadFreshInboxQuotas(senderEmails, todayUtc);
+      const campaignSentToday = await getCampaignSentTodayCount(id, run, todayUtc);
+      const activeDailyLimit = extractCampaignDailyLimit({ settings: run.settings }) ?? totalCombinedCapacity;
+
+      run.abortRequested = false;
+      run.status = 'Active';
+      run.lastPauseLogKey = undefined;
+      run.exhaustedSendersNotified = {};
+      run.updatedAt = new Date().toISOString();
+      await persistCampaignStatusOnly(id, 'Active');
+
+      processCampaignQueue(run).catch((err) => {
+        console.error('[Campaign Resume Error]:', err.message);
+        run.status = 'Paused';
+      });
+
+      res.json({
+        success: true,
+        status: 'Active',
+        pending: run.pending,
+        sentToday: campaignSentToday,
+        activeDailyLimit,
+        combinedInboxCapacity: totalCombinedCapacity,
+        selectedSentToday: totalSelectedSentToday,
+        todayDateUtc: todayUtc,
+        inboxQuotas: quotas
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to resume campaign' });
     }
-    if (run.cursor >= run.queue.length) {
-      run.status = 'Completed';
-      return res.json({ success: true, status: 'Completed', message: 'All queued leads were already processed.' });
-    }
-    run.abortRequested = false;
-    run.status = 'Active';
-    run.updatedAt = new Date().toISOString();
-    processCampaignQueue(run).catch((err) => {
-      console.error('[Campaign Resume Error]:', err.message);
-      run.status = 'Paused';
-    });
-    res.json({ success: true, status: 'Active', pending: run.pending });
   });
 
-  app.get('/api/campaigns/:id/status', (req, res) => {
-    const run = campaignRuns.get(req.params.id);
+  app.get('/api/campaigns/:id/status', async (req, res) => {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const id = String(req.params.id || '').trim();
+    const run = campaignRuns.get(id);
+    const todayUtc = getUtcDateKey();
+    const freshCamp = await loadFreshCampaignRecord(id);
+    const effectiveSettings = {
+      ...(run?.settings || {}),
+      ...(freshCamp?.settings || {})
+    };
+    const senderEmails: string[] = Array.isArray(effectiveSettings?.senderEmails) && effectiveSettings.senderEmails.length > 0
+      ? effectiveSettings.senderEmails
+      : [];
+    const { quotas, totalCombinedCapacity, totalSelectedSentToday } = await loadFreshInboxQuotas(senderEmails, todayUtc);
+    const sentToday = await getCampaignSentTodayCount(id, run, todayUtc);
+    const explicitDailyCap = extractCampaignDailyLimit({ settings: effectiveSettings }, freshCamp || undefined);
+    const activeDailyLimit = explicitDailyCap ?? totalCombinedCapacity;
+
     if (!run) {
+      const storedLeads = Array.isArray(freshCamp?.leads) ? freshCamp.leads : [];
+      const history = freshCamp
+        ? await loadPersistedCampaignHistory(id, freshCamp.title || '', storedLeads)
+        : { sentEmailSet: new Set<string>(), leadStatuses: {}, logs: [], lifetimeSent: 0, pendingCount: 0 };
+
       return res.json({
-        exists: false,
-        status: 'Draft',
-        total: 0,
-        sent: 0,
+        exists: history.lifetimeSent > 0,
+        status: freshCamp?.status || 'Draft',
+        total: storedLeads.length,
+        sent: history.lifetimeSent,
+        sentToday,
+        activeDailyLimit,
+        combinedInboxCapacity: totalCombinedCapacity,
+        selectedSentToday: totalSelectedSentToday,
+        todayDateUtc: todayUtc,
+        inboxQuotas: quotas,
         failed: 0,
-        pending: 0,
-        leadStatuses: {},
-        logs: []
+        pending: history.pendingCount,
+        leadStatuses: history.leadStatuses,
+        logs: history.logs.slice(0, 100)
       });
     }
     res.json({
@@ -4429,6 +5351,12 @@ async function startServer() {
       status: run.status,
       total: run.total,
       sent: run.sent,
+      sentToday,
+      activeDailyLimit,
+      combinedInboxCapacity: totalCombinedCapacity,
+      selectedSentToday: totalSelectedSentToday,
+      todayDateUtc: todayUtc,
+      inboxQuotas: quotas,
       failed: run.failed,
       pending: run.pending,
       startedAt: run.startedAt,

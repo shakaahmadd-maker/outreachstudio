@@ -261,7 +261,7 @@ export default function App() {
   // Default Campaign Settings
   const DEFAULT_CAMPAIGN_SETTINGS = {
     senderEmails: ['edward@myclass.website', 'sara@myclass.website', 'daniel@myclass.website'],
-    dailyLimit: 50,
+    dailyLimit: 150,
     delaySeconds: 20,
     stopOnReply: true,
     trackOpens: true,
@@ -284,6 +284,12 @@ export default function App() {
     status: string;
     total: number;
     sent: number;
+    sentToday?: number;
+    activeDailyLimit?: number;
+    combinedInboxCapacity?: number;
+    selectedSentToday?: number;
+    todayDateUtc?: string;
+    inboxQuotas?: Array<{ email: string; dailyLimit: number; sentToday: number; remaining: number }>;
     failed: number;
     pending: number;
     leadStatuses: Record<string, { status: string; sender?: string; variant?: string; sentAt?: string; error?: string }>;
@@ -293,6 +299,12 @@ export default function App() {
     status: 'Draft',
     total: 0,
     sent: 0,
+    sentToday: 0,
+    activeDailyLimit: 0,
+    combinedInboxCapacity: 0,
+    selectedSentToday: 0,
+    todayDateUtc: '',
+    inboxQuotas: [],
     failed: 0,
     pending: 0,
     leadStatuses: {},
@@ -553,8 +565,8 @@ export default function App() {
         imapHost: acc.imap_host || acc.host || 'mail.myclass.website',
         imapPort: Number(acc.imap_port) || 993,
         hasPassword: Boolean(acc.has_password),
-        sentToday: acc.sent_today || 0,
-        dailyLimit: acc.daily_limit || 50
+        sentToday: Math.max(0, Number(acc.sent_today) || 0),
+        dailyLimit: Math.max(1, Number(acc.daily_limit) || 0)
       };
     });
 
@@ -1786,11 +1798,22 @@ export default function App() {
   // Poll live backend campaign dispatch status
   const fetchCampaignRunStatus = async (campId: string) => {
     try {
-      const res = await fetch(`/api/campaigns/${encodeURIComponent(campId)}/status`);
+      const res = await fetch(`/api/campaigns/${encodeURIComponent(campId)}/status?_t=${Date.now()}`, { cache: 'no-store' });
       const data = await res.json();
       setCampaignRunStatus(data);
       if (data.exists && data.status) {
         setCampaignStatus(data.status);
+      }
+      if (Array.isArray(data.inboxQuotas) && data.inboxQuotas.length > 0) {
+        const quotaMap = new Map<string, { dailyLimit: number; sentToday: number }>(
+          data.inboxQuotas.map((q: any) => [String(q.email || '').toLowerCase(), { dailyLimit: Number(q.dailyLimit), sentToday: Number(q.sentToday) }])
+        );
+        setInboxes((prev) =>
+          prev.map((ib) => {
+            const fresh = quotaMap.get(String(ib.email || '').toLowerCase());
+            return fresh ? { ...ib, sentToday: fresh.sentToday, dailyLimit: fresh.dailyLimit } : ib;
+          })
+        );
       }
     } catch {
       // ignore transient network errors
@@ -1838,6 +1861,8 @@ export default function App() {
 
     setIsLaunching(true);
     try {
+      // Flush any pending settings/leads/steps edits to PostgreSQL before launching
+      await flushCampaignSave(false);
       const res = await fetch('/api/campaigns/launch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1855,6 +1880,7 @@ export default function App() {
         setCampaignStatus('Active');
         triggerToast(data.message || `Campaign launched to ${data.totalQueued} lead(s)!`, 'success');
         await fetchCampaignRunStatus(activeCampaignId);
+        loadAccountsFromBackend();
       } else {
         triggerToast(data.error || 'Could not launch campaign', 'error');
       }
@@ -1879,15 +1905,32 @@ export default function App() {
       return;
     }
 
-    if (campaignStatus === 'Paused' && campaignRunStatus.exists && campaignRunStatus.pending > 0) {
+    if (campaignStatus === 'Paused' && (!campaignRunStatus.exists || campaignRunStatus.pending > 0)) {
       setIsLaunching(true);
       try {
-        const res = await fetch(`/api/campaigns/${encodeURIComponent(activeCampaignId)}/resume`, { method: 'POST' });
+        // Persist latest Campaign Settings (including updated dailyLimit & senderEmails) to PostgreSQL BEFORE resuming
+        const savedOk = await flushCampaignSave(false);
+        if (!savedOk) {
+          return;
+        }
+        const res = await fetch(`/api/campaigns/${encodeURIComponent(activeCampaignId)}/resume`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: campaignTitle,
+            steps,
+            settings: campaignSettings
+          })
+        });
         const data = await res.json();
         if (res.ok && data.success) {
           setCampaignStatus(data.status || 'Active');
-          triggerToast('Campaign resumed!', 'success');
-          fetchCampaignRunStatus(activeCampaignId);
+          const limitInfo = data.activeDailyLimit
+            ? ` (Today UTC: ${data.sentToday ?? 0}/${data.activeDailyLimit} · Inbox capacity: ${data.combinedInboxCapacity ?? data.activeDailyLimit}/day)`
+            : '';
+          triggerToast(`Campaign resumed!${limitInfo}`, 'success');
+          await fetchCampaignRunStatus(activeCampaignId);
+          loadAccountsFromBackend();
           return;
         }
       } catch {
@@ -2231,13 +2274,23 @@ export default function App() {
                   <button
                     onClick={async () => {
                       const newCampId = 'camp-' + Date.now();
+                      const initialSenders = inboxes.length > 0 ? inboxes.map((i) => i.email) : DEFAULT_CAMPAIGN_SETTINGS.senderEmails;
+                      const initialCombinedLimit = inboxes.length > 0
+                        ? inboxes.reduce((sum, i) => sum + Math.max(0, Number(i.dailyLimit) || 0), 0)
+                        : DEFAULT_CAMPAIGN_SETTINGS.dailyLimit;
+                      const initialSettings = {
+                        ...DEFAULT_CAMPAIGN_SETTINGS,
+                        senderEmails: initialSenders,
+                        dailyLimit: Math.max(1, initialCombinedLimit || DEFAULT_CAMPAIGN_SETTINGS.dailyLimit)
+                      };
                       const newCamp = {
                         id: newCampId,
                         title: `Outreach Campaign #${campaigns.length + 1}`,
                         status: 'Draft',
+                        dailyLimit: initialSettings.dailyLimit,
                         leads: INITIAL_LEADS,
                         steps: INITIAL_STEPS,
-                        settings: DEFAULT_CAMPAIGN_SETTINGS,
+                        settings: initialSettings,
                         activeTab: 'leads'
                       };
                       try {
@@ -2248,7 +2301,7 @@ export default function App() {
                         setCampaignStatus(saved.status);
                         setLeads(saved.leads || INITIAL_LEADS);
                         setSteps(saved.steps || INITIAL_STEPS);
-                        setCampaignSettings(saved.settings || DEFAULT_CAMPAIGN_SETTINGS);
+                        setCampaignSettings({ ...initialSettings, ...(saved.settings || {}) });
                         setActiveTab('leads');
                         triggerToast('Campaign saved to PostgreSQL!', 'success');
                       } catch (err: any) {
@@ -2267,12 +2320,26 @@ export default function App() {
                   <div
                     key={camp.id}
                     onClick={() => {
+                      const selectedSenders = Array.isArray(camp.settings?.senderEmails) && camp.settings.senderEmails.length > 0
+                        ? camp.settings.senderEmails
+                        : (inboxes.length > 0 ? inboxes.map((i) => i.email) : DEFAULT_CAMPAIGN_SETTINGS.senderEmails);
+                      const combinedCap = inboxes
+                        .filter((i) => selectedSenders.includes(i.email))
+                        .reduce((sum, i) => sum + Math.max(0, Number(i.dailyLimit) || 0), 0);
+                      const savedDailyLimit = Number(camp.settings?.dailyLimit) > 0
+                        ? Number(camp.settings.dailyLimit)
+                        : (Number(camp.dailyLimit) > 0 ? Number(camp.dailyLimit) : Math.max(1, combinedCap || DEFAULT_CAMPAIGN_SETTINGS.dailyLimit));
                       setActiveCampaignId(camp.id);
                       setCampaignTitle(camp.title);
                       setCampaignStatus(camp.status || 'Draft');
                       setLeads(camp.leads || INITIAL_LEADS);
                       setSteps(camp.steps || INITIAL_STEPS);
-                      setCampaignSettings({ ...DEFAULT_CAMPAIGN_SETTINGS, ...(camp.settings || {}) });
+                      setCampaignSettings({
+                        ...DEFAULT_CAMPAIGN_SETTINGS,
+                        ...(camp.settings || {}),
+                        senderEmails: selectedSenders,
+                        dailyLimit: savedDailyLimit
+                      });
                       setActiveTab('leads');
                     }}
                     className="bg-white border border-slate-200 hover:border-blue-400 rounded-2xl p-5 shadow-xs cursor-pointer transition-all flex flex-col gap-4 group"
@@ -2898,9 +2965,28 @@ export default function App() {
                                   <div className="text-xs text-slate-500">{acc.senderName} · {acc.host}:{acc.port}</div>
                                 </div>
                               </div>
-                              <span className="text-xs font-semibold text-slate-600 bg-white border border-slate-200 px-2.5 py-1 rounded-lg">
-                                Limit: {acc.dailyLimit}/day
-                              </span>
+                              {(() => {
+                                const limitNum = Math.max(1, Number(acc.dailyLimit) || 0);
+                                const sentNum = Math.max(0, Number(acc.sentToday) || 0);
+                                const atCap = sentNum >= limitNum;
+                                return (
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <span
+                                      className={`text-[11px] font-semibold px-2 py-1 rounded-lg border tabular-nums ${
+                                        atCap
+                                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                          : 'bg-slate-50 text-slate-600 border-slate-200'
+                                      }`}
+                                      title="Emails sent today (UTC) vs this inbox's daily limit"
+                                    >
+                                      Today: {sentNum}/{limitNum}
+                                    </span>
+                                    <span className="text-xs font-semibold text-slate-600 bg-white border border-slate-200 px-2.5 py-1 rounded-lg tabular-nums">
+                                      Limit: {limitNum}/day
+                                    </span>
+                                  </div>
+                                );
+                              })()}
                             </label>
                           );
                         })}
@@ -2914,12 +3000,16 @@ export default function App() {
                           <Zap className="w-4 h-4 text-orange-500" /> Sending Limits &amp; Throttling
                         </h3>
                         {(() => {
-                          const combinedCapacity = inboxes
-                            .filter((acc) => campaignSettings.senderEmails.includes(acc.email))
-                            .reduce((sum, acc) => sum + (Number(acc.dailyLimit) || 50), 0);
+                          const selectedAccounts = inboxes.filter((acc) => campaignSettings.senderEmails.includes(acc.email));
+                          const combinedCapacity = selectedAccounts.reduce((sum, acc) => sum + Math.max(0, Number(acc.dailyLimit) || 0), 0);
+                          const selectedSentToday = selectedAccounts.reduce((sum, acc) => sum + Math.max(0, Number(acc.sentToday) || 0), 0);
                           return (
-                            <div className="flex items-center gap-2 text-xs text-slate-500">
-                              <span>Selected inbox capacity: <strong className="text-slate-900 tabular-nums">{combinedCapacity.toLocaleString()}/day</strong></span>
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                              <span>
+                                Combined inbox capacity:{' '}
+                                <strong className="text-slate-900 tabular-nums">{combinedCapacity.toLocaleString()}/day</strong>
+                                {' '}({selectedAccounts.length} inboxes · {selectedSentToday} sent today UTC)
+                              </span>
                               <button
                                 type="button"
                                 onClick={() => navigateTo('/sending-inboxes')}
@@ -2934,7 +3024,7 @@ export default function App() {
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         <div className="flex flex-col gap-2">
-                          <label className="text-xs font-semibold text-slate-700">Max Emails Per Day (Custom Limit)</label>
+                          <label className="text-xs font-semibold text-slate-700">Campaign Max Emails Per Day (UTC Calendar Day)</label>
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
@@ -2991,7 +3081,7 @@ export default function App() {
                               onClick={() => {
                                 const combined = inboxes
                                   .filter((acc) => campaignSettings.senderEmails.includes(acc.email))
-                                  .reduce((sum, acc) => sum + (Number(acc.dailyLimit) || 50), 0);
+                                  .reduce((sum, acc) => sum + Math.max(0, Number(acc.dailyLimit) || 0), 0);
                                 if (combined > 0) {
                                   setCampaignSettings((prev) => ({ ...prev, dailyLimit: combined }));
                                   setSaveState('Saved just now');
@@ -3001,6 +3091,9 @@ export default function App() {
                             >
                               Match Inbox Capacity
                             </button>
+                          </div>
+                          <div className="text-[11px] text-slate-500 leading-relaxed">
+                            Per-mailbox limits are checked fresh from PostgreSQL on every send. If one inbox reaches its limit, only that inbox is skipped while other selected inboxes keep rotating. Daily counters reset at 00:00 UTC.
                           </div>
                         </div>
 
@@ -3164,15 +3257,17 @@ export default function App() {
                               <Rocket className="w-4 h-4" />
                               <span>
                                 {isLaunching
-                                  ? 'Launching Campaign...'
+                                  ? (campaignStatus === 'Paused' ? 'Resuming Campaign...' : 'Launching Campaign...')
                                   : campaignStatus === 'Active'
                                   ? 'Pause Campaign'
+                                  : campaignStatus === 'Paused'
+                                  ? 'Resume Campaign'
                                   : 'Launch Campaign Now'}
                               </span>
                             </button>
 
                             <p className="text-[11px] text-slate-500 leading-relaxed">
-                              Launching dispatches personalized emails with Spintax &amp; Merge Tags via Stalwart SMTP (port 587 · STARTTLS), appends sent copies to IMAP Sent, and logs live progress in Analytics &amp; Unibox.
+                              Launching dispatches personalized emails with Spintax &amp; Merge Tags via each inbox&apos;s saved Stalwart SMTP settings, appends sent copies to IMAP Sent, and logs live progress in Analytics &amp; Unibox.
                             </p>
                           </>
                         );
@@ -3341,17 +3436,18 @@ export default function App() {
                     {[
                       { label: 'Total Leads', value: String(leads.length), color: 'text-slate-900' },
                       { label: 'Queued / Pending', value: String(campaignRunStatus.pending), color: 'text-blue-600' },
-                      { label: 'Emails Sent', value: String(campaignRunStatus.sent), color: 'text-emerald-600' },
+                      { label: 'Lifetime Sent', value: String(campaignRunStatus.sent), color: 'text-emerald-600' },
+                      {
+                        label: `Sent Today (UTC)`,
+                        value: `${campaignRunStatus.sentToday ?? 0} / ${campaignRunStatus.activeDailyLimit || campaignSettings.dailyLimit}`,
+                        color: 'text-indigo-600'
+                      },
                       { label: 'Failed', value: String(campaignRunStatus.failed), color: 'text-rose-600' },
                       {
-                        label: 'Delivery Rate',
-                        value:
-                          campaignRunStatus.sent + campaignRunStatus.failed > 0
-                            ? `${Math.round((campaignRunStatus.sent / (campaignRunStatus.sent + campaignRunStatus.failed)) * 100)}%`
-                            : '0%',
+                        label: 'Inbox Capacity',
+                        value: `${campaignRunStatus.combinedInboxCapacity || inboxes.filter((acc) => campaignSettings.senderEmails.includes(acc.email)).reduce((s, a) => s + Math.max(0, Number(a.dailyLimit) || 0), 0)}/day`,
                         color: 'text-slate-900'
-                      },
-                      { label: 'Active Senders', value: String(campaignSettings.senderEmails.length), color: 'text-indigo-600' }
+                      }
                     ].map((kpi, idx) => (
                       <div key={idx} className="bg-white border border-slate-200 rounded-2xl p-4 shadow-2xs flex flex-col justify-between">
                         <span className="text-xs font-medium text-slate-500">{kpi.label}</span>
@@ -4056,11 +4152,11 @@ export default function App() {
                     <p className="text-xs text-slate-500 mt-1 tabular-nums">
                       All settings &amp; encrypted passwords are stored in PostgreSQL and shared across all browsers · Combined capacity:{' '}
                       <strong className="text-slate-900">
-                        {inboxes.reduce((sum, i) => sum + (Number(i.dailyLimit) || 50), 0).toLocaleString()} emails/day
+                        {inboxes.reduce((sum, i) => sum + Math.max(0, Number(i.dailyLimit) || 0), 0).toLocaleString()} emails/day
                       </strong>{' '}
-                      · Sent today:{' '}
+                      · Sent today (UTC):{' '}
                       <strong className="text-slate-900">
-                        {inboxes.reduce((sum, i) => sum + (Number(i.sentToday) || 0), 0).toLocaleString()}
+                        {inboxes.reduce((sum, i) => sum + Math.max(0, Number(i.sentToday) || 0), 0).toLocaleString()}
                       </strong>
                     </p>
                   </div>
@@ -4220,7 +4316,7 @@ export default function App() {
                 {/* Per-Inbox Full Settings & Credentials Editor Cards */}
                 <div className="flex flex-col gap-4">
                   {inboxes.map((i) => {
-                    const pct = Math.min(100, Math.round(((i.sentToday || 0) / Math.max(1, i.dailyLimit || 50)) * 100));
+                    const pct = Math.min(100, Math.round(((Number(i.sentToday) || 0) / Math.max(1, Number(i.dailyLimit) || 1)) * 100));
                     const passDraft = inboxPasswordDrafts[i.email] || '';
                     const isPassVisible = Boolean(visibleInboxPasswords[i.email]);
                     const testResult = inboxTestResults[i.email];
