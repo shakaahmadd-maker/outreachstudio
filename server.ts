@@ -1752,21 +1752,20 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
 
   console.log(`[SMTP] Sending email from ${effectiveFrom} (auth: ${authUser}) to ${recipientEmail} via ${smtpHost}:${smtpPort} (${smtpSecure ? 'SSL/TLS' : 'STARTTLS'}, secure: ${smtpSecure})`);
 
-  const transporter = nodemailer.createTransport({
-    host: smtpHost,
-    port: smtpPort,
-    secure: smtpSecure,
-    requireTLS: !smtpSecure,
-    connectionTimeout: 10000,
-    greetingTimeout: 10000,
-    socketTimeout: 15000,
-    auth: { user: authUser, pass },
-    tls: { rejectUnauthorized: false, servername: smtpHost }
-  });
+  const createSmtpTransporter = () =>
+    nodemailer.createTransport({
+      host: smtpHost,
+      port: smtpPort,
+      secure: smtpSecure,
+      requireTLS: !smtpSecure,
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 15000,
+      auth: { user: authUser, pass },
+      tls: { rejectUnauthorized: false, servername: smtpHost }
+    });
 
-  await transporter.verify();
-
-  const info = await transporter.sendMail({
+  const mailOptions = {
     from: inbox?.sender_name && effectiveFrom.toLowerCase() === accountEmail.toLowerCase()
       ? `"${inbox.sender_name}" <${effectiveFrom}>`
       : effectiveFrom,
@@ -1784,7 +1783,31 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
       'List-Unsubscribe': `<mailto:${effectiveFrom}?subject=Unsubscribe>`,
       'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'
     }
-  });
+  };
+
+  let info: any;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const transporter = createSmtpTransporter();
+    try {
+      info = await transporter.sendMail(mailOptions);
+      break;
+    } catch (sendErr: any) {
+      const msg = String(sendErr?.message || '');
+      const isTransientDrop = /connection closed unexpectedly|econnreset|etimedout|too many connections|421\b/i.test(msg);
+      if (attempt < 2 && isTransientDrop) {
+        console.warn(`[SMTP] Transient connection drop for ${effectiveFrom} (${msg}); retrying once in 2.5s...`);
+        await new Promise((r) => setTimeout(r, 2500));
+        continue;
+      }
+      throw sendErr;
+    } finally {
+      try {
+        transporter.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
 
   const accepted = Array.isArray(info.accepted) ? info.accepted.map(String) : [];
   const rejected = Array.isArray(info.rejected) ? info.rejected.map(String) : [];
@@ -3571,7 +3594,15 @@ async function startServer() {
         auth: { user: testUser, pass: testPass },
         tls: { rejectUnauthorized: false, servername: testHost }
       });
-      await transporter.verify();
+      try {
+        await transporter.verify();
+      } finally {
+        try {
+          transporter.close();
+        } catch {
+          // ignore
+        }
+      }
 
       res.json({
         success: true,
@@ -5400,7 +5431,11 @@ async function startServer() {
       ]);
 
       const senderChecks = [];
-      for (const email of requestedSenders) {
+      const isTransientThrottleError = (msg: string) =>
+        /connection closed unexpectedly|econnreset|etimedout|epipe|too many connections|421\b/i.test(msg);
+
+      for (let idx = 0; idx < requestedSenders.length; idx++) {
+        const email = requestedSenders[idx];
         const creds = await resolveInboxCredentials(email);
         if (!creds.pass) {
           senderChecks.push({
@@ -5411,10 +5446,20 @@ async function startServer() {
           });
           continue;
         }
-        try {
-          const checkHost = creds.host || diagnosticSmtpHost;
-          const checkPort = Number(creds.port) || diagnosticSmtpPort;
-          const checkSecure = creds.securityMode === 'SSL/TLS';
+
+        // Pace consecutive TLS handshakes so Stalwart's per-IP connection burst throttle isn't tripped
+        if (idx > 0) {
+          await new Promise((r) => setTimeout(r, 450));
+        }
+
+        const checkHost = creds.host || diagnosticSmtpHost;
+        const checkPort = Number(creds.port) || diagnosticSmtpPort;
+        const checkSecure = creds.securityMode === 'SSL/TLS';
+
+        let verifiedOk = false;
+        let lastErrMsg = '';
+
+        for (let attempt = 1; attempt <= 3; attempt++) {
           const transporter = nodemailer.createTransport({
             host: checkHost,
             port: checkPort,
@@ -5425,19 +5470,43 @@ async function startServer() {
             auth: { user: creds.userName || creds.email, pass: creds.pass },
             tls: { rejectUnauthorized: false, servername: checkHost }
           });
-          await transporter.verify();
+          try {
+            await transporter.verify();
+            verifiedOk = true;
+            break;
+          } catch (err: any) {
+            lastErrMsg = err?.message || 'SMTP authentication failed';
+            // Retry ONLY transient TCP/rate-limit drops (never retry 535 auth failures)
+            if (attempt < 3 && isTransientThrottleError(lastErrMsg)) {
+              await new Promise((r) => setTimeout(r, attempt * 2000));
+              continue;
+            }
+            break;
+          } finally {
+            try {
+              transporter.close();
+            } catch {
+              // ignore close errors
+            }
+          }
+        }
+
+        if (verifiedOk) {
           senderChecks.push({
             email,
             hasPassword: true,
             smtpAuthOk: true,
             detail: `Authenticated via ${checkHost}:${checkPort} (${checkSecure ? 'SSL/TLS' : 'STARTTLS'})`
           });
-        } catch (err: any) {
+        } else {
+          const friendlyError = isTransientThrottleError(lastErrMsg)
+            ? `${lastErrMsg} (Stalwart per-IP connection rate limit hit during rapid check — credentials are likely fine; retry or raise Stalwart server.throttle / whitelist your Docker IP)`
+            : lastErrMsg;
           senderChecks.push({
             email,
             hasPassword: true,
             smtpAuthOk: false,
-            error: err.message || 'SMTP authentication failed'
+            error: friendlyError
           });
         }
       }
