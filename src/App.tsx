@@ -65,7 +65,10 @@ import {
   Columns,
   PanelLeftClose,
   PanelLeftOpen,
-  Inbox
+  Inbox,
+  Folder,
+  FolderPlus,
+  PenSquare
 } from 'lucide-react';
 import {
   AreaChart,
@@ -284,6 +287,8 @@ export default function App() {
     status: string;
     total: number;
     sent: number;
+    deliveredCount?: number;
+    deliveryRate?: number;
     sentToday?: number;
     activeDailyLimit?: number;
     combinedInboxCapacity?: number;
@@ -291,14 +296,35 @@ export default function App() {
     todayDateUtc?: string;
     inboxQuotas?: Array<{ email: string; dailyLimit: number; sentToday: number; remaining: number }>;
     failed: number;
+    bouncedCount?: number;
+    spamBounceCount?: number;
+    inboxBounceCount?: number;
+    undeliveredCount?: number;
+    undeliveredEmails?: Array<{
+      id: string;
+      leadEmail: string;
+      leadName: string;
+      senderEmail: string;
+      detectedAt: string;
+      sourceFolder: 'spam' | 'inbox' | 'smtp';
+      bounceType: 'hard' | 'soft';
+      category: string;
+      smtpCode?: string;
+      reason: string;
+      bounceSubject: string;
+      uniboxMessageId?: string;
+    }>;
+    undeliveredByReason?: Array<{ category: string; count: number; bounceType: 'hard' | 'soft' }>;
     pending: number;
-    leadStatuses: Record<string, { status: string; sender?: string; variant?: string; sentAt?: string; error?: string }>;
+    leadStatuses: Record<string, { status: string; sender?: string; variant?: string; sentAt?: string; error?: string; bounceCategory?: string; bounceFolder?: string }>;
     logs: any[];
   }>({
     exists: false,
     status: 'Draft',
     total: 0,
     sent: 0,
+    deliveredCount: 0,
+    deliveryRate: 0,
     sentToday: 0,
     activeDailyLimit: 0,
     combinedInboxCapacity: 0,
@@ -306,12 +332,19 @@ export default function App() {
     todayDateUtc: '',
     inboxQuotas: [],
     failed: 0,
+    bouncedCount: 0,
+    spamBounceCount: 0,
+    inboxBounceCount: 0,
+    undeliveredCount: 0,
+    undeliveredEmails: [],
+    undeliveredByReason: [],
     pending: 0,
     leadStatuses: {},
     logs: []
   });
   const [campaignDiagnostics, setCampaignDiagnostics] = useState<any | null>(null);
   const [isCheckingCampaignDiagnostics, setIsCheckingCampaignDiagnostics] = useState(false);
+  const [isScanningBounces, setIsScanningBounces] = useState(false);
   const [saveState, setSaveState] = useState('Saved just now');
   const [toast, setToast] = useState<{ message: string; type: string } | null>(null);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
@@ -882,7 +915,7 @@ export default function App() {
   const [isDispatching, setIsDispatching] = useState<boolean>(false);
 
   // Unibox state
-  const [uniboxFolder, setUniboxFolder] = useState<'inbox' | 'sent' | 'spam' | 'aliases' | 'all'>('inbox');
+  const [uniboxFolder, setUniboxFolder] = useState<string>('inbox');
   const [uniboxAccount, setUniboxAccount] = useState<string>('All Mailboxes');
   const [uniboxMessages, setUniboxMessages] = useState<any[]>([]);
   const [uniboxCounts, setUniboxCounts] = useState<{ inbox: number; sent: number; spam: number; aliases: number; all: number }>({
@@ -892,6 +925,26 @@ export default function App() {
     aliases: 0,
     all: 0
   });
+  const [uniboxCustomFolders, setUniboxCustomFolders] = useState<Array<{ id: number; slug: string; name: string; color: string; count: number }>>([]);
+  const [showCreateFolderForm, setShowCreateFolderForm] = useState<boolean>(false);
+  const [newFolderName, setNewFolderName] = useState<string>('');
+  const [newFolderColor, setNewFolderColor] = useState<string>('blue');
+  const [isSavingFolder, setIsSavingFolder] = useState<boolean>(false);
+  const [confirmDeleteFolderId, setConfirmDeleteFolderId] = useState<number | null>(null);
+  const [deletingFolderId, setDeletingFolderId] = useState<number | null>(null);
+
+  // Dedicated Single Email Sender Page (/send-email) state
+  const [composeSenderEmail, setComposeSenderEmail] = useState<string>('');
+  const [composeFromAlias, setComposeFromAlias] = useState<string>('');
+  const [composeRecipientEmail, setComposeRecipientEmail] = useState<string>('');
+  const [composeSubject, setComposeSubject] = useState<string>('');
+  const [composeBody, setComposeBody] = useState<string>('');
+  const [composeIsHtml, setComposeIsHtml] = useState<boolean>(false);
+  const [isSendingSingleEmail, setIsSendingSingleEmail] = useState<boolean>(false);
+  const [composeError, setComposeError] = useState<string>('');
+  const [composeSuccessNote, setComposeSuccessNote] = useState<string>('');
+  const [recentSingleSends, setRecentSingleSends] = useState<Array<{ id: string; sender: string; recipient: string; subject: string; sentAt: string }>>([]);
+
   const [uniboxAliases, setUniboxAliases] = useState<Array<{ id: number; alias_email: string; target_account_email: string; display_name?: string }>>([]);
   const [detectedUniboxAliases, setDetectedUniboxAliases] = useState<string[]>([]);
   const [showAliasManager, setShowAliasManager] = useState<boolean>(false);
@@ -907,6 +960,165 @@ export default function App() {
   const [isMovingUniboxMsg, setIsMovingUniboxMsg] = useState<boolean>(false);
   const [replyText, setReplyText] = useState<string>('');
 
+  const openSendEmailPage = (preselectedSender?: string) => {
+    const fallbackSender =
+      preselectedSender ||
+      (uniboxAccount && uniboxAccount !== 'All Mailboxes' && uniboxAccount !== 'Aliases Only' && inboxes.some((i) => i.email.toLowerCase() === uniboxAccount.toLowerCase())
+        ? uniboxAccount
+        : composeSenderEmail || inboxes[0]?.email || 'edward@myclass.website');
+    setComposeSenderEmail(fallbackSender);
+    setComposeFromAlias('');
+    setComposeError('');
+    setComposeSuccessNote('');
+    navigateTo('/send-email');
+    fetchUniboxAliases();
+  };
+
+  useEffect(() => {
+    if (currentPath === '/send-email') {
+      fetchUniboxAliases();
+      if (!composeSenderEmail && inboxes.length > 0) {
+        setComposeSenderEmail(inboxes[0].email);
+      }
+    }
+  }, [currentPath, inboxes.length]);
+
+  const handleSendSingleEmail = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const sender = (composeSenderEmail || inboxes[0]?.email || '').trim();
+    const recipient = composeRecipientEmail.trim();
+    const subject = composeSubject.trim();
+    const body = composeBody;
+
+    if (!sender) {
+      setComposeError('Please choose a sending inbox.');
+      return;
+    }
+    if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
+      setComposeError('Please enter a valid recipient email address.');
+      return;
+    }
+    if (!subject) {
+      setComposeError('Please enter an email subject.');
+      return;
+    }
+    if (!body.trim()) {
+      setComposeError('Please write a message before sending.');
+      return;
+    }
+
+    setComposeError('');
+    setComposeSuccessNote('');
+    setIsSendingSingleEmail(true);
+    try {
+      const effectiveSender = composeFromAlias && composeFromAlias.toLowerCase() !== sender.toLowerCase() ? composeFromAlias : sender;
+      const res = await fetch('/api/unibox/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          senderEmail: sender,
+          fromAliasEmail: composeFromAlias && composeFromAlias.toLowerCase() !== sender.toLowerCase() ? composeFromAlias : undefined,
+          recipientEmail: recipient,
+          subject,
+          body,
+          isHtml: composeIsHtml
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to send email');
+      }
+      const successMsg = `Sent to ${recipient} from ${effectiveSender} (${data.smtpResponse || '250 OK'}).`;
+      triggerToast(successMsg, 'success');
+      setComposeSuccessNote(successMsg);
+      setRecentSingleSends((prev) => [
+        {
+          id: data.messageId || `single-${Date.now()}`,
+          sender: effectiveSender,
+          recipient,
+          subject,
+          sentAt: new Date().toISOString()
+        },
+        ...prev
+      ].slice(0, 10));
+      setComposeRecipientEmail('');
+      setComposeSubject('');
+      setComposeBody('');
+      loadAccountsFromBackend();
+    } catch (err: any) {
+      setComposeError(err.message || 'Could not send email');
+    } finally {
+      setIsSendingSingleEmail(false);
+    }
+  };
+
+  const fetchUniboxFolders = async () => {
+    try {
+      const res = await fetch('/api/unibox/folders');
+      const data = await res.json();
+      if (data.success && Array.isArray(data.folders)) {
+        setUniboxCustomFolders(data.folders);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCreateUniboxFolder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = newFolderName.trim();
+    if (!name) {
+      triggerToast('Enter a folder name.', 'warning');
+      return;
+    }
+    setIsSavingFolder(true);
+    try {
+      const res = await fetch('/api/unibox/folders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, color: newFolderColor })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to create folder');
+      }
+      setNewFolderName('');
+      setShowCreateFolderForm(false);
+      await fetchUniboxMessages();
+      await fetchUniboxFolders();
+      if (data.folder?.slug) {
+        setUniboxFolder(data.folder.slug);
+      }
+      triggerToast(`Created folder "${data.folder?.name || name}".`, 'success');
+    } catch (err: any) {
+      triggerToast(err.message || 'Could not create folder', 'error');
+    } finally {
+      setIsSavingFolder(false);
+    }
+  };
+
+  const handleDeleteUniboxFolder = async (folder: { id: number; slug: string; name: string }) => {
+    setDeletingFolderId(folder.id);
+    try {
+      const res = await fetch(`/api/unibox/folders/${folder.id}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to delete folder');
+      }
+      setConfirmDeleteFolderId(null);
+      if (uniboxFolder === folder.slug) {
+        setUniboxFolder('inbox');
+      }
+      await fetchUniboxFolders();
+      await fetchUniboxMessages();
+      triggerToast(data.message || `Deleted folder "${folder.name}".`, 'info');
+    } catch (err: any) {
+      triggerToast(err.message || 'Could not delete folder', 'error');
+    } finally {
+      setDeletingFolderId(null);
+    }
+  };
+
   const fetchUniboxAliases = async () => {
     try {
       const res = await fetch('/api/unibox/aliases');
@@ -921,7 +1133,7 @@ export default function App() {
 
   const fetchUniboxMessages = async () => {
     try {
-      const res = await fetch(`/api/unibox/messages?folder=${uniboxFolder}&account=${encodeURIComponent(uniboxAccount)}`);
+      const res = await fetch(`/api/unibox/messages?folder=${encodeURIComponent(uniboxFolder)}&account=${encodeURIComponent(uniboxAccount)}`);
       const data = await res.json();
       if (data.counts) {
         setUniboxCounts({
@@ -931,6 +1143,9 @@ export default function App() {
           aliases: data.counts.aliases || 0,
           all: data.counts.all || 0
         });
+      }
+      if (Array.isArray(data.customFolders)) {
+        setUniboxCustomFolders(data.customFolders);
       }
       if (Array.isArray(data.detectedAliases)) {
         setDetectedUniboxAliases(data.detectedAliases);
@@ -952,6 +1167,7 @@ export default function App() {
     if (currentPath === '/unibox') {
       fetchUniboxMessages();
       fetchUniboxAliases();
+      fetchUniboxFolders();
     }
   }, [currentPath, uniboxFolder, uniboxAccount]);
 
@@ -1049,8 +1265,8 @@ export default function App() {
     }
   };
 
-  const handleMoveUniboxMessage = async (msg: any, targetFolder: 'inbox' | 'spam') => {
-    if (!msg) return;
+  const handleMoveUniboxMessage = async (msg: any, targetFolder: string) => {
+    if (!msg || !targetFolder) return;
     setIsMovingUniboxMsg(true);
     try {
       const res = await fetch('/api/unibox/move', {
@@ -1066,7 +1282,12 @@ export default function App() {
       const data = await res.json();
       if (data.success) {
         triggerToast(
-          targetFolder === 'inbox' ? 'Moved to Primary Inbox (Not Spam).' : 'Moved message to Spam / Junk.',
+          data.message ||
+            (targetFolder === 'inbox'
+              ? 'Moved to Primary Inbox (Not Spam).'
+              : targetFolder === 'spam'
+                ? 'Moved message to Spam / Junk.'
+                : 'Message moved to folder.'),
           'success'
         );
         await fetchUniboxMessages();
@@ -1969,6 +2190,36 @@ export default function App() {
     }
   };
 
+  const handleScanCampaignBounces = async () => {
+    if (!activeCampaignId) return;
+    setIsScanningBounces(true);
+    try {
+      const res = await fetch(`/api/campaigns/${encodeURIComponent(activeCampaignId)}/scan-bounces`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Bounce scan failed');
+      }
+      await fetchCampaignRunStatus(activeCampaignId);
+      const totalFound = Number(data.undeliveredCount) || 0;
+      const inSpam = Number(data.spamBounceCount) || 0;
+      if (totalFound > 0) {
+        triggerToast(
+          `Detected ${totalFound} undelivered email(s)${inSpam > 0 ? ` (${inSpam} found in Spam folder)` : ''} — reasons listed below.`,
+          'warning'
+        );
+      } else {
+        triggerToast('Inbox & Spam scan complete — no undelivered or bounced emails detected.', 'success');
+      }
+    } catch (err: any) {
+      triggerToast(`Bounce scan failed: ${err.message}`, 'error');
+    } finally {
+      setIsScanningBounces(false);
+    }
+  };
+
   return (
     <div className="h-screen w-screen overflow-hidden bg-[#F8FAFC] text-slate-900 font-sans flex select-none">
       {/* TOAST NOTIFICATION */}
@@ -2036,6 +2287,17 @@ export default function App() {
           >
             <InboxIcon className="w-4 h-4 text-blue-400 shrink-0" />
             {isSidebarOpen && <span>/unibox</span>}
+          </button>
+
+          <button
+            onClick={() => openSendEmailPage()}
+            title="/send-email"
+            className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+              currentPath === '/send-email' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+            }`}
+          >
+            <PenSquare className="w-4 h-4 text-blue-400 shrink-0" />
+            {isSidebarOpen && <span>/send-email</span>}
           </button>
 
           <button
@@ -3287,6 +3549,14 @@ export default function App() {
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <button
+                        onClick={handleScanCampaignBounces}
+                        disabled={isScanningBounces}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        <AlertCircle className={`w-3.5 h-3.5 ${isScanningBounces ? 'animate-spin' : ''}`} />
+                        {isScanningBounces ? 'Scanning Inbox & Spam...' : 'Scan Bounces (Inbox & Spam)'}
+                      </button>
+                      <button
                         onClick={handleRunCampaignDiagnostics}
                         disabled={isCheckingCampaignDiagnostics}
                         className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
@@ -3297,7 +3567,7 @@ export default function App() {
                       {campaignRunStatus.failed > 0 && campaignStatus !== 'Active' && (
                         <button
                           onClick={() => launchCampaignNow(true)}
-                          className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
+                          className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer"
                         >
                           Retry Failed ({campaignRunStatus.failed})
                         </button>
@@ -3432,90 +3702,306 @@ export default function App() {
                     )}
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
-                    {[
-                      { label: 'Total Leads', value: String(leads.length), color: 'text-slate-900' },
-                      { label: 'Queued / Pending', value: String(campaignRunStatus.pending), color: 'text-blue-600' },
-                      { label: 'Lifetime Sent', value: String(campaignRunStatus.sent), color: 'text-emerald-600' },
-                      {
-                        label: `Sent Today (UTC)`,
-                        value: `${campaignRunStatus.sentToday ?? 0} / ${campaignRunStatus.activeDailyLimit || campaignSettings.dailyLimit}`,
-                        color: 'text-indigo-600'
-                      },
-                      { label: 'Failed', value: String(campaignRunStatus.failed), color: 'text-rose-600' },
-                      {
-                        label: 'Inbox Capacity',
-                        value: `${campaignRunStatus.combinedInboxCapacity || inboxes.filter((acc) => campaignSettings.senderEmails.includes(acc.email)).reduce((s, a) => s + Math.max(0, Number(a.dailyLimit) || 0), 0)}/day`,
-                        color: 'text-slate-900'
-                      }
-                    ].map((kpi, idx) => (
-                      <div key={idx} className="bg-white border border-slate-200 rounded-2xl p-4 shadow-2xs flex flex-col justify-between">
-                        <span className="text-xs font-medium text-slate-500">{kpi.label}</span>
-                        <span className={`text-2xl font-bold mt-2 tabular-nums ${kpi.color}`}>{kpi.value}</span>
-                      </div>
-                    ))}
-                  </div>
+                  {(() => {
+                    const undeliveredList = campaignRunStatus.undeliveredEmails || [];
+                    const undeliveredCount = campaignRunStatus.undeliveredCount ?? undeliveredList.length;
+                    const spamBounces = campaignRunStatus.spamBounceCount ?? undeliveredList.filter((u) => u.sourceFolder === 'spam').length;
+                    const inboxBounces = campaignRunStatus.inboxBounceCount ?? undeliveredList.filter((u) => u.sourceFolder === 'inbox').length;
+                    const smtpFails = campaignRunStatus.failed || 0;
+                    const deliveredCount = campaignRunStatus.deliveredCount ?? Math.max(0, campaignRunStatus.sent - (campaignRunStatus.bouncedCount || 0));
+                    const deliveryRate = campaignRunStatus.deliveryRate ?? (campaignRunStatus.sent + smtpFails > 0 ? Math.round((deliveredCount / (campaignRunStatus.sent + smtpFails)) * 100) : 0);
+                    const undeliveredByEmail = new Map(undeliveredList.map((u) => [u.leadEmail.toLowerCase(), u]));
+                    const reasonBreakdown = campaignRunStatus.undeliveredByReason || [];
 
-                  <div className="bg-white border border-slate-200 rounded-2xl shadow-xs overflow-hidden">
-                    <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
-                      <span className="text-sm font-bold text-slate-900">Dispatch Activity Log</span>
-                      <span className="text-xs text-slate-500">{campaignRunStatus.logs.length} event(s)</span>
-                    </div>
-                    {campaignRunStatus.logs.length === 0 ? (
-                      <div className="p-10 text-center text-sm text-slate-500 flex flex-col items-center gap-3">
-                        <p>No emails dispatched yet for this campaign.</p>
-                        <button
-                          onClick={handleLaunchToggle}
-                          className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
-                        >
-                          <Rocket className="w-3.5 h-3.5" /> Launch Campaign Now
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left border-collapse text-xs">
-                          <thead>
-                            <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase tracking-wider">
-                              <th className="py-3 px-4">Time</th>
-                              <th className="py-3 px-4">Recipient</th>
-                              <th className="py-3 px-4">Sender Inbox</th>
-                              <th className="py-3 px-4">Step / Variant</th>
-                              <th className="py-3 px-4">Subject</th>
-                              <th className="py-3 px-4">Status / SMTP Receipt</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {campaignRunStatus.logs.map((log: any) => (
-                              <tr key={log.id} className="hover:bg-slate-50">
-                                <td className="py-3 px-4 text-slate-500 whitespace-nowrap tabular-nums">
-                                  {new Date(log.timestamp).toLocaleTimeString()}
-                                </td>
-                                <td className="py-3 px-4 font-semibold text-slate-900 font-mono">{log.leadEmail}</td>
-                                <td className="py-3 px-4 text-slate-600 font-mono">{log.senderEmail}</td>
-                                <td className="py-3 px-4 text-slate-600">Step {log.stepNumber} · {log.variantLabel}</td>
-                                <td className="py-3 px-4 text-slate-700 max-w-xs truncate">{log.subject}</td>
-                                <td className="py-3 px-4">
-                                  {log.status === 'sent' ? (
-                                    <div className="flex flex-col gap-0.5">
-                                      <span className="text-emerald-700 font-bold">Sent</span>
-                                      {log.smtpResponse && <span className="text-[11px] font-mono text-slate-500">{log.smtpResponse}</span>}
-                                    </div>
-                                  ) : log.status === 'failed' ? (
-                                    <div className="flex flex-col gap-0.5">
-                                      <span className="text-rose-700 font-bold">Failed</span>
-                                      {log.error && <span className="text-[11px] font-mono text-rose-600">{log.error}</span>}
-                                    </div>
-                                  ) : (
-                                    <span className="text-amber-700 font-bold">Skipped</span>
-                                  )}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
+                    return (
+                      <>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                          {[
+                            { label: 'Total Leads', value: String(leads.length), sub: `${campaignRunStatus.pending} queued / pending`, color: 'text-slate-900' },
+                            { label: 'Lifetime Sent', value: String(campaignRunStatus.sent), sub: `Net delivered: ${deliveredCount}`, color: 'text-emerald-600' },
+                            {
+                              label: 'Sent Today (UTC)',
+                              value: `${campaignRunStatus.sentToday ?? 0} / ${campaignRunStatus.activeDailyLimit || campaignSettings.dailyLimit}`,
+                              sub: `Capacity: ${campaignRunStatus.combinedInboxCapacity || inboxes.filter((acc) => campaignSettings.senderEmails.includes(acc.email)).reduce((s, a) => s + Math.max(0, Number(a.dailyLimit) || 0), 0)}/day`,
+                              color: 'text-indigo-600'
+                            },
+                            {
+                              label: 'Undelivered / Bounced',
+                              value: String(undeliveredCount),
+                              sub: undeliveredCount > 0
+                                ? `${spamBounces} in Spam · ${inboxBounces} Inbox · ${smtpFails} SMTP`
+                                : 'No bounces detected',
+                              color: undeliveredCount > 0 ? 'text-rose-600' : 'text-slate-700'
+                            },
+                            {
+                              label: 'Net Delivery Rate',
+                              value: `${deliveryRate}%`,
+                              sub: `${deliveredCount} of ${campaignRunStatus.sent + smtpFails} delivered`,
+                              color: deliveryRate >= 95 || campaignRunStatus.sent === 0 ? 'text-emerald-700' : deliveryRate >= 85 ? 'text-amber-700' : 'text-rose-600'
+                            },
+                            {
+                              label: 'Queued / Pending',
+                              value: String(campaignRunStatus.pending),
+                              sub: `${campaignSettings.senderEmails.length} active senders`,
+                              color: 'text-blue-600'
+                            }
+                          ].map((kpi, idx) => (
+                            <div key={idx} className="bg-white border border-slate-200 rounded-2xl p-4 shadow-2xs flex flex-col justify-between">
+                              <span className="text-xs font-medium text-slate-500">{kpi.label}</span>
+                              <span className={`text-2xl font-bold mt-2 tabular-nums ${kpi.color}`}>{kpi.value}</span>
+                              <span className="text-[11px] text-slate-500 mt-1 tabular-nums">{kpi.sub}</span>
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* Undelivered & Bounced Emails Analytics Card (Includes Spam/Junk Folder Bounces) */}
+                        <div className="bg-white border border-slate-200 rounded-2xl shadow-xs overflow-hidden">
+                          <div className="px-5 py-3.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex flex-wrap items-center gap-2.5">
+                              <span className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                                <AlertCircle className={`w-4 h-4 ${undeliveredCount > 0 ? 'text-rose-600' : 'text-slate-400'}`} />
+                                Undelivered &amp; Bounced Emails ({undeliveredCount})
+                              </span>
+                              {spamBounces > 0 && (
+                                <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-lg bg-amber-50 text-amber-800 border border-amber-200">
+                                  {spamBounces} found in Spam folder
+                                </span>
+                              )}
+                              {inboxBounces > 0 && (
+                                <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-lg bg-orange-50 text-orange-800 border border-orange-200">
+                                  {inboxBounces} in Inbox
+                                </span>
+                              )}
+                              {smtpFails > 0 && (
+                                <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200">
+                                  {smtpFails} SMTP rejected
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={handleScanCampaignBounces}
+                              disabled={isScanningBounces}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${isScanningBounces ? 'animate-spin' : ''}`} />
+                              {isScanningBounces ? 'Scanning...' : 'Scan Inbox & Spam Now'}
+                            </button>
+                          </div>
+
+                          {reasonBreakdown.length > 0 && (
+                            <div className="px-5 py-3 bg-rose-50/40 border-b border-slate-100 flex flex-wrap items-center gap-2 text-xs">
+                              <span className="font-semibold text-slate-700 mr-1">Failure Reasons:</span>
+                              {reasonBreakdown.map((item) => (
+                                <span
+                                  key={item.category}
+                                  className={`px-2.5 py-1 rounded-lg font-semibold border tabular-nums ${
+                                    item.bounceType === 'hard'
+                                      ? 'bg-white text-rose-700 border-rose-200'
+                                      : 'bg-white text-amber-800 border-amber-200'
+                                  }`}
+                                >
+                                  {item.category}: {item.count}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {undeliveredList.length === 0 ? (
+                            <div className="p-6 text-center text-xs text-slate-500">
+                              No undelivered or bounced emails detected for {campaignTitle} yet. Click{' '}
+                              <strong className="text-slate-700">Scan Inbox &amp; Spam Now</strong> to check all selected mailboxes&apos; Spam/Junk and Inbox folders for Delivery Status Notifications (NDRs).
+                            </div>
+                          ) : (
+                            <div className="overflow-x-auto">
+                              <table className="w-full text-left border-collapse text-xs">
+                                <thead>
+                                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase tracking-wider">
+                                    <th className="py-3 px-4">Detected</th>
+                                    <th className="py-3 px-4">Recipient</th>
+                                    <th className="py-3 px-4">Sender Inbox</th>
+                                    <th className="py-3 px-4">Detected In</th>
+                                    <th className="py-3 px-4">Reason &amp; Diagnostic</th>
+                                    <th className="py-3 px-4 text-right">Actions</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {undeliveredList.map((item) => {
+                                    const alreadySuppressed = suppressionList.some(
+                                      (s) => String(s.email || '').toLowerCase() === item.leadEmail.toLowerCase()
+                                    );
+                                    return (
+                                      <tr key={item.id} className="hover:bg-rose-50/30 align-top">
+                                        <td className="py-3 px-4 text-slate-500 whitespace-nowrap tabular-nums">
+                                          {new Date(item.detectedAt).toLocaleString()}
+                                        </td>
+                                        <td className="py-3 px-4">
+                                          <div className="font-semibold text-slate-900 font-mono">{item.leadEmail}</div>
+                                          {item.leadName && item.leadName !== item.leadEmail && (
+                                            <div className="text-[11px] text-slate-500">{item.leadName}</div>
+                                          )}
+                                        </td>
+                                        <td className="py-3 px-4 text-slate-600 font-mono whitespace-nowrap">
+                                          {item.senderEmail || '-'}
+                                        </td>
+                                        <td className="py-3 px-4 whitespace-nowrap">
+                                          {item.sourceFolder === 'spam' ? (
+                                            <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                                              Spam Folder
+                                            </span>
+                                          ) : item.sourceFolder === 'inbox' ? (
+                                            <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold bg-orange-50 text-orange-800 border border-orange-200">
+                                              Inbox Bounce
+                                            </span>
+                                          ) : (
+                                            <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                                              SMTP Reject
+                                            </span>
+                                          )}
+                                        </td>
+                                        <td className="py-3 px-4 max-w-md">
+                                          <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                                            <span className={`font-bold ${item.bounceType === 'hard' ? 'text-rose-700' : 'text-amber-700'}`}>
+                                              {item.category}
+                                            </span>
+                                            <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                              {item.bounceType} bounce
+                                            </span>
+                                            {item.smtpCode && (
+                                              <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-rose-50 text-rose-700">
+                                                SMTP {item.smtpCode}
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="text-[11px] text-slate-700 font-mono break-words leading-relaxed">
+                                            {item.reason}
+                                          </div>
+                                        </td>
+                                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                                          <div className="inline-flex items-center gap-1.5">
+                                            {item.sourceFolder !== 'smtp' && (
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  setUniboxFolder(item.sourceFolder === 'spam' ? 'spam' : 'inbox');
+                                                  navigateTo('/unibox');
+                                                }}
+                                                className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold cursor-pointer"
+                                              >
+                                                View in {item.sourceFolder === 'spam' ? 'Spam' : 'Inbox'}
+                                              </button>
+                                            )}
+                                            <button
+                                              type="button"
+                                              disabled={alreadySuppressed}
+                                              onClick={() => {
+                                                if (alreadySuppressed) return;
+                                                setSuppressionList((prev) => [
+                                                  {
+                                                    id: 'sup-' + Date.now(),
+                                                    email: item.leadEmail.toLowerCase(),
+                                                    reasonType: item.bounceType === 'hard' ? 'hard_bounce' : 'soft_bounce',
+                                                    source: `Campaign Bounce (${campaignTitle})`,
+                                                    details: `${item.category}: ${item.reason}`
+                                                  },
+                                                  ...prev
+                                                ]);
+                                                triggerToast(`Suppressed ${item.leadEmail} (${item.category})`, 'success');
+                                              }}
+                                              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer ${
+                                                alreadySuppressed
+                                                  ? 'bg-slate-50 text-slate-400 border-slate-200 cursor-default'
+                                                  : 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200'
+                                              }`}
+                                            >
+                                              {alreadySuppressed ? 'Suppressed' : 'Suppress'}
+                                            </button>
+                                          </div>
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="bg-white border border-slate-200 rounded-2xl shadow-xs overflow-hidden">
+                          <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
+                            <span className="text-sm font-bold text-slate-900">Dispatch Activity Log</span>
+                            <span className="text-xs text-slate-500">{campaignRunStatus.logs.length} event(s)</span>
+                          </div>
+                          {campaignRunStatus.logs.length === 0 ? (
+                            <div className="p-10 text-center text-sm text-slate-500 flex flex-col items-center gap-3">
+                              <p>No emails dispatched yet for this campaign.</p>
+                              <button
+                                onClick={handleLaunchToggle}
+                                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
+                              >
+                                <Rocket className="w-3.5 h-3.5" /> Launch Campaign Now
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="overflow-x-auto">
+                              <table className="w-full text-left border-collapse text-xs">
+                                <thead>
+                                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase tracking-wider">
+                                    <th className="py-3 px-4">Time</th>
+                                    <th className="py-3 px-4">Recipient</th>
+                                    <th className="py-3 px-4">Sender Inbox</th>
+                                    <th className="py-3 px-4">Step / Variant</th>
+                                    <th className="py-3 px-4">Subject</th>
+                                    <th className="py-3 px-4">Status / SMTP Receipt</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {campaignRunStatus.logs.map((log: any) => {
+                                    const bounceMatch = log.leadEmail ? undeliveredByEmail.get(String(log.leadEmail).toLowerCase()) : undefined;
+                                    return (
+                                      <tr key={log.id} className="hover:bg-slate-50">
+                                        <td className="py-3 px-4 text-slate-500 whitespace-nowrap tabular-nums">
+                                          {new Date(log.timestamp).toLocaleTimeString()}
+                                        </td>
+                                        <td className="py-3 px-4 font-semibold text-slate-900 font-mono">{log.leadEmail}</td>
+                                        <td className="py-3 px-4 text-slate-600 font-mono">{log.senderEmail}</td>
+                                        <td className="py-3 px-4 text-slate-600">Step {log.stepNumber} · {log.variantLabel}</td>
+                                        <td className="py-3 px-4 text-slate-700 max-w-xs truncate">{log.subject}</td>
+                                        <td className="py-3 px-4">
+                                          {log.status === 'sent' && bounceMatch ? (
+                                            <div className="flex flex-col gap-0.5">
+                                              <span className="text-rose-700 font-bold">
+                                                Undelivered ({bounceMatch.sourceFolder === 'spam' ? 'Spam Bounce' : 'Bounced'})
+                                              </span>
+                                              <span className="text-[11px] font-mono text-rose-600 max-w-xs truncate" title={bounceMatch.reason}>
+                                                {bounceMatch.category}: {bounceMatch.reason}
+                                              </span>
+                                            </div>
+                                          ) : log.status === 'sent' ? (
+                                            <div className="flex flex-col gap-0.5">
+                                              <span className="text-emerald-700 font-bold">Sent</span>
+                                              {log.smtpResponse && <span className="text-[11px] font-mono text-slate-500">{log.smtpResponse}</span>}
+                                            </div>
+                                          ) : log.status === 'failed' ? (
+                                            <div className="flex flex-col gap-0.5">
+                                              <span className="text-rose-700 font-bold">Failed</span>
+                                              {log.error && <span className="text-[11px] font-mono text-rose-600">{log.error}</span>}
+                                            </div>
+                                          ) : (
+                                            <span className="text-amber-700 font-bold">Skipped</span>
+                                          )}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
               )}
             </div>
@@ -3843,6 +4329,14 @@ export default function App() {
                   </div>
 
                   <div className="p-3 border-b border-slate-100 space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => openSendEmailPage()}
+                      className="w-full py-2 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center justify-center gap-2 shadow-xs transition cursor-pointer"
+                    >
+                      <PenSquare className="w-3.5 h-3.5" />
+                      <span>Compose / Send Email</span>
+                    </button>
                     <div>
                       <label className="text-[11px] font-semibold text-slate-400 block mb-1">Mailbox or Alias</label>
                       <select
@@ -3949,21 +4443,171 @@ export default function App() {
                       </div>
                       <span className="text-xs font-mono tabular-nums text-slate-400">{uniboxCounts.all}</span>
                     </button>
+
+                    {/* Custom Folders Section */}
+                    <div className="pt-3 mt-2 border-t border-slate-100">
+                      <div className="px-2 pb-1.5 flex items-center justify-between">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Folders</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowCreateFolderForm((v) => !v);
+                            setConfirmDeleteFolderId(null);
+                          }}
+                          className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 inline-flex items-center gap-1 cursor-pointer"
+                          title="Create new folder"
+                        >
+                          <FolderPlus className="w-3.5 h-3.5" />
+                          <span>{showCreateFolderForm ? 'Close' : 'New'}</span>
+                        </button>
+                      </div>
+
+                      {showCreateFolderForm && (
+                        <form onSubmit={handleCreateUniboxFolder} className="mb-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                          <input
+                            type="text"
+                            value={newFolderName}
+                            onChange={(e) => setNewFolderName(e.target.value)}
+                            placeholder="Folder name (e.g. Interested)"
+                            maxLength={60}
+                            autoFocus
+                            className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-900 outline-none focus:border-blue-500"
+                          />
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              {[
+                                { id: 'blue', dot: 'bg-blue-500' },
+                                { id: 'emerald', dot: 'bg-emerald-500' },
+                                { id: 'amber', dot: 'bg-amber-500' },
+                                { id: 'rose', dot: 'bg-rose-500' },
+                                { id: 'violet', dot: 'bg-violet-500' },
+                                { id: 'slate', dot: 'bg-slate-500' }
+                              ].map((c) => (
+                                <button
+                                  key={c.id}
+                                  type="button"
+                                  onClick={() => setNewFolderColor(c.id)}
+                                  aria-label={`Color ${c.id}`}
+                                  className={`w-4 h-4 rounded-full ${c.dot} cursor-pointer transition ${
+                                    newFolderColor === c.id ? 'ring-2 ring-offset-1 ring-slate-900 scale-110' : 'opacity-65 hover:opacity-100'
+                                  }`}
+                                />
+                              ))}
+                            </div>
+                            <button
+                              type="submit"
+                              disabled={isSavingFolder}
+                              className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              {isSavingFolder ? 'Adding...' : 'Create'}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      {uniboxCustomFolders.length === 0 ? (
+                        <p className="px-2 py-1 text-[11px] text-slate-400">
+                          No custom folders yet. Click <strong>New</strong> to organize replies.
+                        </p>
+                      ) : (
+                        <div className="space-y-1">
+                          {uniboxCustomFolders.map((cf) => {
+                            const isActive = uniboxFolder === cf.slug;
+                            const iconColorClass =
+                              cf.color === 'emerald'
+                                ? 'text-emerald-600'
+                                : cf.color === 'amber'
+                                  ? 'text-amber-600'
+                                  : cf.color === 'rose'
+                                    ? 'text-rose-600'
+                                    : cf.color === 'violet'
+                                      ? 'text-violet-600'
+                                      : cf.color === 'slate'
+                                        ? 'text-slate-500'
+                                        : 'text-blue-600';
+                            const isConfirming = confirmDeleteFolderId === cf.id;
+                            return (
+                              <div key={cf.id} className="group flex flex-col">
+                                <div
+                                  className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[13px] font-medium transition ${
+                                    isActive ? 'bg-blue-50 text-blue-700' : 'text-slate-700 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => setUniboxFolder(cf.slug)}
+                                    className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer"
+                                  >
+                                    <Folder className={`w-4 h-4 shrink-0 ${iconColorClass}`} />
+                                    <span className="truncate">{cf.name}</span>
+                                  </button>
+                                  <div className="flex items-center gap-1.5 shrink-0 ml-1">
+                                    <span className="text-xs font-mono tabular-nums text-slate-400">{cf.count}</span>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setConfirmDeleteFolderId(isConfirming ? null : cf.id);
+                                      }}
+                                      title={`Delete folder "${cf.name}"`}
+                                      className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+                                {isConfirming && (
+                                  <div className="mx-1 mt-1 mb-1 p-2 rounded-lg bg-rose-50 border border-rose-200 flex items-center justify-between gap-2 text-[11px]">
+                                    <span className="text-rose-800 font-medium">Delete folder?</span>
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteFolderId(null)}
+                                        className="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 font-semibold cursor-pointer"
+                                      >
+                                        Cancel
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={deletingFolderId === cf.id}
+                                        onClick={() => handleDeleteUniboxFolder(cf)}
+                                        className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold cursor-pointer disabled:opacity-50"
+                                      >
+                                        {deletingFolderId === cf.id ? '...' : 'Delete'}
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
                   </nav>
                 </aside>
 
                 {/* 2. MIDDLE PANE - MESSAGE LIST */}
                 <section className="w-80 shrink-0 border-r border-slate-200 flex flex-col bg-white">
                   <div className="h-14 px-4 border-b border-slate-200 flex items-center justify-between">
-                    <h3 className="font-bold text-sm capitalize text-slate-800">
-                      {uniboxFolder === 'spam' ? 'Spam / Junk' : uniboxFolder === 'aliases' ? 'Alias' : uniboxFolder} Messages ({uniboxMessages.length})
+                    <h3 className="font-bold text-sm text-slate-800 truncate">
+                      {(() => {
+                        const matchedCustom = uniboxCustomFolders.find((f) => f.slug === uniboxFolder);
+                        if (matchedCustom) return `${matchedCustom.name} (${uniboxMessages.length})`;
+                        if (uniboxFolder === 'spam') return `Spam / Junk Messages (${uniboxMessages.length})`;
+                        if (uniboxFolder === 'aliases') return `Alias Messages (${uniboxMessages.length})`;
+                        return `${uniboxFolder.charAt(0).toUpperCase() + uniboxFolder.slice(1)} Messages (${uniboxMessages.length})`;
+                      })()}
                     </h3>
                   </div>
                   <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
                     {uniboxMessages.length === 0 ? (
                       <div className="p-8 text-center text-slate-400 text-xs space-y-2">
                         <p>
-                          No messages found in {uniboxFolder === 'spam' ? 'Spam / Junk' : uniboxFolder === 'aliases' ? 'Aliases' : uniboxFolder}. Click "Sync Now" above to fetch from Stalwart IMAP.
+                          No messages found in{' '}
+                          {uniboxCustomFolders.find((f) => f.slug === uniboxFolder)?.name ||
+                            (uniboxFolder === 'spam' ? 'Spam / Junk' : uniboxFolder === 'aliases' ? 'Aliases' : uniboxFolder)}
+                          .
                         </p>
                         {uniboxFolder === 'aliases' && (
                           <button
@@ -4030,13 +4674,43 @@ export default function App() {
                               </>
                             )}
                             <span>·</span>
-                            <span className={`capitalize font-semibold ${selectedUniboxMsg.folder === 'spam' ? 'text-rose-600' : 'text-slate-600'}`}>
-                              {selectedUniboxMsg.folder === 'spam' ? 'Spam / Junk' : selectedUniboxMsg.folder}
+                            <span className={`font-semibold ${selectedUniboxMsg.folder === 'spam' ? 'text-rose-600' : 'text-slate-600'}`}>
+                              {uniboxCustomFolders.find((f) => f.slug === selectedUniboxMsg.folder)?.name ||
+                                (selectedUniboxMsg.folder === 'spam'
+                                  ? 'Spam / Junk'
+                                  : String(selectedUniboxMsg.folder || 'inbox').charAt(0).toUpperCase() + String(selectedUniboxMsg.folder || 'inbox').slice(1))}
                             </span>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2 shrink-0">
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <select
+                            value={selectedUniboxMsg.folder || 'inbox'}
+                            disabled={isMovingUniboxMsg}
+                            onChange={(e) => {
+                              const nextFolder = e.target.value;
+                              if (nextFolder && nextFolder !== selectedUniboxMsg.folder) {
+                                handleMoveUniboxMessage(selectedUniboxMsg, nextFolder);
+                              }
+                            }}
+                            aria-label="Move message to folder"
+                            className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-semibold outline-none hover:border-slate-300 cursor-pointer disabled:opacity-50"
+                          >
+                            <optgroup label="System Folders">
+                              <option value="inbox">Move to: Inbox</option>
+                              <option value="sent">Move to: Sent</option>
+                              <option value="spam">Move to: Spam / Junk</option>
+                            </optgroup>
+                            {uniboxCustomFolders.length > 0 && (
+                              <optgroup label="Custom Folders">
+                                {uniboxCustomFolders.map((cf) => (
+                                  <option key={cf.id} value={cf.slug}>
+                                    Move to: {cf.name}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
+                          </select>
                           {selectedUniboxMsg.folder === 'spam' ? (
                             <button
                               onClick={() => handleMoveUniboxMessage(selectedUniboxMsg, 'inbox')}
@@ -4044,7 +4718,7 @@ export default function App() {
                               className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                             >
                               <ShieldCheck className="w-3.5 h-3.5" />
-                              Not Spam (Move to Inbox)
+                              Not Spam
                             </button>
                           ) : selectedUniboxMsg.folder === 'inbox' ? (
                             <button
@@ -4056,16 +4730,14 @@ export default function App() {
                               Mark as Spam
                             </button>
                           ) : null}
-                          {selectedUniboxMsg.folder === 'spam' && (
-                            <button
-                              onClick={() => handleDeleteUniboxMessage(selectedUniboxMsg)}
-                              disabled={isMovingUniboxMsg}
-                              className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-rose-50 text-rose-600 text-xs font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              Delete
-                            </button>
-                          )}
+                          <button
+                            onClick={() => handleDeleteUniboxMessage(selectedUniboxMsg)}
+                            disabled={isMovingUniboxMsg}
+                            className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-rose-50 text-rose-600 text-xs font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete
+                          </button>
                         </div>
                       </div>
 
@@ -4138,6 +4810,299 @@ export default function App() {
           )}
 
           {/* ======================================================== */}
+          {/* ROUTE: /send-email (DEDICATED SINGLE EMAIL COMPOSER PAGE) */}
+          {/* ======================================================== */}
+          {currentPath === '/send-email' && (
+            <div className="max-w-6xl mx-auto w-full flex flex-col gap-6 pb-12">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white border border-slate-200 rounded-2xl p-5 shadow-xs">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+                    <PenSquare className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h2 className="text-lg font-bold text-slate-900">Send Single Email</h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Compose and dispatch a one-off email from any sending inbox or alias, append to IMAP Sent, and log in Unibox.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUniboxFolder('sent');
+                      navigateTo('/unibox');
+                    }}
+                    className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <InboxIcon className="w-3.5 h-3.5" /> View Unibox Sent
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('/sending-inboxes')}
+                    className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Server className="w-3.5 h-3.5" /> Manage Inboxes
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                {/* Main Composer Column */}
+                <form
+                  onSubmit={handleSendSingleEmail}
+                  className="lg:col-span-8 bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4"
+                >
+                  {composeError && (
+                    <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>{composeError}</span>
+                    </div>
+                  )}
+
+                  {composeSuccessNote && (
+                    <div className="px-4 py-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span>{composeSuccessNote}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setComposeSuccessNote('')}
+                        className="text-emerald-700 hover:text-emerald-900 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <label className="flex flex-col gap-1.5">
+                      <span className="text-xs font-semibold text-slate-700">From Sending Inbox</span>
+                      <select
+                        value={composeSenderEmail || inboxes[0]?.email || ''}
+                        onChange={(e) => {
+                          setComposeSenderEmail(e.target.value);
+                          setComposeFromAlias('');
+                        }}
+                        required
+                        className="px-3 py-2.5 text-xs border border-slate-300 rounded-xl bg-white text-slate-900 font-medium outline-none focus:border-blue-500"
+                      >
+                        {inboxes.length === 0 && <option value="">No sending inboxes configured</option>}
+                        {inboxes.map((ibx) => (
+                          <option key={ibx.id || ibx.email} value={ibx.email}>
+                            {ibx.email} {ibx.senderName ? `(${ibx.senderName})` : ''} · {ibx.sentToday || 0}/{ibx.dailyLimit || 50} today
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="flex flex-col gap-1.5">
+                      <span className="text-xs font-semibold text-slate-700">To (Recipient Email)</span>
+                      <input
+                        type="email"
+                        value={composeRecipientEmail}
+                        onChange={(e) => setComposeRecipientEmail(e.target.value)}
+                        placeholder="recipient@example.com"
+                        required
+                        className="px-3 py-2.5 text-xs border border-slate-300 rounded-xl bg-white text-slate-900 outline-none focus:border-blue-500"
+                      />
+                    </label>
+                  </div>
+
+                  {(() => {
+                    const activeSender = composeSenderEmail || inboxes[0]?.email || '';
+                    const matchingAliases = uniboxAliases.filter(
+                      (a) => a.target_account_email.toLowerCase() === activeSender.toLowerCase()
+                    );
+                    if (matchingAliases.length === 0) return null;
+                    return (
+                      <label className="flex flex-col gap-1.5">
+                        <span className="text-xs font-semibold text-slate-700">Send As Alias (Optional)</span>
+                        <select
+                          value={composeFromAlias}
+                          onChange={(e) => setComposeFromAlias(e.target.value)}
+                          className="px-3 py-2.5 text-xs border border-slate-300 rounded-xl bg-slate-50 text-slate-800 font-medium outline-none focus:border-blue-500"
+                        >
+                          <option value="">Primary address ({activeSender})</option>
+                          {matchingAliases.map((a) => (
+                            <option key={a.id} value={a.alias_email}>
+                              Alias: {a.alias_email}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    );
+                  })()}
+
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-xs font-semibold text-slate-700">Subject</span>
+                    <input
+                      type="text"
+                      value={composeSubject}
+                      onChange={(e) => setComposeSubject(e.target.value)}
+                      placeholder="Write a clear subject line..."
+                      required
+                      className="px-3 py-2.5 text-xs border border-slate-300 rounded-xl bg-white text-slate-900 outline-none focus:border-blue-500"
+                    />
+                  </label>
+
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-slate-700">Message Body</span>
+                      <div className="inline-flex bg-slate-100 p-0.5 rounded-lg text-[11px] font-semibold">
+                        <button
+                          type="button"
+                          onClick={() => setComposeIsHtml(false)}
+                          className={`px-2.5 py-1 rounded-md cursor-pointer ${!composeIsHtml ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'}`}
+                        >
+                          Plain Text
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setComposeIsHtml(true)}
+                          className={`px-2.5 py-1 rounded-md cursor-pointer ${composeIsHtml ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'}`}
+                        >
+                          HTML
+                        </button>
+                      </div>
+                    </div>
+                    <textarea
+                      rows={12}
+                      value={composeBody}
+                      onChange={(e) => setComposeBody(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                          handleSendSingleEmail();
+                        }
+                      }}
+                      placeholder={
+                        composeIsHtml
+                          ? '<p>Hi there,</p><p>Write your HTML email content here...</p>'
+                          : 'Hi there,\n\nWrite your email message here...'
+                      }
+                      required
+                      className={`w-full px-3.5 py-3 text-sm border border-slate-300 rounded-xl bg-white text-slate-900 outline-none focus:border-blue-500 leading-relaxed ${
+                        composeIsHtml ? 'font-mono text-xs' : ''
+                      }`}
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100">
+                    <span className="text-[11px] text-slate-400">Shortcut: Press Ctrl / ⌘ + Enter to send immediately</span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isSendingSingleEmail}
+                        onClick={() => {
+                          setComposeRecipientEmail('');
+                          setComposeSubject('');
+                          setComposeBody('');
+                          setComposeError('');
+                          setComposeSuccessNote('');
+                        }}
+                        className="px-4 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        Clear Draft
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isSendingSingleEmail || inboxes.length === 0}
+                        className="px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-2 shadow-xs cursor-pointer disabled:opacity-50"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        <span>{isSendingSingleEmail ? 'Sending Email...' : 'Send Email Now'}</span>
+                      </button>
+                    </div>
+                  </div>
+                </form>
+
+                {/* Right Context Column: Selected Inbox Status & Recent Sends */}
+                <div className="lg:col-span-4 flex flex-col gap-5">
+                  {(() => {
+                    const selectedInbox =
+                      inboxes.find((i) => i.email.toLowerCase() === (composeSenderEmail || inboxes[0]?.email || '').toLowerCase()) ||
+                      inboxes[0];
+                    if (!selectedInbox) return null;
+                    const limit = Math.max(1, Number(selectedInbox.dailyLimit) || 50);
+                    const used = Math.max(0, Number(selectedInbox.sentToday) || 0);
+                    const pct = Math.min(100, Math.round((used / limit) * 100));
+                    return (
+                      <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs flex flex-col gap-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold uppercase tracking-wider text-slate-400">Selected Sender</span>
+                          {selectedInbox.hasPassword ? (
+                            <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md inline-flex items-center gap-1">
+                              <Lock className="w-3 h-3" /> Ready
+                            </span>
+                          ) : (
+                            <span className="text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                              No Password
+                            </span>
+                          )}
+                        </div>
+                        <div>
+                          <div className="text-sm font-bold text-slate-900 font-mono truncate">{selectedInbox.email}</div>
+                          {selectedInbox.senderName && (
+                            <div className="text-xs text-slate-500 mt-0.5">{selectedInbox.senderName}</div>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1">
+                          <div className="flex justify-between">
+                            <span>SMTP Server</span>
+                            <span className="font-mono text-slate-800">{selectedInbox.host || 'mail.myclass.website'}:{selectedInbox.port || 587}</span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span>Security</span>
+                            <span className="font-semibold text-slate-800">{selectedInbox.securityMode || (Number(selectedInbox.port) === 465 ? 'SSL/TLS' : 'STARTTLS')}</span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span>Sent Today (UTC)</span>
+                            <span className="font-bold text-slate-900 tabular-nums">{used} / {limit.toLocaleString()}</span>
+                          </div>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all ${pct >= 90 ? 'bg-rose-500' : pct >= 70 ? 'bg-amber-500' : 'bg-blue-600'}`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs flex flex-col gap-3">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">Sent This Session</h3>
+                      <span className="text-xs font-mono text-slate-400 tabular-nums">{recentSingleSends.length}</span>
+                    </div>
+                    {recentSingleSends.length === 0 ? (
+                      <p className="text-xs text-slate-400 leading-relaxed">
+                        Emails sent from this page appear here and are saved automatically in <strong>Unibox → Sent</strong> and your IMAP Sent folder.
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
+                        {recentSingleSends.map((item) => (
+                          <div key={item.id} className="py-2.5 first:pt-0 last:pb-0">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-slate-900 truncate">To: {item.recipient}</span>
+                              <span className="text-[10px] text-slate-400 shrink-0 tabular-nums">
+                                {new Date(item.sentAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-700 truncate mt-0.5">{item.subject}</p>
+                            <p className="text-[11px] text-slate-400 font-mono truncate">From: {item.sender}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ======================================================== */}
           {/* ROUTE: /sending-inboxes */}
           {/* ======================================================== */}
           {currentPath === '/sending-inboxes' && (
@@ -4161,6 +5126,13 @@ export default function App() {
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openSendEmailPage()}
+                      className="bg-slate-900 hover:bg-slate-800 text-white font-semibold px-3.5 py-2 rounded-xl text-xs cursor-pointer flex items-center gap-1.5 whitespace-nowrap shadow-xs"
+                    >
+                      <PenSquare className="w-3.5 h-3.5" /> Send Single Email
+                    </button>
                     <button
                       type="button"
                       onClick={loadAccountsFromBackend}
@@ -4350,6 +5322,14 @@ export default function App() {
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => openSendEmailPage(i.email)}
+                              className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                              Send Email
+                            </button>
                             <button
                               type="button"
                               onClick={() => handleTestInboxSmtp(i)}

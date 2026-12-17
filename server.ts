@@ -103,6 +103,7 @@ const memoryWarmupLogs: any[] = [];
 const memoryWarmupTemplates: any[] = [];
 const memoryWarmupPeers: any[] = [];
 const memoryAliases: any[] = [];
+const memoryUniboxFolders: Array<{ id: number; slug: string; name: string; color: string; created_at: string }> = [];
 const memoryCampaigns: any[] = [];
 
 const rawStalwartHost = (process.env.STALWART_HOST || '').trim();
@@ -246,8 +247,24 @@ const memoryCampaignSends: Array<{
   status: string;
   message_id?: string;
   smtp_response?: string;
+  error_message?: string;
   created_at: string;
 }> = [];
+
+interface CampaignUndeliveredEntry {
+  id: string;
+  leadEmail: string;
+  leadName: string;
+  senderEmail: string;
+  detectedAt: string;
+  sourceFolder: 'spam' | 'inbox' | 'smtp';
+  bounceType: 'hard' | 'soft';
+  category: string;
+  smtpCode?: string;
+  reason: string;
+  bounceSubject: string;
+  uniboxMessageId?: string;
+}
 
 function getUtcDateKey(date: Date = new Date()): string {
   return date.toISOString().slice(0, 10);
@@ -746,6 +763,396 @@ async function loadPersistedCampaignHistory(
   };
 }
 
+function stripHtmlForBounce(html: string): string {
+  if (!html) return '';
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function classifyBounceReason(rawText: string, subject: string): {
+  category: string;
+  bounceType: 'hard' | 'soft';
+  smtpCode?: string;
+  reason: string;
+} {
+  const combined = `${subject || ''}\n${rawText || ''}`;
+
+  // Extract explicit RFC 3464 Diagnostic-Code or SMTP 4xx/5xx line
+  let extractedReason = '';
+  const diagMatch = combined.match(/Diagnostic-Code:\s*(?:smtp;\s*)?([^\r\n]+(?:\r?\n[ \t]+[^\r\n]+)*)/i);
+  if (diagMatch && diagMatch[1]) {
+    extractedReason = diagMatch[1].replace(/\s+/g, ' ').trim();
+  }
+
+  const smtpLineMatch = combined.match(/\b([45]\d\d(?:[ -]\d\.\d\.\d+)?)\s+([^\r\n]{6,220})/);
+  const statusCodeMatch = combined.match(/Status:\s*([45]\.\d\.\d+)/i);
+  const smtpCode = smtpLineMatch?.[1]?.trim() || statusCodeMatch?.[1]?.trim();
+
+  if (!extractedReason && smtpLineMatch) {
+    extractedReason = `${smtpLineMatch[1]} ${smtpLineMatch[2]}`.replace(/\s+/g, ' ').trim();
+  }
+
+  if (!extractedReason) {
+    const reasonLine = combined
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) =>
+        l.length >= 12 &&
+        l.length <= 240 &&
+        /(user unknown|no such user|does not exist|address not found|couldn't be found|not found|rejected|blocked|spam|policy|dmarc|dkim|spf|quota|mailbox full|mailbox unavailable|undeliverable|delivery failed|temporary|deferred|timed out|refused|550|552|554|450|451|421)/i.test(l)
+      );
+    extractedReason = reasonLine || (subject || 'Message bounced / undelivered').trim();
+  }
+
+  if (extractedReason.length > 240) {
+    extractedReason = `${extractedReason.slice(0, 237)}...`;
+  }
+
+  const lower = `${extractedReason} ${combined.slice(0, 1500)}`.toLowerCase();
+
+  if (/(550[\s-]?5\.1\.1|5\.1\.1|user unknown|no such user|does not exist|address not found|couldn't be found|unknown user|invalid recipient|recipient address rejected|mailbox not found|no mailbox|account has been disabled|inactive account)/i.test(lower)) {
+    return {
+      category: 'Invalid / Non-existent Mailbox',
+      bounceType: 'hard',
+      smtpCode,
+      reason: extractedReason
+    };
+  }
+  if (/(550[\s-]?5\.7\.|554[\s-]?5\.7\.|5\.7\.\d|spam|blocked|policy|blacklist|blocklist|rbl|dmarc|dkim|spf|reputation|unsolicited|rejected due to content|security policy|access denied)/i.test(lower)) {
+    return {
+      category: 'Blocked / Spam Policy Rejection',
+      bounceType: 'hard',
+      smtpCode,
+      reason: extractedReason
+    };
+  }
+  if (/(552|452|5\.2\.2|4\.2\.2|over quota|mailbox full|insufficient storage|quota exceeded)/i.test(lower)) {
+    return {
+      category: 'Mailbox Full / Over Quota',
+      bounceType: 'soft',
+      smtpCode,
+      reason: extractedReason
+    };
+  }
+  if (/(550[\s-]?5\.1\.2|5\.1\.2|domain not found|host unknown|no mx|nxdomain|unrouteable|bad destination mailbox|couldn't connect)/i.test(lower)) {
+    return {
+      category: 'Domain / DNS Unreachable',
+      bounceType: 'hard',
+      smtpCode,
+      reason: extractedReason
+    };
+  }
+  if (/(^4\d\d|\b421\b|\b450\b|\b451\b|4\.\d\.\d|temporarily|try again later|greylist|rate limit|deferred|delivery incomplete|connection timed out)/i.test(lower)) {
+    return {
+      category: 'Temporary Deferral / Rate Limit',
+      bounceType: 'soft',
+      smtpCode,
+      reason: extractedReason
+    };
+  }
+
+  const isSoft = Boolean(smtpCode && /^4/.test(smtpCode));
+  return {
+    category: isSoft ? 'Soft Bounce (Temporary Failure)' : 'Delivery Failed (Bounce)',
+    bounceType: isSoft ? 'soft' : 'hard',
+    smtpCode,
+    reason: extractedReason
+  };
+}
+
+function isLikelyBounceMessage(msg: {
+  sender_email?: string;
+  subject?: string;
+  body_text?: string;
+  body_html?: string;
+}): boolean {
+  const sender = String(msg.sender_email || '').trim().toLowerCase();
+  const subject = String(msg.subject || '').trim().toLowerCase();
+  const textSnippet = `${String(msg.body_text || '').slice(0, 2000)}\n${stripHtmlForBounce(String(msg.body_html || '')).slice(0, 1500)}`.toLowerCase();
+
+  // Exclude DMARC aggregate reports (not individual bounces)
+  if (/dmarc report|report domain:/i.test(subject)) return false;
+
+  const bounceSender =
+    !sender ||
+    sender === '<>' ||
+    /(mailer-daemon|postmaster|mail-delivery|delivery-subsystem|maildaemon|bounces?@|auto-return|returned-mail)/i.test(sender);
+
+  const bounceSubject =
+    /(undelivered|undeliverable|delivery status notification|mail delivery failed|delivery failure|failure notice|returned mail|couldn't be delivered|wasn't delivered|not delivered|message blocked|delivery incomplete|permanent error|rejected|bounce)/i.test(subject);
+
+  const bounceBody =
+    /(final-recipient:|diagnostic-code:|action:\s*failed|address not found|your message wasn't delivered|the following address\(es\) failed|undelivered mail returned to sender|550[\s-]5\.\d\.\d|554[\s-]5\.\d\.\d)/i.test(textSnippet);
+
+  return bounceSender || bounceSubject || bounceBody;
+}
+
+function extractBounceCandidateEmails(rawText: string): string[] {
+  const found: string[] = [];
+  const addEmail = (raw: string) => {
+    const clean = raw.trim().replace(/^[<("']+|[>)"'.,;:]+$/g, '').toLowerCase();
+    if (clean && clean.includes('@') && !found.includes(clean)) {
+      found.push(clean);
+    }
+  };
+
+  // Priority 1: Explicit RFC 3464 / failure headers
+  const headerPatterns = [
+    /Final-Recipient:\s*(?:rfc822;\s*)?([^\s<>,"']+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi,
+    /Original-Recipient:\s*(?:rfc822;\s*)?([^\s<>,"']+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi,
+    /X-Failed-Recipients:\s*([^\s<>,"']+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi
+  ];
+  for (const re of headerPatterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(rawText)) !== null) {
+      if (m[1]) addEmail(m[1]);
+    }
+  }
+
+  // Priority 2: All email addresses in bounce body
+  const allMatches = rawText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
+  for (const em of allMatches) {
+    addEmail(em);
+  }
+
+  return found;
+}
+
+async function detectCampaignUndelivered(
+  campaignId: string,
+  storedLeads: any[],
+  senderEmails: string[],
+  run: CampaignRunState | undefined,
+  persistedSentEmails?: Set<string>
+): Promise<{
+  undeliveredEmails: CampaignUndeliveredEntry[];
+  undeliveredByReason: Array<{ category: string; count: number; bounceType: 'hard' | 'soft' }>;
+  bouncedCount: number;
+  spamBounceCount: number;
+  inboxBounceCount: number;
+  smtpFailedCount: number;
+}> {
+  const leadMap = new Map<string, { email: string; name: string }>();
+  for (const l of storedLeads || []) {
+    const em = String(l?.email || '').trim();
+    if (!em || !em.includes('@')) continue;
+    const nm = [l.firstName || l.first_name, l.lastName || l.last_name].filter(Boolean).join(' ') || em;
+    leadMap.set(em.toLowerCase(), { email: em, name: nm });
+  }
+  if (persistedSentEmails) {
+    for (const em of persistedSentEmails) {
+      if (!leadMap.has(em.toLowerCase())) {
+        leadMap.set(em.toLowerCase(), { email: em, name: em });
+      }
+    }
+  }
+
+  const ownSendersLower = new Set((senderEmails || []).map((s) => String(s || '').trim().toLowerCase()).filter(Boolean));
+  const byRecipient = new Map<string, CampaignUndeliveredEntry>();
+
+  // 1. Collect immediate SMTP send failures from PostgreSQL campaign_sends + active run logs
+  if (dbConnected) {
+    try {
+      const { rows } = await pool.query(
+        `SELECT id, lead_email, sender_email, subject, error_message, created_at
+         FROM campaign_sends
+         WHERE campaign_id = $1 AND LOWER(status) = 'failed'
+         ORDER BY created_at DESC`,
+        [campaignId]
+      );
+      for (const r of rows) {
+        const em = String(r.lead_email || '').trim();
+        if (!em) continue;
+        const lower = em.toLowerCase();
+        const errText = String(r.error_message || 'SMTP send failed');
+        const classified = classifyBounceReason(errText, String(r.subject || ''));
+        const leadInfo = leadMap.get(lower);
+        byRecipient.set(lower, {
+          id: `smtp-fail-${r.id}`,
+          leadEmail: leadInfo?.email || em,
+          leadName: leadInfo?.name || em,
+          senderEmail: String(r.sender_email || ''),
+          detectedAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+          sourceFolder: 'smtp',
+          bounceType: classified.bounceType,
+          category: classified.category,
+          smtpCode: classified.smtpCode,
+          reason: errText,
+          bounceSubject: String(r.subject || 'SMTP Rejection')
+        });
+      }
+    } catch {
+      // non-fatal
+    }
+  } else {
+    for (let i = 0; i < memoryCampaignSends.length; i++) {
+      const s = memoryCampaignSends[i];
+      if (s.campaign_id !== campaignId || s.status.toLowerCase() !== 'failed') continue;
+      const em = String(s.lead_email || '').trim();
+      if (!em) continue;
+      const lower = em.toLowerCase();
+      const errText = String(s.error_message || 'SMTP send failed');
+      const classified = classifyBounceReason(errText, s.subject);
+      const leadInfo = leadMap.get(lower);
+      byRecipient.set(lower, {
+        id: `mem-fail-${i}`,
+        leadEmail: leadInfo?.email || em,
+        leadName: leadInfo?.name || em,
+        senderEmail: s.sender_email,
+        detectedAt: s.created_at,
+        sourceFolder: 'smtp',
+        bounceType: classified.bounceType,
+        category: classified.category,
+        smtpCode: classified.smtpCode,
+        reason: errText,
+        bounceSubject: s.subject || 'SMTP Rejection'
+      });
+    }
+  }
+
+  if (run) {
+    for (const log of run.logs) {
+      if (log.status !== 'failed') continue;
+      const em = String(log.leadEmail || '').trim();
+      if (!em || em === '-') continue;
+      const lower = em.toLowerCase();
+      if (byRecipient.has(lower)) continue;
+      const errText = String(log.error || 'SMTP send failed');
+      const classified = classifyBounceReason(errText, log.subject);
+      const leadInfo = leadMap.get(lower);
+      byRecipient.set(lower, {
+        id: `run-fail-${log.id}`,
+        leadEmail: leadInfo?.email || em,
+        leadName: leadInfo?.name || log.leadName || em,
+        senderEmail: log.senderEmail,
+        detectedAt: log.timestamp,
+        sourceFolder: 'smtp',
+        bounceType: classified.bounceType,
+        category: classified.category,
+        smtpCode: classified.smtpCode,
+        reason: errText,
+        bounceSubject: log.subject || 'SMTP Rejection'
+      });
+    }
+  }
+
+  // 2. Scan inbound unibox_messages across BOTH Spam/Junk AND Inbox for asynchronous bounces / NDRs
+  if (leadMap.size > 0) {
+    let inboundMsgs: any[] = [];
+    if (dbConnected) {
+      try {
+        const { rows } = await pool.query(
+          `SELECT id, message_id, sender_email, recipient_email, account_email, subject, body_text, body_html, folder, date
+           FROM unibox_messages
+           WHERE direction = 'inbound'
+             AND folder IN ('spam', 'inbox')
+           ORDER BY date DESC
+           LIMIT 600`
+        );
+        inboundMsgs = rows;
+      } catch (err: any) {
+        console.warn('[Bounce Scan] Failed to query unibox_messages:', err?.message);
+      }
+    } else {
+      inboundMsgs = memoryUniboxMessages
+        .filter((m) => m.direction === 'inbound' && (m.folder === 'spam' || m.folder === 'inbox'))
+        .sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime())
+        .slice(0, 600);
+    }
+
+    for (const msg of inboundMsgs) {
+      if (!isLikelyBounceMessage(msg)) continue;
+      const rawBody = `${String(msg.body_text || '')}\n${stripHtmlForBounce(String(msg.body_html || ''))}`;
+      const candidates = extractBounceCandidateEmails(`${String(msg.subject || '')}\n${rawBody}`);
+      const accountEmail = String(msg.account_email || msg.recipient_email || '').trim();
+      const accountLower = accountEmail.toLowerCase();
+
+      // Match extracted addresses against this campaign's leads (ignoring our own sender mailboxes & daemon addresses)
+      const matchedLeadLower = candidates.find(
+        (em) =>
+          leadMap.has(em) &&
+          em !== accountLower &&
+          !ownSendersLower.has(em) &&
+          !/(mailer-daemon|postmaster)/i.test(em)
+      );
+      if (!matchedLeadLower) continue;
+
+      const leadInfo = leadMap.get(matchedLeadLower)!;
+      const classified = classifyBounceReason(rawBody, String(msg.subject || ''));
+      const folder: 'spam' | 'inbox' = String(msg.folder || '').toLowerCase() === 'spam' ? 'spam' : 'inbox';
+
+      // Prefer NDR bounce record (especially from Spam/Inbox) with full diagnostic text
+      const existing = byRecipient.get(matchedLeadLower);
+      if (!existing || existing.sourceFolder === 'smtp') {
+        byRecipient.set(matchedLeadLower, {
+          id: `bounce-${msg.id || msg.message_id || matchedLeadLower}`,
+          leadEmail: leadInfo.email,
+          leadName: leadInfo.name,
+          senderEmail: accountEmail || String(msg.recipient_email || ''),
+          detectedAt: msg.date ? new Date(msg.date).toISOString() : new Date().toISOString(),
+          sourceFolder: folder,
+          bounceType: classified.bounceType,
+          category: classified.category,
+          smtpCode: classified.smtpCode,
+          reason: classified.reason,
+          bounceSubject: String(msg.subject || 'Undelivered Mail Returned to Sender'),
+          uniboxMessageId: msg.message_id ? String(msg.message_id) : undefined
+        });
+      }
+    }
+  }
+
+  const undeliveredEmails = Array.from(byRecipient.values()).sort(
+    (a, b) => new Date(b.detectedAt).getTime() - new Date(a.detectedAt).getTime()
+  );
+
+  const reasonCounts = new Map<string, { category: string; count: number; bounceType: 'hard' | 'soft' }>();
+  let bouncedCount = 0;
+  let spamBounceCount = 0;
+  let inboxBounceCount = 0;
+  let smtpFailedCount = 0;
+
+  for (const item of undeliveredEmails) {
+    if (item.sourceFolder === 'spam') {
+      bouncedCount += 1;
+      spamBounceCount += 1;
+    } else if (item.sourceFolder === 'inbox') {
+      bouncedCount += 1;
+      inboxBounceCount += 1;
+    } else {
+      smtpFailedCount += 1;
+    }
+    const existing = reasonCounts.get(item.category);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      reasonCounts.set(item.category, { category: item.category, count: 1, bounceType: item.bounceType });
+    }
+  }
+
+  const undeliveredByReason = Array.from(reasonCounts.values()).sort((a, b) => b.count - a.count);
+
+  return {
+    undeliveredEmails,
+    undeliveredByReason,
+    bouncedCount,
+    spamBounceCount,
+    inboxBounceCount,
+    smtpFailedCount
+  };
+}
+
 function recordCampaignPauseLog(
   run: CampaignRunState,
   pauseKey: string,
@@ -1027,6 +1434,33 @@ async function processCampaignQueue(run: CampaignRunState) {
           status: 'failed',
           error: errMsg
         });
+
+        const resolvedFailedSubject = applyMergeTags(subjectRaw, lead);
+        if (dbConnected) {
+          try {
+            await pool.query(
+              `INSERT INTO campaign_sends (campaign_id, lead_email, sender_email, subject, body, status, error_message)
+               VALUES ($1, $2, $3, $4, $5, 'failed', $6)`,
+              [run.campaignId, leadEmail, senderEmail, resolvedFailedSubject, htmlRaw, errMsg]
+            );
+            await pool.query(
+              `UPDATE campaign_leads SET status = 'failed' WHERE campaign_id = $1 AND LOWER(email) = LOWER($2)`,
+              [run.campaignId, leadEmail]
+            );
+          } catch {
+            // non-fatal failure log update
+          }
+        } else {
+          memoryCampaignSends.unshift({
+            campaign_id: run.campaignId,
+            lead_email: leadEmail,
+            sender_email: senderEmail,
+            subject: resolvedFailedSubject,
+            status: 'failed',
+            error_message: errMsg,
+            created_at: nowIso
+          });
+        }
       }
 
       run.cursor += 1;
@@ -1399,6 +1833,14 @@ async function initDatabase() {
           display_name VARCHAR(255),
           created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         );
+
+        CREATE TABLE IF NOT EXISTS unibox_folders (
+          id SERIAL PRIMARY KEY,
+          slug VARCHAR(120) UNIQUE NOT NULL,
+          name VARCHAR(120) NOT NULL,
+          color VARCHAR(32) DEFAULT 'blue',
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        );
       `);
 
       // Seed default sending inboxes (Edward, Sara, Daniel)
@@ -1617,8 +2059,29 @@ async function upsertUniboxMessage(msg: {
 
   if (dbConnected) {
     const conflictClause = updateUnreadOnConflict
-      ? 'ON CONFLICT (message_id) DO UPDATE SET unread = EXCLUDED.unread, folder = EXCLUDED.folder, recipient_email = EXCLUDED.recipient_email'
-      : 'ON CONFLICT (message_id) DO UPDATE SET folder = EXCLUDED.folder, recipient_email = EXCLUDED.recipient_email';
+      ? `ON CONFLICT (message_id) DO UPDATE SET
+          unread = EXCLUDED.unread,
+          folder = CASE
+            WHEN unibox_messages.folder NOT IN ('inbox', 'sent', 'spam') THEN unibox_messages.folder
+            ELSE EXCLUDED.folder
+          END,
+          recipient_email = EXCLUDED.recipient_email,
+          body_text = CASE
+            WHEN LENGTH(COALESCE(EXCLUDED.body_text, '')) > LENGTH(COALESCE(unibox_messages.body_text, ''))
+            THEN EXCLUDED.body_text
+            ELSE unibox_messages.body_text
+          END`
+      : `ON CONFLICT (message_id) DO UPDATE SET
+          folder = CASE
+            WHEN unibox_messages.folder NOT IN ('inbox', 'sent', 'spam') THEN unibox_messages.folder
+            ELSE EXCLUDED.folder
+          END,
+          recipient_email = EXCLUDED.recipient_email,
+          body_text = CASE
+            WHEN LENGTH(COALESCE(EXCLUDED.body_text, '')) > LENGTH(COALESCE(unibox_messages.body_text, ''))
+            THEN EXCLUDED.body_text
+            ELSE unibox_messages.body_text
+          END`;
     await pool.query(
       `INSERT INTO unibox_messages (message_id, thread_id, sender_email, recipient_email, subject, body_html, body_text, direction, folder, account_email, date, unread)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
@@ -1643,8 +2106,13 @@ async function upsertUniboxMessage(msg: {
 
   const existing = memoryUniboxMessages.find((m) => m.message_id === scopedMessageId);
   if (existing) {
-    existing.folder = msg.folder;
+    if (['inbox', 'sent', 'spam'].includes(String(existing.folder || '').toLowerCase())) {
+      existing.folder = msg.folder;
+    }
     existing.recipient_email = msg.recipient_email;
+    if ((msg.body_text || '').length > (existing.body_text || '').length) {
+      existing.body_text = msg.body_text;
+    }
     if (updateUnreadOnConflict) existing.unread = msg.unread;
   } else {
     memoryUniboxMessages.unshift({
@@ -2010,11 +2478,17 @@ async function syncAllInboxes(force = false) {
                 if (!msg.source) continue;
                 const parsed: any = await simpleParser(msg.source as any);
                 const msgId = parsed.messageId || `msg-${folderPath}-${msg.uid}-${email}`;
-                const fromEmail = parsed.from?.value?.[0]?.address || email;
+                const fromEmail = parsed.from?.value?.[0]?.address || parsed.from?.text || 'mailer-daemon';
                 const toEmail = resolveDeliveredRecipient(parsed, email, knownAliasEmails);
                 const subject = parsed.subject || 'No Subject';
                 const bodyHtml = parsed.html || parsed.text || '';
-                const bodyText = parsed.text || '';
+                const dsnParts = Array.isArray(parsed.attachments)
+                  ? parsed.attachments
+                      .filter((att: any) => /(delivery-status|rfc822-headers|message\/rfc822)/i.test(String(att?.contentType || '')) && att?.content)
+                      .map((att: any) => Buffer.isBuffer(att.content) ? att.content.toString('utf8').slice(0, 8192) : String(att.content).slice(0, 8192))
+                      .join('\n\n')
+                  : '';
+                const bodyText = dsnParts ? `${parsed.text || ''}\n\n${dsnParts}`.trim() : (parsed.text || '');
                 const date = parsed.date ? new Date(parsed.date) : new Date();
                 const unread = !msg.flags?.has('\\Seen');
 
@@ -2055,11 +2529,17 @@ async function syncAllInboxes(force = false) {
                 if (!msg.source) continue;
                 const parsed: any = await simpleParser(msg.source as any);
                 const msgId = parsed.messageId || `spam-${msg.uid}-${email}`;
-                const fromEmail = parsed.from?.value?.[0]?.address || email;
+                const fromEmail = parsed.from?.value?.[0]?.address || parsed.from?.text || 'mailer-daemon';
                 const toEmail = resolveDeliveredRecipient(parsed, email, knownAliasEmails);
                 const subject = parsed.subject || 'No Subject';
                 const bodyHtml = parsed.html || parsed.text || '';
-                const bodyText = parsed.text || '';
+                const dsnParts = Array.isArray(parsed.attachments)
+                  ? parsed.attachments
+                      .filter((att: any) => /(delivery-status|rfc822-headers|message\/rfc822)/i.test(String(att?.contentType || '')) && att?.content)
+                      .map((att: any) => Buffer.isBuffer(att.content) ? att.content.toString('utf8').slice(0, 8192) : String(att.content).slice(0, 8192))
+                      .join('\n\n')
+                  : '';
+                const bodyText = dsnParts ? `${parsed.text || ''}\n\n${dsnParts}`.trim() : (parsed.text || '');
                 const date = parsed.date ? new Date(parsed.date) : new Date();
                 const unread = !msg.flags?.has('\\Seen');
 
@@ -3917,6 +4397,11 @@ async function startServer() {
           all: base.filter((m) => m.folder !== 'spam').length
         };
 
+        const customFolders = memoryUniboxFolders.map((f) => ({
+          ...f,
+          count: base.filter((m) => m.folder === f.slug).length
+        }));
+
         let filtered = [...base];
         if (folder === 'all') {
           filtered = filtered.filter((m) => m.folder !== 'spam');
@@ -3931,6 +4416,7 @@ async function startServer() {
         return res.json({
           messages: filtered.slice(0, 100).map(decorateMsg),
           counts,
+          customFolders,
           detectedAliases: Array.from(detectedAliasSet)
         });
       }
@@ -4011,13 +4497,170 @@ async function startServer() {
         ...aliasRows.map((r: any) => String(r.alias_email || '').toLowerCase()).filter(Boolean)
       ]);
 
+      let customFolders: Array<{ id: number; slug: string; name: string; color: string; count: number }> = [];
+      try {
+        const { rows: folderRows } = await pool.query('SELECT id, slug, name, color, created_at FROM unibox_folders ORDER BY id ASC');
+        const { rows: folderCountRows } = await pool.query(
+          `SELECT folder, COUNT(*)::int AS cnt FROM unibox_messages WHERE 1=1 ${countAcc.sql} GROUP BY folder`,
+          countAcc.params
+        );
+        const countBySlug = new Map<string, number>();
+        for (const r of folderCountRows) {
+          countBySlug.set(String(r.folder || ''), Number(r.cnt) || 0);
+        }
+        customFolders = folderRows.map((f: any) => ({
+          id: Number(f.id),
+          slug: String(f.slug),
+          name: String(f.name),
+          color: String(f.color || 'blue'),
+          count: countBySlug.get(String(f.slug)) || 0
+        }));
+      } catch {
+        // non-fatal
+      }
+
       res.json({
         messages: rows.map(decorateMsg),
         counts,
+        customFolders,
         detectedAliases: Array.from(detectedAliasSet)
       });
     } catch (err: any) {
-      res.status(500).json({ error: err.message, messages: [], counts: { inbox: 0, sent: 0, spam: 0, aliases: 0, all: 0 }, detectedAliases: [] });
+      res.status(500).json({ error: err.message, messages: [], counts: { inbox: 0, sent: 0, spam: 0, aliases: 0, all: 0 }, customFolders: [], detectedAliases: [] });
+    }
+  });
+
+  // Unibox Custom Folders CRUD
+  const RESERVED_UNIBOX_FOLDERS = new Set(['inbox', 'sent', 'spam', 'aliases', 'all', 'replies', 'trash', 'junk']);
+
+  app.get('/api/unibox/folders', async (_req, res) => {
+    try {
+      if (dbConnected) {
+        const { rows } = await pool.query('SELECT id, slug, name, color, created_at FROM unibox_folders ORDER BY id ASC');
+        const { rows: countRows } = await pool.query('SELECT folder, COUNT(*)::int AS cnt FROM unibox_messages GROUP BY folder');
+        const countMap = new Map<string, number>(countRows.map((r: any) => [String(r.folder), Number(r.cnt) || 0]));
+        return res.json({
+          success: true,
+          folders: rows.map((f: any) => ({
+            id: Number(f.id),
+            slug: String(f.slug),
+            name: String(f.name),
+            color: String(f.color || 'blue'),
+            count: countMap.get(String(f.slug)) || 0
+          }))
+        });
+      }
+      const folders = memoryUniboxFolders.map((f) => ({
+        ...f,
+        count: memoryUniboxMessages.filter((m) => m.folder === f.slug).length
+      }));
+      return res.json({ success: true, folders });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message, folders: [] });
+    }
+  });
+
+  app.post('/api/unibox/folders', async (req, res) => {
+    try {
+      const name = String(req.body?.name || '').trim();
+      const allowedColors = new Set(['blue', 'emerald', 'amber', 'rose', 'violet', 'slate']);
+      const rawColor = String(req.body?.color || 'blue').trim().toLowerCase();
+      const color = allowedColors.has(rawColor) ? rawColor : 'blue';
+
+      if (!name || name.length > 60) {
+        return res.status(400).json({ success: false, error: 'Folder name must be between 1 and 60 characters.' });
+      }
+
+      const baseSlug = name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48);
+      if (!baseSlug) {
+        return res.status(400).json({ success: false, error: 'Folder name must contain at least one letter or number.' });
+      }
+      const slug = RESERVED_UNIBOX_FOLDERS.has(baseSlug) ? `folder-${baseSlug}` : `custom-${baseSlug}`;
+
+      if (dbConnected) {
+        const { rows: existing } = await pool.query('SELECT id FROM unibox_folders WHERE slug = $1 OR LOWER(name) = LOWER($2)', [slug, name]);
+        if (existing.length > 0) {
+          return res.status(409).json({ success: false, error: `A folder named "${name}" already exists.` });
+        }
+        const { rows } = await pool.query(
+          `INSERT INTO unibox_folders (slug, name, color) VALUES ($1, $2, $3) RETURNING id, slug, name, color, created_at`,
+          [slug, name, color]
+        );
+        return res.json({ success: true, folder: { ...rows[0], count: 0 } });
+      }
+
+      const dup = memoryUniboxFolders.find((f) => f.slug === slug || f.name.toLowerCase() === name.toLowerCase());
+      if (dup) {
+        return res.status(409).json({ success: false, error: `A folder named "${name}" already exists.` });
+      }
+      const created = {
+        id: memoryUniboxFolders.length ? Math.max(...memoryUniboxFolders.map((f) => f.id)) + 1 : 1,
+        slug,
+        name,
+        color,
+        created_at: new Date().toISOString()
+      };
+      memoryUniboxFolders.push(created);
+      return res.json({ success: true, folder: { ...created, count: 0 } });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to create folder' });
+    }
+  });
+
+  app.delete('/api/unibox/folders/:id', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isFinite(id) || id <= 0) {
+        return res.status(400).json({ success: false, error: 'Invalid folder ID.' });
+      }
+
+      let deletedFolder: any = null;
+      let movedBackCount = 0;
+
+      if (dbConnected) {
+        const { rows } = await pool.query('SELECT id, slug, name FROM unibox_folders WHERE id = $1', [id]);
+        if (rows.length === 0) {
+          return res.status(404).json({ success: false, error: 'Folder not found.' });
+        }
+        deletedFolder = rows[0];
+        // Safely return any messages in this custom folder back to Inbox (inbound) or Sent (outbound)
+        const moveRes = await pool.query(
+          `UPDATE unibox_messages
+           SET folder = CASE WHEN direction = 'outbound' THEN 'sent' ELSE 'inbox' END
+           WHERE folder = $1`,
+          [deletedFolder.slug]
+        );
+        movedBackCount = moveRes.rowCount || 0;
+        await pool.query('DELETE FROM unibox_folders WHERE id = $1', [id]);
+      } else {
+        const idx = memoryUniboxFolders.findIndex((f) => Number(f.id) === id);
+        if (idx < 0) {
+          return res.status(404).json({ success: false, error: 'Folder not found.' });
+        }
+        deletedFolder = memoryUniboxFolders[idx];
+        for (const m of memoryUniboxMessages) {
+          if (m.folder === deletedFolder.slug) {
+            m.folder = m.direction === 'outbound' ? 'sent' : 'inbox';
+            movedBackCount += 1;
+          }
+        }
+        memoryUniboxFolders.splice(idx, 1);
+      }
+
+      res.json({
+        success: true,
+        deletedFolder,
+        movedBackCount,
+        message: movedBackCount > 0
+          ? `Deleted folder "${deletedFolder.name}" and returned ${movedBackCount} message(s) to Inbox/Sent.`
+          : `Deleted folder "${deletedFolder.name}".`
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to delete folder' });
     }
   });
 
@@ -4189,8 +4832,26 @@ async function startServer() {
   app.post('/api/unibox/move', async (req, res) => {
     try {
       const { id, messageId, accountEmail, targetFolder } = req.body || {};
-      if (!targetFolder || !['inbox', 'spam'].includes(targetFolder)) {
-        return res.status(400).json({ success: false, error: 'targetFolder must be "inbox" or "spam".' });
+      const folderKey = String(targetFolder || '').trim();
+      if (!folderKey) {
+        return res.status(400).json({ success: false, error: 'targetFolder is required.' });
+      }
+
+      let customFolderName: string | null = null;
+      if (!['inbox', 'spam', 'sent'].includes(folderKey)) {
+        if (dbConnected) {
+          const { rows } = await pool.query('SELECT name FROM unibox_folders WHERE slug = $1', [folderKey]);
+          if (rows.length === 0) {
+            return res.status(400).json({ success: false, error: `Unknown target folder "${folderKey}".` });
+          }
+          customFolderName = String(rows[0].name);
+        } else {
+          const found = memoryUniboxFolders.find((f) => f.slug === folderKey);
+          if (!found) {
+            return res.status(400).json({ success: false, error: `Unknown target folder "${folderKey}".` });
+          }
+          customFolderName = found.name;
+        }
       }
 
       let msg: any = null;
@@ -4206,11 +4867,11 @@ async function startServer() {
       const acct = msg?.account_email || accountEmail;
       const msgId = msg?.message_id || messageId;
       const rawImapMsgId = extractRawMessageId(msgId, msg?.thread_id);
-      const sourceFolderKey = msg?.folder || (targetFolder === 'inbox' ? 'spam' : 'inbox');
+      const sourceFolderKey = msg?.folder || (folderKey === 'inbox' ? 'spam' : 'inbox');
 
-      // Best-effort real IMAP move on Stalwart
+      // Best-effort real IMAP move on Stalwart when moving between Primary Inbox and Spam/Junk
       let imapMoved = false;
-      if (acct && rawImapMsgId) {
+      if ((folderKey === 'inbox' || folderKey === 'spam') && acct && rawImapMsgId) {
         try {
           const creds = await resolveInboxCredentials(acct);
           if (creds.pass) {
@@ -4230,20 +4891,22 @@ async function startServer() {
             const spamPath = spamBox?.path || spamBox?.name || 'Junk';
 
             const fromPath = sourceFolderKey === 'spam' ? spamPath : inboxPath;
-            const toPath = targetFolder === 'spam' ? spamPath : inboxPath;
+            const toPath = folderKey === 'spam' ? spamPath : inboxPath;
 
-            const lock = await client.getMailboxLock(fromPath);
-            try {
-              const uids = await client.search({ header: { 'message-id': rawImapMsgId } }, { uid: true });
-              if (Array.isArray(uids) && uids.length > 0) {
-                if (targetFolder === 'inbox') {
-                  await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
+            if (fromPath !== toPath) {
+              const lock = await client.getMailboxLock(fromPath);
+              try {
+                const uids = await client.search({ header: { 'message-id': rawImapMsgId } }, { uid: true });
+                if (Array.isArray(uids) && uids.length > 0) {
+                  if (folderKey === 'inbox') {
+                    await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
+                  }
+                  await client.messageMove(uids, toPath, { uid: true });
+                  imapMoved = true;
                 }
-                await client.messageMove(uids, toPath, { uid: true });
-                imapMoved = true;
+              } finally {
+                lock.release();
               }
-            } finally {
-              lock.release();
             }
             await client.logout();
           }
@@ -4254,19 +4917,25 @@ async function startServer() {
 
       if (dbConnected) {
         if (id) {
-          await pool.query('UPDATE unibox_messages SET folder = $1 WHERE id = $2', [targetFolder, id]);
+          await pool.query('UPDATE unibox_messages SET folder = $1 WHERE id = $2', [folderKey, id]);
         } else if (msgId) {
-          await pool.query('UPDATE unibox_messages SET folder = $1 WHERE message_id = $2', [targetFolder, msgId]);
+          await pool.query('UPDATE unibox_messages SET folder = $1 WHERE message_id = $2', [folderKey, msgId]);
         }
       } else if (msg) {
-        msg.folder = targetFolder;
+        msg.folder = folderKey;
       }
 
       res.json({
         success: true,
-        targetFolder,
+        targetFolder: folderKey,
         imapMoved,
-        message: targetFolder === 'inbox' ? 'Message moved to Primary Inbox.' : 'Message moved to Spam.'
+        message: customFolderName
+          ? `Message moved to "${customFolderName}".`
+          : folderKey === 'inbox'
+            ? 'Message moved to Primary Inbox.'
+            : folderKey === 'spam'
+              ? 'Message moved to Spam.'
+              : `Message moved to ${folderKey}.`
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message || 'Failed to move message' });
@@ -4319,6 +4988,73 @@ async function startServer() {
     } catch (err: any) {
       console.error('[Unibox Reply Error]:', err.message);
       res.status(500).json({ success: false, error: err.message || 'Failed to send reply' });
+    }
+  });
+
+  // Send a single standalone email from any configured sending inbox (with optional alias)
+  app.post('/api/unibox/send', async (req, res) => {
+    try {
+      const senderEmail = String(req.body?.senderEmail || '').trim();
+      const fromAliasEmail = String(req.body?.fromAliasEmail || '').trim() || undefined;
+      const recipientEmail = String(req.body?.recipientEmail || '').trim();
+      const subject = String(req.body?.subject || '').trim();
+      const rawBody = String(req.body?.body || '');
+      const isHtml = Boolean(req.body?.isHtml);
+
+      if (!senderEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(senderEmail)) {
+        return res.status(400).json({ success: false, error: 'Please select a valid sending inbox.' });
+      }
+      if (!recipientEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+        return res.status(400).json({ success: false, error: 'Please enter a valid recipient email address.' });
+      }
+      if (!subject) {
+        return res.status(400).json({ success: false, error: 'Subject is required.' });
+      }
+      if (!rawBody.trim()) {
+        return res.status(400).json({ success: false, error: 'Email message body cannot be empty.' });
+      }
+
+      const escapeHtml = (s: string) =>
+        s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const htmlBody = isHtml
+        ? rawBody
+        : rawBody
+            .split(/\r?\n\r?\n/)
+            .map((para) => `<p>${escapeHtml(para).replace(/\r?\n/g, '<br/>')}</p>`)
+            .join('');
+
+      const result = await sendAndLogEmail(senderEmail, recipientEmail, subject, htmlBody, {}, fromAliasEmail);
+
+      // Update sending_inboxes.sent_today (with UTC date rollover protection)
+      const todayUtc = new Date().toISOString().slice(0, 10);
+      if (dbConnected) {
+        try {
+          await pool.query(
+            `UPDATE sending_inboxes
+             SET sent_today = CASE WHEN COALESCE(last_reset_date::text, '') = $2 THEN COALESCE(sent_today, 0) + 1 ELSE 1 END,
+                 last_reset_date = $2::date
+             WHERE LOWER(email) = LOWER($1)`,
+            [senderEmail, todayUtc]
+          );
+        } catch {
+          // non-fatal
+        }
+      } else {
+        const memInbox = memoryInboxes.find((i) => String(i.email || '').toLowerCase() === senderEmail.toLowerCase());
+        if (memInbox) {
+          memInbox.sent_today = memInbox.last_reset_date === todayUtc ? (Number(memInbox.sent_today) || 0) + 1 : 1;
+          memInbox.last_reset_date = todayUtc;
+        }
+      }
+
+      res.json({
+        ...result,
+        senderEmail: fromAliasEmail || senderEmail,
+        recipientEmail
+      });
+    } catch (err: any) {
+      console.error('[Single Email Send Error]:', err.message);
+      res.status(500).json({ success: false, error: err.message || 'Failed to send email' });
     }
   });
 
@@ -5353,48 +6089,148 @@ async function startServer() {
     const explicitDailyCap = extractCampaignDailyLimit({ settings: effectiveSettings }, freshCamp || undefined);
     const activeDailyLimit = explicitDailyCap ?? totalCombinedCapacity;
 
+    const storedLeads = Array.isArray(freshCamp?.leads) ? freshCamp.leads : [];
+    const history = !run && freshCamp
+      ? await loadPersistedCampaignHistory(id, freshCamp.title || '', storedLeads)
+      : null;
+
+    const undelivered = await detectCampaignUndelivered(
+      id,
+      storedLeads,
+      senderEmails,
+      run,
+      history?.sentEmailSet
+    );
+
+    const mergeBounceStatuses = (baseStatuses: Record<string, any>) => {
+      const merged = { ...baseStatuses };
+      for (const u of undelivered.undeliveredEmails) {
+        const key = Object.keys(merged).find((k) => k.toLowerCase() === u.leadEmail.toLowerCase()) || u.leadEmail;
+        merged[key] = {
+          ...(merged[key] || {}),
+          status: u.sourceFolder === 'smtp' ? 'failed' : 'bounced',
+          sender: u.senderEmail || merged[key]?.sender,
+          error: u.reason,
+          bounceCategory: u.category,
+          bounceFolder: u.sourceFolder
+        };
+      }
+      return merged;
+    };
+
     if (!run) {
-      const storedLeads = Array.isArray(freshCamp?.leads) ? freshCamp.leads : [];
-      const history = freshCamp
-        ? await loadPersistedCampaignHistory(id, freshCamp.title || '', storedLeads)
-        : { sentEmailSet: new Set<string>(), leadStatuses: {}, logs: [], lifetimeSent: 0, pendingCount: 0 };
+      const lifetimeSent = history?.lifetimeSent || 0;
+      const deliveredCount = Math.max(0, lifetimeSent - undelivered.bouncedCount);
+      const totalAttempted = lifetimeSent + undelivered.smtpFailedCount;
+      const deliveryRate = totalAttempted > 0 ? Math.round((deliveredCount / totalAttempted) * 100) : 0;
 
       return res.json({
-        exists: history.lifetimeSent > 0,
+        exists: lifetimeSent > 0 || undelivered.undeliveredEmails.length > 0,
         status: freshCamp?.status || 'Draft',
         total: storedLeads.length,
-        sent: history.lifetimeSent,
+        sent: lifetimeSent,
+        deliveredCount,
+        deliveryRate,
         sentToday,
         activeDailyLimit,
         combinedInboxCapacity: totalCombinedCapacity,
         selectedSentToday: totalSelectedSentToday,
         todayDateUtc: todayUtc,
         inboxQuotas: quotas,
-        failed: 0,
-        pending: history.pendingCount,
-        leadStatuses: history.leadStatuses,
-        logs: history.logs.slice(0, 100)
+        failed: undelivered.smtpFailedCount,
+        bouncedCount: undelivered.bouncedCount,
+        spamBounceCount: undelivered.spamBounceCount,
+        inboxBounceCount: undelivered.inboxBounceCount,
+        undeliveredCount: undelivered.undeliveredEmails.length,
+        undeliveredEmails: undelivered.undeliveredEmails,
+        undeliveredByReason: undelivered.undeliveredByReason,
+        pending: history?.pendingCount || 0,
+        leadStatuses: mergeBounceStatuses(history?.leadStatuses || {}),
+        logs: (history?.logs || []).slice(0, 100)
       });
     }
+
+    const deliveredCount = Math.max(0, run.sent - undelivered.bouncedCount);
+    const totalAttempted = run.sent + Math.max(run.failed, undelivered.smtpFailedCount);
+    const deliveryRate = totalAttempted > 0 ? Math.round((deliveredCount / totalAttempted) * 100) : 0;
+
     res.json({
       exists: true,
       campaignId: run.campaignId,
       status: run.status,
       total: run.total,
       sent: run.sent,
+      deliveredCount,
+      deliveryRate,
       sentToday,
       activeDailyLimit,
       combinedInboxCapacity: totalCombinedCapacity,
       selectedSentToday: totalSelectedSentToday,
       todayDateUtc: todayUtc,
       inboxQuotas: quotas,
-      failed: run.failed,
+      failed: Math.max(run.failed, undelivered.smtpFailedCount),
+      bouncedCount: undelivered.bouncedCount,
+      spamBounceCount: undelivered.spamBounceCount,
+      inboxBounceCount: undelivered.inboxBounceCount,
+      undeliveredCount: undelivered.undeliveredEmails.length,
+      undeliveredEmails: undelivered.undeliveredEmails,
+      undeliveredByReason: undelivered.undeliveredByReason,
       pending: run.pending,
       startedAt: run.startedAt,
       updatedAt: run.updatedAt,
-      leadStatuses: run.leadStatuses,
+      leadStatuses: mergeBounceStatuses(run.leadStatuses),
       logs: run.logs.slice(0, 100)
     });
+  });
+
+  // Scan all sender mailboxes' Inbox & Spam/Junk folders for asynchronous bounces / NDRs for this campaign
+  app.post('/api/campaigns/:id/scan-bounces', async (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const freshCamp = await loadFreshCampaignRecord(id);
+      const run = campaignRuns.get(id);
+      if (!freshCamp && !run) {
+        return res.status(404).json({ success: false, error: 'Campaign not found' });
+      }
+
+      // Sync latest Inbox & Spam/Junk messages from Stalwart IMAP (non-fatal if offline in preview)
+      let syncWarning: string | undefined;
+      try {
+        await syncAllInboxes(true);
+      } catch (syncErr: any) {
+        syncWarning = syncErr?.message;
+      }
+
+      const storedLeads = Array.isArray(freshCamp?.leads) ? freshCamp.leads : (run?.queue || []);
+      const effectiveSettings = { ...(run?.settings || {}), ...(freshCamp?.settings || {}) };
+      const senderEmails: string[] = Array.isArray(effectiveSettings?.senderEmails) ? effectiveSettings.senderEmails : [];
+      const history = !run && freshCamp
+        ? await loadPersistedCampaignHistory(id, freshCamp.title || '', storedLeads)
+        : null;
+
+      const undelivered = await detectCampaignUndelivered(
+        id,
+        storedLeads,
+        senderEmails,
+        run,
+        history?.sentEmailSet
+      );
+
+      res.json({
+        success: true,
+        campaignId: id,
+        undeliveredCount: undelivered.undeliveredEmails.length,
+        bouncedCount: undelivered.bouncedCount,
+        spamBounceCount: undelivered.spamBounceCount,
+        inboxBounceCount: undelivered.inboxBounceCount,
+        smtpFailedCount: undelivered.smtpFailedCount,
+        undeliveredEmails: undelivered.undeliveredEmails,
+        undeliveredByReason: undelivered.undeliveredByReason,
+        syncWarning
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Bounce scan failed' });
+    }
   });
 
   // Live Campaign Delivery Troubleshooter & SMTP Handshake Diagnostics
