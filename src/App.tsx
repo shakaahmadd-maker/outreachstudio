@@ -80,6 +80,7 @@ import {
   ResponsiveContainer
 } from 'recharts';
 import { EmailWarmupView } from './components/EmailWarmupView';
+import { BulkMailboxProvisioner } from './components/BulkMailboxProvisioner';
 
 export interface Recipient {
   id: string;
@@ -573,6 +574,21 @@ export default function App() {
   const [inboxPasswordDrafts, setInboxPasswordDrafts] = useState<Record<string, string>>({});
   const [visibleInboxPasswords, setVisibleInboxPasswords] = useState<Record<string, boolean>>({});
   const [showAddInboxForm, setShowAddInboxForm] = useState<boolean>(false);
+  const [showBulkProvisioner, setShowBulkProvisioner] = useState<boolean>(false);
+  const [inboxFolders, setInboxFolders] = useState<
+    Array<{ id: number; name: string; color: string; description?: string; inboxCount: number; dailyCapacity: number; emails: string[] }>
+  >([]);
+  const [selectedInboxFolderFilter, setSelectedInboxFolderFilter] = useState<'all' | 'unassigned' | number>('all');
+  const [showCreateInboxFolderForm, setShowCreateInboxFolderForm] = useState<boolean>(false);
+  const [newInboxFolderName, setNewInboxFolderName] = useState<string>('');
+  const [newInboxFolderColor, setNewInboxFolderColor] = useState<'blue' | 'emerald' | 'amber' | 'rose' | 'violet' | 'slate'>('blue');
+  const [creatingInboxFolder, setCreatingInboxFolder] = useState<boolean>(false);
+  const [confirmDeleteInboxFolderId, setConfirmDeleteInboxFolderId] = useState<number | null>(null);
+  const [selectedInboxEmailsForBulk, setSelectedInboxEmailsForBulk] = useState<string[]>([]);
+  const [bulkAssignTargetFolderId, setBulkAssignTargetFolderId] = useState<string>('');
+  const [assigningInboxFolders, setAssigningInboxFolders] = useState<boolean>(false);
+  const [autoFillFolderCount, setAutoFillFolderCount] = useState<number>(10);
+  const [campaignSettingsFolderFilter, setCampaignSettingsFolderFilter] = useState<'all' | 'unassigned' | number>('all');
   const [newInboxName, setNewInboxName] = useState<string>('');
   const [newInboxEmail, setNewInboxEmail] = useState<string>('');
   const [newInboxHost, setNewInboxHost] = useState<string>('mail.myclass.website');
@@ -580,6 +596,18 @@ export default function App() {
   const [newInboxSecurity, setNewInboxSecurity] = useState<'STARTTLS' | 'SSL/TLS'>('STARTTLS');
   const [newInboxPass, setNewInboxPass] = useState<string>('');
   const [newInboxDailyLimit, setNewInboxDailyLimit] = useState<number>(200);
+
+  const INBOX_FOLDER_COLOR_STYLES: Record<string, { dot: string; badge: string; active: string }> = {
+    blue: { dot: 'bg-blue-500', badge: 'bg-blue-50 text-blue-700 border-blue-200', active: 'bg-blue-600 text-white border-blue-600' },
+    emerald: { dot: 'bg-emerald-500', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200', active: 'bg-emerald-600 text-white border-emerald-600' },
+    amber: { dot: 'bg-amber-500', badge: 'bg-amber-50 text-amber-800 border-amber-200', active: 'bg-amber-600 text-white border-amber-600' },
+    rose: { dot: 'bg-rose-500', badge: 'bg-rose-50 text-rose-700 border-rose-200', active: 'bg-rose-600 text-white border-rose-600' },
+    violet: { dot: 'bg-violet-500', badge: 'bg-violet-50 text-violet-700 border-violet-200', active: 'bg-violet-600 text-white border-violet-600' },
+    slate: { dot: 'bg-slate-500', badge: 'bg-slate-100 text-slate-700 border-slate-200', active: 'bg-slate-800 text-white border-slate-800' }
+  };
+
+  const getInboxFolderStyle = (color?: string | null) =>
+    INBOX_FOLDER_COLOR_STYLES[String(color || 'blue').toLowerCase()] || INBOX_FOLDER_COLOR_STYLES.blue;
 
   const mapBackendAccounts = (accounts: any[]) =>
     accounts.map((acc: any) => {
@@ -599,9 +627,24 @@ export default function App() {
         imapPort: Number(acc.imap_port) || 993,
         hasPassword: Boolean(acc.has_password),
         sentToday: Math.max(0, Number(acc.sent_today) || 0),
-        dailyLimit: Math.max(1, Number(acc.daily_limit) || 0)
+        dailyLimit: Math.max(1, Number(acc.daily_limit) || 0),
+        folderId: acc.folder_id != null ? Number(acc.folder_id) : null,
+        folderName: acc.folder_name || null,
+        folderColor: acc.folder_color || null
       };
     });
+
+  const fetchInboxFolders = async () => {
+    try {
+      const res = await fetch(`/api/inbox-folders?_t=${Date.now()}`, { cache: 'no-store' });
+      const data = await res.json();
+      if (data.success && Array.isArray(data.folders)) {
+        setInboxFolders(data.folders);
+      }
+    } catch {
+      // keep existing folders state
+    }
+  };
 
   const loadAccountsFromBackend = async () => {
     try {
@@ -613,11 +656,111 @@ export default function App() {
     } catch {
       // keep existing state
     }
+    await fetchInboxFolders();
   };
 
   useEffect(() => {
     loadAccountsFromBackend();
   }, []);
+
+  const handleCreateInboxFolder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newInboxFolderName.trim();
+    if (!trimmed) {
+      triggerToast('Enter a folder name (e.g. National Uni - 15 Inboxes).', 'warning');
+      return;
+    }
+    setCreatingInboxFolder(true);
+    try {
+      const res = await fetch('/api/inbox-folders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: trimmed, color: newInboxFolderColor })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Could not create folder');
+      }
+      setNewInboxFolderName('');
+      setShowCreateInboxFolderForm(false);
+      await fetchInboxFolders();
+      if (data.folder?.id) {
+        setSelectedInboxFolderFilter(Number(data.folder.id));
+      }
+      triggerToast(`Created mailbox folder "${trimmed}".`, 'success');
+    } catch (err: any) {
+      triggerToast(err.message || 'Could not create folder', 'error');
+    } finally {
+      setCreatingInboxFolder(false);
+    }
+  };
+
+  const handleDeleteInboxFolder = async (folderId: number) => {
+    try {
+      const res = await fetch(`/api/inbox-folders/${folderId}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Could not delete folder');
+      }
+      setConfirmDeleteInboxFolderId(null);
+      if (selectedInboxFolderFilter === folderId) setSelectedInboxFolderFilter('all');
+      if (campaignSettingsFolderFilter === folderId) setCampaignSettingsFolderFilter('all');
+      await loadAccountsFromBackend();
+      triggerToast(data.message || 'Folder deleted.', 'info');
+    } catch (err: any) {
+      triggerToast(err.message || 'Could not delete folder', 'error');
+    }
+  };
+
+  const handleAssignInboxesToFolder = async (emails: string[], folderId: number | null) => {
+    if (!emails.length) return;
+    setAssigningInboxFolders(true);
+    try {
+      const res = await fetch('/api/accounts/assign-folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ emails, folderId })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Could not assign mailboxes');
+      }
+      setSelectedInboxEmailsForBulk([]);
+      await loadAccountsFromBackend();
+      triggerToast(data.message || 'Updated mailbox folder assignment.', 'success');
+    } catch (err: any) {
+      triggerToast(err.message || 'Could not assign mailboxes', 'error');
+    } finally {
+      setAssigningInboxFolders(false);
+    }
+  };
+
+  const handleAutoFillInboxFolder = async (folderId: number, count: number) => {
+    const cleanCount = Math.max(1, Math.min(500, Math.floor(Number(count) || 1)));
+    setAssigningInboxFolders(true);
+    try {
+      const res = await fetch('/api/accounts/assign-folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folderId, autoAssignUnassignedCount: cleanCount })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Could not auto-fill folder');
+      }
+      await loadAccountsFromBackend();
+      triggerToast(
+        data.updatedCount > 0
+          ? data.message
+          : 'No unassigned mailboxes left. Create more mailboxes or move some to Unassigned first.',
+        data.updatedCount > 0 ? 'success' : 'warning'
+      );
+    } catch (err: any) {
+      triggerToast(err.message || 'Could not auto-fill folder', 'error');
+    } finally {
+      setAssigningInboxFolders(false);
+    }
+  };
 
   const handleSaveInboxDailyLimit = async (inbox: any, customLimit?: number) => {
     const targetLimit = Math.max(1, Math.min(50000, Number(customLimit ?? inbox.dailyLimit) || 50));
@@ -3186,73 +3329,226 @@ export default function App() {
                   <div className="lg:col-span-8 flex flex-col gap-5">
                     {/* Sending Inboxes Multi-Select */}
                     <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4">
-                      <div>
-                        <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                          <Server className="w-4 h-4 text-blue-600" /> Sending Mailboxes (Inbox Rotation)
-                        </h3>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          Select one or more Stalwart mailboxes. Emails rotate evenly across all selected senders.
-                        </p>
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                            <Server className="w-4 h-4 text-blue-600" /> Sending Mailboxes (Inbox Rotation)
+                          </h3>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            Pick a whole mailbox folder in 1 click or select individual mailboxes. Emails rotate evenly across all selected senders.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => navigateTo('/sending-inboxes')}
+                          className="text-xs font-semibold text-blue-600 hover:text-blue-700 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <FolderPlus className="w-3.5 h-3.5" /> Manage Folders
+                        </button>
                       </div>
-                      <div className="flex flex-col gap-2.5">
-                        {inboxes.map((acc) => {
-                          const isChecked = campaignSettings.senderEmails.includes(acc.email);
-                          return (
-                            <label
-                              key={acc.email}
-                              className={`flex items-center justify-between p-3.5 rounded-xl border cursor-pointer transition-all ${
-                                isChecked
-                                  ? 'bg-blue-50/50 border-blue-400'
-                                  : 'bg-slate-50/40 border-slate-200 hover:border-slate-300'
-                              }`}
-                            >
-                              <div className="flex items-center gap-3">
-                                <input
-                                  type="checkbox"
-                                  checked={isChecked}
-                                  onChange={() => {
-                                    setCampaignSettings((prev) => {
-                                      const exists = prev.senderEmails.includes(acc.email);
-                                      const next = exists
-                                        ? prev.senderEmails.filter((e) => e !== acc.email)
-                                        : [...prev.senderEmails, acc.email];
-                                      return { ...prev, senderEmails: next };
-                                    });
+
+                      {/* 1-Click Mailbox Folder Assignment */}
+                      {inboxFolders.length > 0 && (
+                        <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 flex flex-col gap-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                              <Folder className="w-3.5 h-3.5 text-blue-600" /> Quick Select by Mailbox Folder
+                            </span>
+                            <span className="text-[11px] text-slate-500">
+                              Click <strong>Use Folder</strong> to assign that folder&apos;s mailboxes to this campaign
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {inboxFolders.map((folder) => {
+                              const style = getInboxFolderStyle(folder.color);
+                              const folderEmails = folder.emails || [];
+                              const allSelected =
+                                folderEmails.length > 0 &&
+                                folderEmails.every((e) => campaignSettings.senderEmails.includes(e)) &&
+                                campaignSettings.senderEmails.length === folderEmails.length;
+                              return (
+                                <div
+                                  key={folder.id}
+                                  className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs bg-white transition ${
+                                    allSelected ? 'border-blue-500 ring-1 ring-blue-200' : 'border-slate-200'
+                                  }`}
+                                >
+                                  <span className={`w-2 h-2 rounded-full shrink-0 ${style.dot}`} />
+                                  <span className="font-bold text-slate-900">{folder.name}</span>
+                                  <span className="text-[11px] text-slate-500 tabular-nums">
+                                    ({folder.inboxCount} · {folder.dailyCapacity.toLocaleString()}/day)
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={folderEmails.length === 0}
+                                    onClick={() => {
+                                      setCampaignSettings((prev) => ({ ...prev, senderEmails: [...folderEmails] }));
+                                      setSaveState('Unsaved changes — click Save Settings');
+                                      triggerToast(`Selected "${folder.name}" (${folderEmails.length} mailboxes) for this campaign.`, 'success');
+                                    }}
+                                    className="px-2 py-0.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-40"
+                                  >
+                                    Use Folder
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={folderEmails.length === 0}
+                                    onClick={() => {
+                                      setCampaignSettings((prev) => ({
+                                        ...prev,
+                                        senderEmails: Array.from(new Set([...prev.senderEmails, ...folderEmails]))
+                                      }));
+                                      setSaveState('Unsaved changes — click Save Settings');
+                                      triggerToast(`Added ${folderEmails.length} mailbox(es) from "${folder.name}".`, 'info');
+                                    }}
+                                    className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold cursor-pointer disabled:opacity-40"
+                                    title="Add this folder's mailboxes on top of your current selection"
+                                  >
+                                    + Add
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Filter & Quick Select All / Clear */}
+                      {(() => {
+                        const visibleCampaignInboxes = inboxes.filter((acc) => {
+                          if (campaignSettingsFolderFilter === 'all') return true;
+                          if (campaignSettingsFolderFilter === 'unassigned') return !acc.folderId;
+                          return Number(acc.folderId) === campaignSettingsFolderFilter;
+                        });
+                        return (
+                          <>
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-slate-500 font-medium">Filter list:</span>
+                                <select
+                                  value={String(campaignSettingsFolderFilter)}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setCampaignSettingsFolderFilter(val === 'all' || val === 'unassigned' ? val : Number(val));
+                                  }}
+                                  className="px-2.5 py-1 border border-slate-200 rounded-lg bg-white text-slate-800 text-xs font-medium"
+                                >
+                                  <option value="all">All Mailboxes ({inboxes.length})</option>
+                                  <option value="unassigned">
+                                    Unassigned ({inboxes.filter((a) => !a.folderId).length})
+                                  </option>
+                                  {inboxFolders.map((f) => (
+                                    <option key={f.id} value={String(f.id)}>
+                                      {f.name} ({f.inboxCount})
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const shownEmails = visibleCampaignInboxes.map((a) => a.email);
+                                    setCampaignSettings((prev) => ({
+                                      ...prev,
+                                      senderEmails: Array.from(new Set([...prev.senderEmails, ...shownEmails]))
+                                    }));
                                     setSaveState('Saved just now');
                                   }}
-                                  className="w-4 h-4 accent-blue-600 cursor-pointer"
-                                />
-                                <div>
-                                  <div className="text-sm font-bold text-slate-900">{acc.email}</div>
-                                  <div className="text-xs text-slate-500">{acc.senderName} · {acc.host}:{acc.port}</div>
-                                </div>
+                                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold cursor-pointer"
+                                >
+                                  Select Shown ({visibleCampaignInboxes.length})
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setCampaignSettings((prev) => ({ ...prev, senderEmails: [] }));
+                                    setSaveState('Saved just now');
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-700 text-slate-600 font-semibold cursor-pointer"
+                                >
+                                  Clear All
+                                </button>
                               </div>
-                              {(() => {
-                                const limitNum = Math.max(1, Number(acc.dailyLimit) || 0);
-                                const sentNum = Math.max(0, Number(acc.sentToday) || 0);
-                                const atCap = sentNum >= limitNum;
-                                return (
-                                  <div className="flex items-center gap-2 shrink-0">
-                                    <span
-                                      className={`text-[11px] font-semibold px-2 py-1 rounded-lg border tabular-nums ${
-                                        atCap
-                                          ? 'bg-amber-50 text-amber-800 border-amber-200'
-                                          : 'bg-slate-50 text-slate-600 border-slate-200'
+                            </div>
+
+                            <div className={`flex flex-col gap-2.5 ${visibleCampaignInboxes.length > 8 ? 'max-h-[420px] overflow-y-auto pr-1' : ''}`}>
+                              {visibleCampaignInboxes.length === 0 ? (
+                                <div className="text-xs text-slate-500 text-center py-6 border border-dashed border-slate-200 rounded-xl">
+                                  No mailboxes in this folder yet. Assign mailboxes in <strong className="text-slate-700">/sending-inboxes</strong>.
+                                </div>
+                              ) : (
+                                visibleCampaignInboxes.map((acc) => {
+                                  const isChecked = campaignSettings.senderEmails.includes(acc.email);
+                                  const folderStyle = acc.folderName ? getInboxFolderStyle(acc.folderColor) : null;
+                                  return (
+                                    <label
+                                      key={acc.email}
+                                      className={`flex items-center justify-between p-3.5 rounded-xl border cursor-pointer transition-all ${
+                                        isChecked
+                                          ? 'bg-blue-50/50 border-blue-400'
+                                          : 'bg-slate-50/40 border-slate-200 hover:border-slate-300'
                                       }`}
-                                      title="Emails sent today (UTC) vs this inbox's daily limit"
                                     >
-                                      Today: {sentNum}/{limitNum}
-                                    </span>
-                                    <span className="text-xs font-semibold text-slate-600 bg-white border border-slate-200 px-2.5 py-1 rounded-lg tabular-nums">
-                                      Limit: {limitNum}/day
-                                    </span>
-                                  </div>
-                                );
-                              })()}
-                            </label>
-                          );
-                        })}
-                      </div>
+                                      <div className="flex items-center gap-3 min-w-0">
+                                        <input
+                                          type="checkbox"
+                                          checked={isChecked}
+                                          onChange={() => {
+                                            setCampaignSettings((prev) => {
+                                              const exists = prev.senderEmails.includes(acc.email);
+                                              const next = exists
+                                                ? prev.senderEmails.filter((e) => e !== acc.email)
+                                                : [...prev.senderEmails, acc.email];
+                                              return { ...prev, senderEmails: next };
+                                            });
+                                            setSaveState('Saved just now');
+                                          }}
+                                          className="w-4 h-4 accent-blue-600 cursor-pointer shrink-0"
+                                        />
+                                        <div className="min-w-0">
+                                          <div className="flex flex-wrap items-center gap-2">
+                                            <span className="text-sm font-bold text-slate-900 truncate">{acc.email}</span>
+                                            {acc.folderName && folderStyle && (
+                                              <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-md border inline-flex items-center gap-1 ${folderStyle.badge}`}>
+                                                <span className={`w-1.5 h-1.5 rounded-full ${folderStyle.dot}`} />
+                                                {acc.folderName}
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="text-xs text-slate-500">{acc.senderName} · {acc.host}:{acc.port}</div>
+                                        </div>
+                                      </div>
+                                      {(() => {
+                                        const limitNum = Math.max(1, Number(acc.dailyLimit) || 0);
+                                        const sentNum = Math.max(0, Number(acc.sentToday) || 0);
+                                        const atCap = sentNum >= limitNum;
+                                        return (
+                                          <div className="flex items-center gap-2 shrink-0">
+                                            <span
+                                              className={`text-[11px] font-semibold px-2 py-1 rounded-lg border tabular-nums ${
+                                                atCap
+                                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                                  : 'bg-slate-50 text-slate-600 border-slate-200'
+                                              }`}
+                                              title="Emails sent today (UTC) vs this inbox's daily limit"
+                                            >
+                                              Today: {sentNum}/{limitNum}
+                                            </span>
+                                            <span className="text-xs font-semibold text-slate-600 bg-white border border-slate-200 px-2.5 py-1 rounded-lg tabular-nums">
+                                              Limit: {limitNum}/day
+                                            </span>
+                                          </div>
+                                        );
+                                      })()}
+                                    </label>
+                                  );
+                                })
+                              )}
+                            </div>
+                          </>
+                        );
+                      })()}
                     </div>
 
                     {/* Sending Speed & Limits */}
@@ -5150,6 +5446,17 @@ export default function App() {
                       {savingAllInboxSettings ? 'Saving All to PostgreSQL...' : 'Save All Inbox Settings'}
                     </button>
                     <button
+                      type="button"
+                      onClick={() => setShowBulkProvisioner((v) => !v)}
+                      className={`font-semibold px-4 py-2 rounded-xl text-xs cursor-pointer flex items-center gap-1.5 whitespace-nowrap shadow-xs ${
+                        showBulkProvisioner
+                          ? 'bg-indigo-700 text-white'
+                          : 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                      }`}
+                    >
+                      <Rocket className="w-3.5 h-3.5" /> {showBulkProvisioner ? 'Close Bulk Creator' : 'Bulk Create (Stalwart + App)'}
+                    </button>
+                    <button
                       onClick={() => setShowAddInboxForm((v) => !v)}
                       className="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-xl text-xs cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
                     >
@@ -5157,6 +5464,16 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+
+                {/* Bulk Mailbox Provisioner (Stalwart Admin API + Dokploy .env + CSV/Auto-Generator) */}
+                {showBulkProvisioner && (
+                  <BulkMailboxProvisioner
+                    onProvisionComplete={loadAccountsFromBackend}
+                    onToast={triggerToast}
+                    defaultSmtpHost={inboxes[0]?.host || 'mail.myclass.website'}
+                    inboxFolders={inboxFolders}
+                  />
+                )}
 
                 {/* Add Sending Account Inline Form */}
                 {showAddInboxForm && (
@@ -5285,96 +5602,409 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Per-Inbox Full Settings & Credentials Editor Cards */}
-                <div className="flex flex-col gap-4">
-                  {inboxes.map((i) => {
-                    const pct = Math.min(100, Math.round(((Number(i.sentToday) || 0) / Math.max(1, Number(i.dailyLimit) || 1)) * 100));
-                    const passDraft = inboxPasswordDrafts[i.email] || '';
-                    const isPassVisible = Boolean(visibleInboxPasswords[i.email]);
-                    const testResult = inboxTestResults[i.email];
-                    const updateField = (patch: Record<string, any>) => {
-                      setInboxes((prev) => prev.map((x) => (x.email === i.email ? { ...x, ...patch } : x)));
-                    };
+                {/* Mailbox Folders for Campaigns (Group different numbers of mailboxes per campaign) */}
+                {(() => {
+                  const unassignedCount = inboxes.filter((x) => !x.folderId).length;
+                  const activeFolderObj =
+                    typeof selectedInboxFolderFilter === 'number'
+                      ? inboxFolders.find((f) => f.id === selectedInboxFolderFilter) || null
+                      : null;
+                  const filteredInboxes = inboxes.filter((x) => {
+                    if (selectedInboxFolderFilter === 'all') return true;
+                    if (selectedInboxFolderFilter === 'unassigned') return !x.folderId;
+                    return Number(x.folderId) === selectedInboxFolderFilter;
+                  });
+                  const allVisibleSelected =
+                    filteredInboxes.length > 0 &&
+                    filteredInboxes.every((x) => selectedInboxEmailsForBulk.includes(x.email));
 
-                    return (
-                      <div key={i.id} className="border border-slate-200 rounded-xl p-4 bg-white hover:border-slate-300 transition-colors flex flex-col gap-4">
-                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
-                          <div className="flex items-center gap-3 min-w-0">
-                            <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0 font-bold text-sm">
-                              {(i.senderName || i.email).charAt(0).toUpperCase()}
+                  return (
+                    <>
+                      <div className="border border-slate-200 rounded-xl p-4 bg-white flex flex-col gap-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                              <Folder className="w-4 h-4 text-blue-600" /> Mailbox Folders for Campaigns
                             </div>
-                            <div className="min-w-0">
-                              <div className="font-bold font-mono text-sm text-slate-900 truncate">{i.email}</div>
-                              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 mt-0.5">
-                                <span>Sent today: <strong className="text-slate-800 tabular-nums">{i.sentToday} / {Number(i.dailyLimit).toLocaleString()}</strong> ({pct}%)</span>
-                                <span>·</span>
-                                {i.hasPassword ? (
-                                  <span className="text-emerald-700 font-semibold inline-flex items-center gap-1">
-                                    <Lock className="w-3 h-3" /> Password saved in PostgreSQL
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              Organize different numbers of mailboxes into dedicated campaign pools (e.g. 15 for Campaign A, 30 for Campaign B), then select any folder in Campaign Settings in 1 click.
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowCreateInboxFolderForm((v) => !v)}
+                            className="px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <FolderPlus className="w-3.5 h-3.5" /> {showCreateInboxFolderForm ? 'Close' : 'New Folder'}
+                          </button>
+                        </div>
+
+                        {showCreateInboxFolderForm && (
+                          <form
+                            onSubmit={handleCreateInboxFolder}
+                            className="flex flex-wrap items-center gap-2.5 p-3 rounded-xl bg-slate-50 border border-slate-200"
+                          >
+                            <input
+                              type="text"
+                              value={newInboxFolderName}
+                              onChange={(e) => setNewInboxFolderName(e.target.value)}
+                              placeholder="Folder name (e.g. National Uni - 15 Inboxes)"
+                              maxLength={80}
+                              className="flex-1 min-w-[220px] px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-slate-900"
+                            />
+                            <div className="flex items-center gap-1.5">
+                              {(['blue', 'emerald', 'amber', 'rose', 'violet', 'slate'] as const).map((c) => (
+                                <button
+                                  key={c}
+                                  type="button"
+                                  onClick={() => setNewInboxFolderColor(c)}
+                                  aria-label={`Select ${c} color`}
+                                  className={`w-5 h-5 rounded-full ${INBOX_FOLDER_COLOR_STYLES[c].dot} cursor-pointer transition ${
+                                    newInboxFolderColor === c ? 'ring-2 ring-offset-2 ring-slate-900 scale-110' : 'opacity-70 hover:opacity-100'
+                                  }`}
+                                />
+                              ))}
+                            </div>
+                            <button
+                              type="submit"
+                              disabled={creatingInboxFolder}
+                              className="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              {creatingInboxFolder ? 'Creating...' : 'Create Folder'}
+                            </button>
+                          </form>
+                        )}
+
+                        {/* Folder Filter Strip */}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedInboxFolderFilter('all');
+                              setSelectedInboxEmailsForBulk([]);
+                            }}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer transition ${
+                              selectedInboxFolderFilter === 'all'
+                                ? 'bg-slate-900 text-white border-slate-900'
+                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            All Mailboxes ({inboxes.length})
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedInboxFolderFilter('unassigned');
+                              setSelectedInboxEmailsForBulk([]);
+                            }}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer transition ${
+                              selectedInboxFolderFilter === 'unassigned'
+                                ? 'bg-slate-900 text-white border-slate-900'
+                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            Unassigned ({unassignedCount})
+                          </button>
+
+                          {inboxFolders.map((folder) => {
+                            const isActive = selectedInboxFolderFilter === folder.id;
+                            const style = getInboxFolderStyle(folder.color);
+                            const isConfirmingDelete = confirmDeleteInboxFolderId === folder.id;
+                            return (
+                              <div
+                                key={folder.id}
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                                  isActive ? style.active : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedInboxFolderFilter(folder.id);
+                                    setSelectedInboxEmailsForBulk([]);
+                                  }}
+                                  className="inline-flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <span className={`w-2 h-2 rounded-full ${isActive ? 'bg-white' : style.dot}`} />
+                                  <span>{folder.name}</span>
+                                  <span className={`text-[11px] tabular-nums ${isActive ? 'opacity-90' : 'text-slate-500'}`}>
+                                    ({folder.inboxCount} · {folder.dailyCapacity.toLocaleString()}/day)
+                                  </span>
+                                </button>
+
+                                {isConfirmingDelete ? (
+                                  <span className="inline-flex items-center gap-1 ml-1 pl-1.5 border-l border-current/25">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteInboxFolder(folder.id)}
+                                      className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold cursor-pointer"
+                                    >
+                                      Delete
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteInboxFolderId(null)}
+                                      className="px-1 py-0.5 rounded bg-slate-200 text-slate-800 text-[10px] font-semibold cursor-pointer"
+                                    >
+                                      Cancel
+                                    </button>
                                   </span>
                                 ) : (
-                                  <span className="text-amber-700 font-semibold inline-flex items-center gap-1">
-                                    <AlertCircle className="w-3 h-3" /> Password not saved yet
-                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteInboxFolderId(folder.id)}
+                                    title={`Delete folder "${folder.name}" (keeps all mailboxes)`}
+                                    className={`p-0.5 rounded cursor-pointer ${
+                                      isActive ? 'text-white/80 hover:text-white' : 'text-slate-400 hover:text-rose-600'
+                                    }`}
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
                                 )}
                               </div>
-                            </div>
-                          </div>
+                            );
+                          })}
+                        </div>
 
-                          <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => openSendEmailPage(i.email)}
-                              className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
-                            >
-                              <Send className="w-3.5 h-3.5" />
-                              Send Email
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleTestInboxSmtp(i)}
-                              disabled={testingInboxId === i.id}
-                              className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
-                            >
-                              <Stethoscope className={`w-3.5 h-3.5 ${testingInboxId === i.id ? 'animate-spin' : ''}`} />
-                              {testingInboxId === i.id ? 'Testing...' : 'Test SMTP'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleSaveSingleInboxSettings(i)}
-                              disabled={savingInboxSettingsId === i.id || savingAllInboxSettings}
-                              className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
-                            >
-                              <Save className="w-3.5 h-3.5" />
-                              {savingInboxSettingsId === i.id ? 'Saving...' : 'Save Settings'}
-                            </button>
-                            {i.sentToday > 0 && (
+                        {/* Auto-Fill Active Folder with Exact Number of Unassigned Mailboxes */}
+                        {activeFolderObj && (
+                          <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-blue-50/60 border border-blue-200 text-xs">
+                            <div className="text-slate-800">
+                              <strong>{activeFolderObj.name}</strong> currently has{' '}
+                              <strong className="tabular-nums">{activeFolderObj.inboxCount}</strong> mailbox(es) (
+                              <strong className="tabular-nums">{activeFolderObj.dailyCapacity.toLocaleString()}/day</strong> capacity) ·{' '}
+                              <span className="text-slate-600">{unassignedCount} unassigned available</span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[11px] font-semibold text-slate-600">Quick-add unassigned:</span>
+                              {[5, 10, 15, 25, 50].map((n) => (
+                                <button
+                                  key={n}
+                                  type="button"
+                                  onClick={() => setAutoFillFolderCount(n)}
+                                  className={`px-2 py-1 rounded-md text-[11px] font-semibold border cursor-pointer tabular-nums ${
+                                    autoFillFolderCount === n
+                                      ? 'bg-slate-900 text-white border-slate-900'
+                                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  +{n}
+                                </button>
+                              ))}
+                              <input
+                                type="number"
+                                min={1}
+                                max={500}
+                                value={autoFillFolderCount}
+                                onChange={(e) => setAutoFillFolderCount(Math.max(1, Math.min(500, Number(e.target.value) || 1)))}
+                                className="w-16 px-2 py-1 border border-slate-300 rounded-md bg-white text-xs font-semibold tabular-nums text-slate-900"
+                              />
                               <button
                                 type="button"
-                                onClick={() => handleResetInboxTodayCount(i)}
-                                className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg hover:bg-slate-100 cursor-pointer"
+                                disabled={assigningInboxFolders || unassignedCount === 0}
+                                onClick={() => handleAutoFillInboxFolder(activeFolderObj.id, autoFillFolderCount)}
+                                className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-40"
                               >
-                                Reset Today
+                                {assigningInboxFolders ? 'Adding...' : `Add ${Math.min(autoFillFolderCount, unassignedCount || autoFillFolderCount)} to Folder`}
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                try {
-                                  await fetch(`/api/accounts/${i.id}`, { method: 'DELETE' });
-                                } catch {
-                                  // ignore
-                                }
-                                setInboxes(inboxes.filter((x) => x.id !== i.id));
-                                triggerToast(`Removed ${i.email}`, 'info');
-                              }}
-                              className="text-rose-500 hover:text-rose-700 p-1.5 cursor-pointer"
-                              title="Remove inbox"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            </div>
                           </div>
-                        </div>
+                        )}
+
+                        {/* Bulk Select & Move to Folder Bar */}
+                        {filteredInboxes.length > 0 && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
+                            <label className="inline-flex items-center gap-2 cursor-pointer font-semibold text-slate-700">
+                              <input
+                                type="checkbox"
+                                checked={allVisibleSelected}
+                                onChange={() => {
+                                  if (allVisibleSelected) {
+                                    setSelectedInboxEmailsForBulk([]);
+                                  } else {
+                                    setSelectedInboxEmailsForBulk(filteredInboxes.map((x) => x.email));
+                                  }
+                                }}
+                                className="w-4 h-4 accent-blue-600 cursor-pointer"
+                              />
+                              Select all shown ({filteredInboxes.length})
+                              {selectedInboxEmailsForBulk.length > 0 && (
+                                <span className="text-blue-600 font-bold">· {selectedInboxEmailsForBulk.length} selected</span>
+                              )}
+                            </label>
+
+                            {selectedInboxEmailsForBulk.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-slate-500">Move selected to:</span>
+                                <select
+                                  value={bulkAssignTargetFolderId}
+                                  onChange={(e) => setBulkAssignTargetFolderId(e.target.value)}
+                                  className="px-2.5 py-1 border border-slate-300 rounded-lg bg-white text-slate-900 text-xs font-medium"
+                                >
+                                  <option value="">Unassigned</option>
+                                  {inboxFolders.map((f) => (
+                                    <option key={f.id} value={String(f.id)}>
+                                      {f.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  disabled={assigningInboxFolders}
+                                  onClick={() =>
+                                    handleAssignInboxesToFolder(
+                                      selectedInboxEmailsForBulk,
+                                      bulkAssignTargetFolderId ? Number(bulkAssignTargetFolderId) : null
+                                    )
+                                  }
+                                  className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                                >
+                                  {assigningInboxFolders ? 'Moving...' : `Move (${selectedInboxEmailsForBulk.length})`}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Per-Inbox Full Settings & Credentials Editor Cards */}
+                      <div className="flex flex-col gap-4">
+                        {filteredInboxes.length === 0 ? (
+                          <div className="border border-dashed border-slate-300 rounded-xl p-8 text-center text-xs text-slate-500 bg-slate-50/50">
+                            No mailboxes in this folder yet. Use <strong>Quick-add unassigned</strong> above, switch to <strong>All Mailboxes</strong> to select &amp; move mailboxes, or create new ones with <strong>Bulk Create</strong>.
+                          </div>
+                        ) : (
+                          filteredInboxes.map((i) => {
+                            const pct = Math.min(100, Math.round(((Number(i.sentToday) || 0) / Math.max(1, Number(i.dailyLimit) || 1)) * 100));
+                            const passDraft = inboxPasswordDrafts[i.email] || '';
+                            const isPassVisible = Boolean(visibleInboxPasswords[i.email]);
+                            const testResult = inboxTestResults[i.email];
+                            const isBulkChecked = selectedInboxEmailsForBulk.includes(i.email);
+                            const updateField = (patch: Record<string, any>) => {
+                              setInboxes((prev) => prev.map((x) => (x.email === i.email ? { ...x, ...patch } : x)));
+                            };
+
+                            return (
+                              <div key={i.id} className={`border rounded-xl p-4 bg-white transition-colors flex flex-col gap-4 ${isBulkChecked ? 'border-blue-400 bg-blue-50/15' : 'border-slate-200 hover:border-slate-300'}`}>
+                                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                                  <div className="flex items-center gap-3 min-w-0">
+                                    <input
+                                      type="checkbox"
+                                      checked={isBulkChecked}
+                                      onChange={() => {
+                                        setSelectedInboxEmailsForBulk((prev) =>
+                                          prev.includes(i.email) ? prev.filter((e) => e !== i.email) : [...prev, i.email]
+                                        );
+                                      }}
+                                      aria-label={`Select ${i.email}`}
+                                      className="w-4 h-4 accent-blue-600 cursor-pointer shrink-0"
+                                    />
+                                    <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0 font-bold text-sm">
+                                      {(i.senderName || i.email).charAt(0).toUpperCase()}
+                                    </div>
+                                    <div className="min-w-0">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="font-bold font-mono text-sm text-slate-900 truncate">{i.email}</span>
+                                        {i.folderName && (
+                                          <span
+                                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-md border inline-flex items-center gap-1 ${getInboxFolderStyle(i.folderColor).badge}`}
+                                          >
+                                            <span className={`w-1.5 h-1.5 rounded-full ${getInboxFolderStyle(i.folderColor).dot}`} />
+                                            {i.folderName}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 mt-0.5">
+                                        <span>Sent today: <strong className="text-slate-800 tabular-nums">{i.sentToday} / {Number(i.dailyLimit).toLocaleString()}</strong> ({pct}%)</span>
+                                        <span>·</span>
+                                        {i.hasPassword ? (
+                                          <span className="text-emerald-700 font-semibold inline-flex items-center gap-1">
+                                            <Lock className="w-3 h-3" /> Password saved in PostgreSQL
+                                          </span>
+                                        ) : (
+                                          <span className="text-amber-700 font-semibold inline-flex items-center gap-1">
+                                            <AlertCircle className="w-3 h-3" /> Password not saved yet
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    {inboxFolders.length > 0 && (
+                                      <select
+                                        value={i.folderId ? String(i.folderId) : ''}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          handleAssignInboxesToFolder([i.email], val ? Number(val) : null);
+                                        }}
+                                        disabled={assigningInboxFolders}
+                                        title="Assign this mailbox to a campaign folder"
+                                        className="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-slate-50 hover:bg-white text-slate-700 text-xs font-semibold cursor-pointer"
+                                      >
+                                        <option value="">Folder: Unassigned</option>
+                                        {inboxFolders.map((f) => (
+                                          <option key={f.id} value={String(f.id)}>
+                                            Folder: {f.name}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => openSendEmailPage(i.email)}
+                                      className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
+                                    >
+                                      <Send className="w-3.5 h-3.5" />
+                                      Send Email
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleTestInboxSmtp(i)}
+                                      disabled={testingInboxId === i.id}
+                                      className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
+                                    >
+                                      <Stethoscope className={`w-3.5 h-3.5 ${testingInboxId === i.id ? 'animate-spin' : ''}`} />
+                                      {testingInboxId === i.id ? 'Testing...' : 'Test SMTP'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSaveSingleInboxSettings(i)}
+                                      disabled={savingInboxSettingsId === i.id || savingAllInboxSettings}
+                                      className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
+                                    >
+                                      <Save className="w-3.5 h-3.5" />
+                                      {savingInboxSettingsId === i.id ? 'Saving...' : 'Save Settings'}
+                                    </button>
+                                    {i.sentToday > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleResetInboxTodayCount(i)}
+                                        className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg hover:bg-slate-100 cursor-pointer"
+                                      >
+                                        Reset Today
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        try {
+                                          await fetch(`/api/accounts/${i.id}`, { method: 'DELETE' });
+                                        } catch {
+                                          // ignore
+                                        }
+                                        setInboxes(inboxes.filter((x) => x.id !== i.id));
+                                        fetchInboxFolders();
+                                        triggerToast(`Removed ${i.email}`, 'info');
+                                      }}
+                                      className="text-rose-500 hover:text-rose-700 p-1.5 cursor-pointer"
+                                      title="Remove inbox"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                           <label className="flex flex-col gap-1">
@@ -5517,8 +6147,12 @@ export default function App() {
                         )}
                       </div>
                     );
-                  })}
-                </div>
+                  })
+                        )}
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
             </div>
           )}

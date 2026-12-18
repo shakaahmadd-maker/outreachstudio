@@ -104,6 +104,7 @@ const memoryWarmupTemplates: any[] = [];
 const memoryWarmupPeers: any[] = [];
 const memoryAliases: any[] = [];
 const memoryUniboxFolders: Array<{ id: number; slug: string; name: string; color: string; created_at: string }> = [];
+const memoryInboxFolders: Array<{ id: number; name: string; color: string; description: string; created_at: string }> = [];
 const memoryCampaigns: any[] = [];
 
 const rawStalwartHost = (process.env.STALWART_HOST || '').trim();
@@ -1841,14 +1842,23 @@ async function initDatabase() {
           color VARCHAR(32) DEFAULT 'blue',
           created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         );
+
+        CREATE TABLE IF NOT EXISTS inbox_folders (
+          id SERIAL PRIMARY KEY,
+          name VARCHAR(120) UNIQUE NOT NULL,
+          color VARCHAR(32) DEFAULT 'blue',
+          description TEXT DEFAULT '',
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        );
       `);
 
       // Seed default sending inboxes (Edward, Sara, Daniel)
       const accountsToSeed = getDefaultEnvAccounts();
 
-      // Ensure security_mode column exists on sending_inboxes
+      // Ensure security_mode and folder_id columns exist on sending_inboxes
       await client.query(`
         ALTER TABLE sending_inboxes ADD COLUMN IF NOT EXISTS security_mode VARCHAR(20);
+        ALTER TABLE sending_inboxes ADD COLUMN IF NOT EXISTS folder_id INTEGER REFERENCES inbox_folders(id) ON DELETE SET NULL;
       `);
 
       for (const acc of accountsToSeed) {
@@ -2620,12 +2630,697 @@ async function syncAllInboxes(force = false) {
       const reason = accErr?.responseText || (accErr?.authenticationFailed ? 'Invalid IMAP credentials' : accErr?.message || 'IMAP connection failed');
       console.log(`[IMAP Sync] Paused background retries for ${email} for 30m (${reason}).`);
     }
+    if (inboxes.length > 10) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
   }
 
   if (syncedAccounts > 0) {
     console.log(`[IMAP Sync] Completed sync for ${syncedAccounts} inbox(es).`);
   }
   return { syncedAccounts, skipped: false };
+}
+
+// =========================================================================
+// STALWART ADMIN API + DOKPLOY .ENV BULK MAILBOX PROVISIONING ENGINE
+// Supports Stalwart v0.15+ JMAP Management API (urn:stalwart:jmap) with
+// automatic fallback to legacy REST (/api/principal), plus PostgreSQL upsert.
+// =========================================================================
+interface BulkMailboxInput {
+  email: string;
+  password?: string;
+  senderName?: string;
+  dailyLimit?: number;
+  host?: string;
+  port?: number;
+  securityMode?: string;
+  imapHost?: string;
+  imapPort?: number;
+}
+
+interface BulkProvisionResultItem {
+  email: string;
+  senderName: string;
+  dailyLimit: number;
+  stalwartStatus: 'created' | 'exists' | 'skipped' | 'error';
+  appStatus: 'created' | 'updated' | 'error';
+  error?: string;
+}
+
+interface BulkProvisionSummary {
+  total: number;
+  createdInStalwart: number;
+  alreadyInStalwart: number;
+  stalwartErrors: number;
+  createdInApp: number;
+  updatedInApp: number;
+  appErrors: number;
+  stalwartMode: 'jmap' | 'rest' | 'skipped' | 'unconfigured';
+  ranAt: string;
+  results: BulkProvisionResultItem[];
+}
+
+let lastEnvBulkSyncSummary: BulkProvisionSummary | null = null;
+
+function getStalwartAdminConfig(): {
+  configured: boolean;
+  adminUrl: string;
+  authHeader: string;
+  authLabel: string;
+  urlValid: boolean;
+  urlError?: string;
+} {
+  const rawUrl = (process.env.STALWART_ADMIN_URL || `https://${STALWART_HOST}`).trim().replace(/\/+$/, '');
+  const adminUser = (process.env.STALWART_ADMIN_USER || 'admin').trim();
+  const adminPass = (process.env.STALWART_ADMIN_PASS || '').trim();
+  const adminToken = (process.env.STALWART_ADMIN_TOKEN || '').trim();
+
+  let urlValid = false;
+  let urlError: string | undefined;
+  try {
+    const parsed = new URL(rawUrl);
+    const hostLower = parsed.hostname.toLowerCase();
+    const isBlockedMetadata =
+      hostLower === '169.254.169.254' ||
+      hostLower === 'metadata.google.internal' ||
+      hostLower.startsWith('169.254.');
+    if (!['https:', 'http:'].includes(parsed.protocol)) {
+      urlError = 'STALWART_ADMIN_URL must start with https:// or http://';
+    } else if (isBlockedMetadata) {
+      urlError = 'STALWART_ADMIN_URL points to a disallowed metadata address';
+    } else {
+      urlValid = true;
+    }
+  } catch {
+    urlError = 'STALWART_ADMIN_URL is not a valid URL';
+  }
+
+  let authHeader = '';
+  let authLabel = 'Not configured';
+  if (adminToken) {
+    authHeader = `Bearer ${adminToken}`;
+    authLabel = 'Bearer Token';
+  } else if (adminUser && adminPass) {
+    authHeader = `Basic ${Buffer.from(`${adminUser}:${adminPass}`).toString('base64')}`;
+    authLabel = adminUser;
+  }
+
+  return {
+    configured: Boolean(authHeader && urlValid),
+    adminUrl: rawUrl,
+    authHeader,
+    authLabel,
+    urlValid,
+    urlError
+  };
+}
+
+function formatDefaultSenderName(email: string): string {
+  const local = String(email || '').split('@')[0] || 'Outreach';
+  return local
+    .split(/[._-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(' ') || 'Outreach Studio';
+}
+
+function parseBulkMailboxesEnv(): BulkMailboxInput[] {
+  const raw = (process.env.BULK_MAILBOXES || '').trim();
+  if (!raw) return [];
+
+  const defaultPass = (process.env.BULK_MAILBOX_DEFAULT_PASS || '').trim();
+  const defaultLimit = parsePositiveInt(process.env.BULK_MAILBOX_DAILY_LIMIT) ?? 30;
+  const parsed: BulkMailboxInput[] = [];
+
+  // Support JSON array format: [{"email":"a@b.com","password":"...","senderName":"A","dailyLimit":30}]
+  if (raw.startsWith('[')) {
+    try {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          const email = String(item?.email || '').trim().toLowerCase();
+          if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) continue;
+          parsed.push({
+            email,
+            password: String(item?.password || defaultPass || '').trim(),
+            senderName: String(item?.senderName || item?.name || '').trim() || formatDefaultSenderName(email),
+            dailyLimit: parsePositiveInt(item?.dailyLimit) ?? defaultLimit
+          });
+        }
+        return parsed;
+      }
+    } catch {
+      // fall through to line/delimited parser
+    }
+  }
+
+  // Support newline, comma, or semicolon separated entries:
+  //   email
+  //   email:password
+  //   email:password:Sender Name
+  //   email|password|Sender Name|dailyLimit
+  const tokens = raw
+    .split(/[\r\n,;]+/)
+    .map((t) => t.trim())
+    .filter((t) => t && !t.startsWith('#'));
+
+  for (const token of tokens) {
+    let email = '';
+    let password = defaultPass;
+    let senderName = '';
+    let dailyLimit = defaultLimit;
+
+    if (token.includes('|')) {
+      const parts = token.split('|').map((p) => p.trim());
+      email = (parts[0] || '').toLowerCase();
+      if (parts[1]) password = parts[1];
+      if (parts[2]) senderName = parts[2];
+      if (parts[3]) dailyLimit = parsePositiveInt(parts[3]) ?? defaultLimit;
+    } else if (token.includes(':')) {
+      const parts = token.split(':').map((p) => p.trim());
+      email = (parts[0] || '').toLowerCase();
+      if (parts[1]) password = parts[1];
+      if (parts[2]) senderName = parts[2];
+      if (parts[3]) dailyLimit = parsePositiveInt(parts[3]) ?? defaultLimit;
+    } else {
+      email = token.toLowerCase();
+    }
+
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) continue;
+    parsed.push({
+      email,
+      password,
+      senderName: senderName || formatDefaultSenderName(email),
+      dailyLimit
+    });
+  }
+
+  return parsed;
+}
+
+async function stalwartFetchJson(url: string, init: RequestInit, timeoutMs = 15000): Promise<{ ok: boolean; status: number; data: any; rawText: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    const rawText = await res.text();
+    let data: any = null;
+    try {
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      data = null;
+    }
+    return { ok: res.ok, status: res.status, data, rawText };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function discoverStalwartAdminApi(): Promise<{
+  mode: 'jmap' | 'rest';
+  apiUrl: string;
+  accountId?: string;
+  domains: Array<{ id: string; name: string }>;
+  existingEmails: Set<string>;
+}> {
+  const cfg = getStalwartAdminConfig();
+  if (!cfg.configured) {
+    throw new Error(cfg.urlError || 'Stalwart Admin credentials are not configured in .env (set STALWART_ADMIN_USER + STALWART_ADMIN_PASS or STALWART_ADMIN_TOKEN).');
+  }
+
+  const headers: Record<string, string> = {
+    Authorization: cfg.authHeader,
+    Accept: 'application/json'
+  };
+
+  // 1. Try Stalwart v0.15+ JMAP Management API via /.well-known/jmap
+  try {
+    const wellKnown = await stalwartFetchJson(`${cfg.adminUrl}/.well-known/jmap`, { method: 'GET', headers }, 12000);
+    if (wellKnown.status === 401 || wellKnown.status === 403) {
+      throw new Error(`Stalwart rejected admin credentials (HTTP ${wellKnown.status}). Check STALWART_ADMIN_USER and STALWART_ADMIN_PASS.`);
+    }
+    if (wellKnown.ok && wellKnown.data && wellKnown.data.capabilities && wellKnown.data.capabilities['urn:stalwart:jmap']) {
+      let apiUrl = String(wellKnown.data.apiUrl || `${cfg.adminUrl}/jmap/`);
+      if (apiUrl.startsWith('/')) apiUrl = `${cfg.adminUrl}${apiUrl}`;
+      const primaryAccountId =
+        wellKnown.data.primaryAccounts?.['urn:stalwart:jmap'] ||
+        Object.keys(wellKnown.data.accounts || {}).find((id) => wellKnown.data.accounts[id]?.accountCapabilities?.['urn:stalwart:jmap']) ||
+        Object.keys(wellKnown.data.accounts || {})[0] ||
+        'a';
+
+      const queryRes = await stalwartFetchJson(
+        apiUrl,
+        {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'],
+            methodCalls: [
+              ['x:Domain/get', { accountId: primaryAccountId, ids: null }, 'd0'],
+              ['x:Account/get', { accountId: primaryAccountId, ids: null }, 'a0']
+            ]
+          })
+        },
+        15000
+      );
+
+      if (queryRes.ok && Array.isArray(queryRes.data?.methodResponses)) {
+        const domainResp = queryRes.data.methodResponses.find((r: any) => r[0] === 'x:Domain/get')?.[1];
+        const acctResp = queryRes.data.methodResponses.find((r: any) => r[0] === 'x:Account/get')?.[1];
+
+        const domains: Array<{ id: string; name: string }> = Array.isArray(domainResp?.list)
+          ? domainResp.list
+              .map((d: any) => ({ id: String(d.id || ''), name: String(d.name || '').toLowerCase() }))
+              .filter((d: any) => d.id && d.name)
+          : [];
+        const domainById = new Map<string, string>(domains.map((d) => [d.id, d.name]));
+
+        const existingEmails = new Set<string>();
+        if (Array.isArray(acctResp?.list)) {
+          for (const a of acctResp.list) {
+            if (a.emailAddress) existingEmails.add(String(a.emailAddress).toLowerCase());
+            if (a.name && a.domainId && domainById.has(String(a.domainId))) {
+              existingEmails.add(`${String(a.name).toLowerCase()}@${domainById.get(String(a.domainId))}`);
+            }
+            if (Array.isArray(a.emails)) {
+              for (const em of a.emails) existingEmails.add(String(em).toLowerCase());
+            }
+          }
+        }
+
+        return { mode: 'jmap', apiUrl, accountId: primaryAccountId, domains, existingEmails };
+      }
+    }
+  } catch (err: any) {
+    if (/rejected admin credentials/i.test(String(err?.message || ''))) {
+      throw err;
+    }
+    // Fall through to legacy REST check
+  }
+
+  // 2. Fallback: Legacy Stalwart REST Admin API (/api/principal)
+  const restUrl = `${cfg.adminUrl}/api/principal`;
+  const domRes = await stalwartFetchJson(`${restUrl}?type=domain&limit=500`, { method: 'GET', headers }, 12000);
+  if (domRes.status === 401 || domRes.status === 403) {
+    throw new Error(`Stalwart rejected admin credentials (HTTP ${domRes.status}). Check STALWART_ADMIN_USER and STALWART_ADMIN_PASS.`);
+  }
+  if (!domRes.ok) {
+    throw new Error(`Could not connect to Stalwart Admin API at ${cfg.adminUrl} (HTTP ${domRes.status}: ${domRes.rawText.slice(0, 140)}).`);
+  }
+
+  const domItems = Array.isArray(domRes.data?.data?.items) ? domRes.data.data.items : Array.isArray(domRes.data?.items) ? domRes.data.items : [];
+  const domains = domItems
+    .map((d: any) => ({ id: String(d.name || d.id || '').toLowerCase(), name: String(d.name || '').toLowerCase() }))
+    .filter((d: any) => d.name);
+
+  const indRes = await stalwartFetchJson(`${restUrl}?type=individual&limit=1000`, { method: 'GET', headers }, 12000);
+  const indItems = Array.isArray(indRes.data?.data?.items) ? indRes.data.data.items : Array.isArray(indRes.data?.items) ? indRes.data.items : [];
+  const existingEmails = new Set<string>();
+  for (const ind of indItems) {
+    if (ind.name && String(ind.name).includes('@')) existingEmails.add(String(ind.name).toLowerCase());
+    if (Array.isArray(ind.emails)) {
+      for (const em of ind.emails) existingEmails.add(String(em).toLowerCase());
+    }
+  }
+
+  return { mode: 'rest', apiUrl: restUrl, domains, existingEmails };
+}
+
+async function provisionMailboxesInStalwartAndApp(
+  rawEntries: BulkMailboxInput[],
+  options: {
+    defaultPassword?: string;
+    defaultDailyLimit?: number;
+    createInStalwart?: boolean;
+    autoCreateDomains?: boolean;
+    smtpHost?: string;
+    smtpPort?: number;
+    securityMode?: string;
+    imapHost?: string;
+    imapPort?: number;
+    folderId?: number | null;
+  } = {}
+): Promise<BulkProvisionSummary> {
+  const defaultPass = (options.defaultPassword || process.env.BULK_MAILBOX_DEFAULT_PASS || '').trim();
+  const defaultLimit = parsePositiveInt(options.defaultDailyLimit) ?? (parsePositiveInt(process.env.BULK_MAILBOX_DAILY_LIMIT) ?? 30);
+  const sHost = (options.smtpHost || STALWART_HOST).trim();
+  const sPort = Number(options.smtpPort) || STALWART_SMTP_PORT;
+  const sMode = options.securityMode
+    ? (String(options.securityMode).toUpperCase() === 'SSL/TLS' ? 'SSL/TLS' : 'STARTTLS')
+    : (sPort === 465 ? 'SSL/TLS' : 'STARTTLS');
+  const iHost = (options.imapHost || sHost).trim();
+  const iPort = Number(options.imapPort) || STALWART_IMAP_PORT;
+  const targetFolderId = options.folderId !== undefined && options.folderId !== null && Number.isFinite(Number(options.folderId)) && Number(options.folderId) > 0
+    ? Number(options.folderId)
+    : null;
+
+  // Deduplicate & normalize up to 500 entries per call
+  const deduped = new Map<string, Required<Pick<BulkMailboxInput, 'email' | 'password' | 'senderName' | 'dailyLimit'>> & Partial<BulkMailboxInput>>();
+  for (const item of (rawEntries || []).slice(0, 500)) {
+    const email = String(item?.email || '').trim().toLowerCase();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) continue;
+    const password = String(item?.password || defaultPass || '').trim();
+    const senderName = String(item?.senderName || '').trim() || formatDefaultSenderName(email);
+    const dailyLimit = parsePositiveInt(item?.dailyLimit) ?? defaultLimit;
+    deduped.set(email, {
+      email,
+      password,
+      senderName,
+      dailyLimit,
+      host: item?.host ? String(item.host).trim() : sHost,
+      port: Number(item?.port) || sPort,
+      securityMode: item?.securityMode || sMode,
+      imapHost: item?.imapHost ? String(item.imapHost).trim() : iHost,
+      imapPort: Number(item?.imapPort) || iPort
+    });
+  }
+
+  const entries = Array.from(deduped.values());
+  const resultsMap = new Map<string, BulkProvisionResultItem>();
+  for (const e of entries) {
+    resultsMap.set(e.email, {
+      email: e.email,
+      senderName: e.senderName,
+      dailyLimit: e.dailyLimit,
+      stalwartStatus: 'skipped',
+      appStatus: 'error'
+    });
+  }
+
+  const cfg = getStalwartAdminConfig();
+  let stalwartMode: BulkProvisionSummary['stalwartMode'] = options.createInStalwart === false ? 'skipped' : 'unconfigured';
+
+  // Step 1: Provision in Stalwart Mail Server (if enabled and configured)
+  if (options.createInStalwart !== false && cfg.configured && entries.length > 0) {
+    try {
+      const api = await discoverStalwartAdminApi();
+      stalwartMode = api.mode;
+      const headers: Record<string, string> = {
+        Authorization: cfg.authHeader,
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      };
+
+      const domainIdByName = new Map<string, string>(api.domains.map((d) => [d.name.toLowerCase(), d.id]));
+      const neededDomains = Array.from(new Set(entries.map((e) => e.email.split('@')[1].toLowerCase())));
+      const missingDomains = neededDomains.filter((d) => !domainIdByName.has(d));
+
+      // Auto-create missing domains in Stalwart if requested
+      if (missingDomains.length > 0 && options.autoCreateDomains !== false) {
+        if (api.mode === 'jmap' && api.accountId) {
+          const createObj: Record<string, any> = {};
+          missingDomains.forEach((dom, idx) => {
+            createObj[`dom${idx}`] = { name: dom };
+          });
+          const domCreateRes = await stalwartFetchJson(
+            api.apiUrl,
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'],
+                methodCalls: [['x:Domain/set', { accountId: api.accountId, create: createObj }, 'dc0']]
+              })
+            },
+            15000
+          );
+          const createdDomains = domCreateRes.data?.methodResponses?.find((r: any) => r[0] === 'x:Domain/set')?.[1]?.created || {};
+          missingDomains.forEach((dom, idx) => {
+            const created = createdDomains[`dom${idx}`];
+            if (created?.id) domainIdByName.set(dom, String(created.id));
+          });
+        } else {
+          for (const dom of missingDomains) {
+            const domRes = await stalwartFetchJson(
+              api.apiUrl,
+              {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ type: 'domain', name: dom })
+              },
+              12000
+            );
+            if (domRes.ok || domRes.status === 409) {
+              domainIdByName.set(dom, dom);
+            }
+          }
+        }
+      }
+
+      // Create missing user accounts in Stalwart
+      const toCreate = entries.filter((e) => {
+        const resItem = resultsMap.get(e.email)!;
+        if (api.existingEmails.has(e.email)) {
+          resItem.stalwartStatus = 'exists';
+          return false;
+        }
+        if (!e.password) {
+          resItem.stalwartStatus = 'error';
+          resItem.error = 'Missing password (provide per-row password or Default Password).';
+          return false;
+        }
+        return true;
+      });
+
+      if (api.mode === 'jmap' && api.accountId) {
+        const chunkSize = 10;
+        for (let i = 0; i < toCreate.length; i += chunkSize) {
+          const chunk = toCreate.slice(i, i + chunkSize);
+          const createMap: Record<string, any> = {};
+          const keyToEmail = new Map<string, string>();
+
+          chunk.forEach((entry, idx) => {
+            const [localPart, domainName] = entry.email.split('@');
+            const domainId = domainIdByName.get(domainName.toLowerCase());
+            const resItem = resultsMap.get(entry.email)!;
+            if (!domainId) {
+              resItem.stalwartStatus = 'error';
+              resItem.error = `Domain "${domainName}" does not exist in Stalwart (enable Auto-create domains or add it in Stalwart first).`;
+              return;
+            }
+            const key = `u${idx}`;
+            keyToEmail.set(key, entry.email);
+            createMap[key] = {
+              '@type': 'User',
+              name: localPart,
+              domainId,
+              description: entry.senderName,
+              credentials: {
+                '0': {
+                  '@type': 'Password',
+                  secret: entry.password
+                }
+              }
+            };
+          });
+
+          if (Object.keys(createMap).length === 0) continue;
+
+          const createRes = await stalwartFetchJson(
+            api.apiUrl,
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'],
+                methodCalls: [['x:Account/set', { accountId: api.accountId, create: createMap }, 'ac0']]
+              })
+            },
+            20000
+          );
+
+          const setResp = createRes.data?.methodResponses?.find((r: any) => r[0] === 'x:Account/set')?.[1];
+          const created = setResp?.created || {};
+          const notCreated = setResp?.notCreated || {};
+
+          for (const [key, email] of keyToEmail.entries()) {
+            const resItem = resultsMap.get(email)!;
+            if (created[key]) {
+              resItem.stalwartStatus = 'created';
+            } else if (notCreated[key]) {
+              const desc = String(notCreated[key]?.description || notCreated[key]?.type || 'Stalwart rejected creation');
+              if (/already exists|duplicate|conflict/i.test(desc)) {
+                resItem.stalwartStatus = 'exists';
+              } else {
+                resItem.stalwartStatus = 'error';
+                resItem.error = `Stalwart: ${desc}`;
+              }
+            } else if (!createRes.ok) {
+              resItem.stalwartStatus = 'error';
+              resItem.error = `Stalwart HTTP ${createRes.status}: ${createRes.rawText.slice(0, 140)}`;
+            } else {
+              resItem.stalwartStatus = 'error';
+              resItem.error = 'Unexpected Stalwart JMAP response.';
+            }
+          }
+
+          if (i + chunkSize < toCreate.length) {
+            await new Promise((r) => setTimeout(r, 150));
+          }
+        }
+      } else {
+        // Legacy Stalwart REST API (/api/principal)
+        for (const entry of toCreate) {
+          const resItem = resultsMap.get(entry.email)!;
+          const createRes = await stalwartFetchJson(
+            api.apiUrl,
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                type: 'individual',
+                name: entry.email,
+                description: entry.senderName,
+                secrets: [entry.password],
+                emails: [entry.email]
+              })
+            },
+            12000
+          );
+          if (createRes.ok) {
+            resItem.stalwartStatus = 'created';
+          } else if (createRes.status === 409 || /already exists/i.test(createRes.rawText)) {
+            resItem.stalwartStatus = 'exists';
+          } else {
+            resItem.stalwartStatus = 'error';
+            resItem.error = `Stalwart HTTP ${createRes.status}: ${createRes.rawText.slice(0, 140)}`;
+          }
+        }
+      }
+    } catch (stalwartErr: any) {
+      const msg = stalwartErr?.message || 'Stalwart Admin API connection failed';
+      for (const e of entries) {
+        const resItem = resultsMap.get(e.email)!;
+        resItem.stalwartStatus = 'error';
+        resItem.error = msg;
+      }
+    }
+  }
+
+  // Step 2: Upsert into Outreach Studio PostgreSQL sending_inboxes (or memoryInboxes in dev)
+  const todayUtc = getUtcDateKey();
+  for (const entry of entries) {
+    const resItem = resultsMap.get(entry.email)!;
+    if (!entry.password) {
+      resItem.appStatus = 'error';
+      if (!resItem.error) resItem.error = 'Missing password (cannot save sending inbox without a password).';
+      continue;
+    }
+
+    const encPass = encrypt(entry.password);
+    const eHost = entry.host || sHost;
+    const ePort = Number(entry.port) || sPort;
+    const eMode = entry.securityMode || sMode;
+    const eImapHost = entry.imapHost || iHost;
+    const eImapPort = Number(entry.imapPort) || iPort;
+
+    try {
+      if (dbConnected) {
+        const { rows: existing } = await pool.query('SELECT id FROM sending_inboxes WHERE LOWER(email) = LOWER($1)', [entry.email]);
+        if (existing.length > 0) {
+          await pool.query(
+            `UPDATE sending_inboxes
+             SET sender_name = $1,
+                 host = $2,
+                 port = $3,
+                 security_mode = $4,
+                 user_name = $5,
+                 pass_encrypted = $6,
+                 imap_host = $7,
+                 imap_port = $8,
+                 daily_limit = $9,
+                 folder_id = COALESCE($10, folder_id)
+             WHERE id = $11`,
+            [entry.senderName, eHost, ePort, eMode, entry.email, encPass, eImapHost, eImapPort, entry.dailyLimit, targetFolderId, existing[0].id]
+          );
+          resItem.appStatus = 'updated';
+        } else {
+          await pool.query(
+            `INSERT INTO sending_inboxes (sender_name, email, host, port, security_mode, user_name, pass_encrypted, imap_host, imap_port, daily_limit, sent_today, last_reset_date, warmup_active, folder_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11, TRUE, $12)`,
+            [entry.senderName, entry.email, eHost, ePort, eMode, entry.email, encPass, eImapHost, eImapPort, entry.dailyLimit, todayUtc, targetFolderId]
+          );
+          resItem.appStatus = 'created';
+        }
+      } else {
+        const existingIdx = memoryInboxes.findIndex((i) => String(i.email || '').toLowerCase() === entry.email);
+        if (existingIdx >= 0) {
+          memoryInboxes[existingIdx] = {
+            ...memoryInboxes[existingIdx],
+            sender_name: entry.senderName,
+            host: eHost,
+            port: ePort,
+            security_mode: eMode,
+            user_name: entry.email,
+            user: entry.email,
+            pass_encrypted: encPass,
+            imap_host: eImapHost,
+            imap_port: eImapPort,
+            daily_limit: entry.dailyLimit,
+            folder_id: targetFolderId ?? memoryInboxes[existingIdx].folder_id ?? null
+          };
+          resItem.appStatus = 'updated';
+        } else {
+          memoryInboxes.push({
+            id: memoryInboxes.length ? Math.max(...memoryInboxes.map((x) => Number(x.id) || 0)) + 1 : 1,
+            sender_name: entry.senderName,
+            email: entry.email,
+            host: eHost,
+            port: ePort,
+            security_mode: eMode,
+            user_name: entry.email,
+            user: entry.email,
+            pass_encrypted: encPass,
+            imap_host: eImapHost,
+            imap_port: eImapPort,
+            daily_limit: entry.dailyLimit,
+            sent_today: 0,
+            last_reset_date: todayUtc,
+            warmup_active: true,
+            folder_id: targetFolderId
+          });
+          resItem.appStatus = 'created';
+        }
+      }
+    } catch (dbErr: any) {
+      resItem.appStatus = 'error';
+      resItem.error = dbErr?.message || 'Failed to save inbox to database';
+    }
+  }
+
+  clearCampaignPauseCaches();
+
+  const results = Array.from(resultsMap.values());
+  return {
+    total: results.length,
+    createdInStalwart: results.filter((r) => r.stalwartStatus === 'created').length,
+    alreadyInStalwart: results.filter((r) => r.stalwartStatus === 'exists').length,
+    stalwartErrors: results.filter((r) => r.stalwartStatus === 'error').length,
+    createdInApp: results.filter((r) => r.appStatus === 'created').length,
+    updatedInApp: results.filter((r) => r.appStatus === 'updated').length,
+    appErrors: results.filter((r) => r.appStatus === 'error').length,
+    stalwartMode,
+    ranAt: new Date().toISOString(),
+    results
+  };
+}
+
+async function syncBulkMailboxesFromEnv(): Promise<BulkProvisionSummary> {
+  const envEntries = parseBulkMailboxesEnv();
+  const cfg = getStalwartAdminConfig();
+  const summary = await provisionMailboxesInStalwartAndApp(envEntries, {
+    defaultPassword: process.env.BULK_MAILBOX_DEFAULT_PASS,
+    defaultDailyLimit: parsePositiveInt(process.env.BULK_MAILBOX_DAILY_LIMIT) ?? 30,
+    createInStalwart: cfg.configured,
+    autoCreateDomains: true
+  });
+  lastEnvBulkSyncSummary = summary;
+  if (summary.total > 0) {
+    console.log(
+      `[Bulk Env Provision] Processed ${summary.total} mailbox(es) from BULK_MAILBOXES -> Stalwart (${summary.stalwartMode}): +${summary.createdInStalwart} created, ${summary.alreadyInStalwart} existing, ${summary.stalwartErrors} errors | App DB: +${summary.createdInApp} created, ${summary.updatedInApp} updated.`
+    );
+  }
+  return summary;
 }
 
 // Background Sync Interval with Overlap Lock
@@ -3728,32 +4423,43 @@ async function startServer() {
     await resetStaleInboxDailyCounters(todayUtc);
 
     if (!dbConnected) {
-      const safeAccounts = memoryInboxes.map(({ pass_encrypted, ...rest }) => ({
-        ...rest,
-        security_mode: rest.security_mode || (Number(rest.port) === 465 ? 'SSL/TLS' : 'STARTTLS'),
-        has_password: Boolean(pass_encrypted && String(pass_encrypted).length > 0)
-      }));
+      const folderById = new Map(memoryInboxFolders.map((f) => [f.id, f]));
+      const safeAccounts = memoryInboxes.map(({ pass_encrypted, ...rest }) => {
+        const f = rest.folder_id ? folderById.get(Number(rest.folder_id)) : null;
+        return {
+          ...rest,
+          security_mode: rest.security_mode || (Number(rest.port) === 465 ? 'SSL/TLS' : 'STARTTLS'),
+          has_password: Boolean(pass_encrypted && String(pass_encrypted).length > 0),
+          folder_id: f ? f.id : null,
+          folder_name: f ? f.name : null,
+          folder_color: f ? f.color : null
+        };
+      });
       return res.json({ accounts: safeAccounts, todayDateUtc: todayUtc });
     }
     try {
       const { rows } = await pool.query(`
         SELECT
-          id,
-          sender_name,
-          email,
-          host,
-          port,
-          COALESCE(security_mode, CASE WHEN port = 465 THEN 'SSL/TLS' ELSE 'STARTTLS' END) AS security_mode,
-          user_name AS "user",
-          imap_host,
-          imap_port,
-          daily_limit,
-          sent_today,
-          last_reset_date,
-          warmup_active,
-          (pass_encrypted IS NOT NULL AND LENGTH(pass_encrypted) > 0) AS has_password
-        FROM sending_inboxes
-        ORDER BY id ASC
+          s.id,
+          s.sender_name,
+          s.email,
+          s.host,
+          s.port,
+          COALESCE(s.security_mode, CASE WHEN s.port = 465 THEN 'SSL/TLS' ELSE 'STARTTLS' END) AS security_mode,
+          s.user_name AS "user",
+          s.imap_host,
+          s.imap_port,
+          s.daily_limit,
+          s.sent_today,
+          s.last_reset_date,
+          s.warmup_active,
+          s.folder_id,
+          f.name AS folder_name,
+          f.color AS folder_color,
+          (s.pass_encrypted IS NOT NULL AND LENGTH(s.pass_encrypted) > 0) AS has_password
+        FROM sending_inboxes s
+        LEFT JOIN inbox_folders f ON f.id = s.folder_id
+        ORDER BY s.id ASC
       `);
       res.json({ accounts: rows, todayDateUtc: todayUtc });
     } catch (err: any) {
@@ -4142,6 +4848,304 @@ async function startServer() {
       res.json({ success: true, dailyLimit: nextLimit, updatedCount: result.rowCount || 0 });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // Stalwart Admin Status, Connection Test, .env Sync, and Bulk Mailbox Provisioning
+  app.get('/api/stalwart/status', requireApiKey, async (_req, res) => {
+    try {
+      const cfg = getStalwartAdminConfig();
+      const envEntries = parseBulkMailboxesEnv();
+      res.json({
+        success: true,
+        configured: cfg.configured,
+        adminUrl: cfg.adminUrl,
+        authLabel: cfg.authLabel,
+        urlError: cfg.urlError || null,
+        envMailboxCount: envEntries.length,
+        hasDefaultBulkPassword: Boolean((process.env.BULK_MAILBOX_DEFAULT_PASS || '').trim()),
+        defaultDailyLimit: parsePositiveInt(process.env.BULK_MAILBOX_DAILY_LIMIT) ?? 30,
+        lastEnvSyncSummary: lastEnvBulkSyncSummary
+          ? {
+              total: lastEnvBulkSyncSummary.total,
+              createdInStalwart: lastEnvBulkSyncSummary.createdInStalwart,
+              alreadyInStalwart: lastEnvBulkSyncSummary.alreadyInStalwart,
+              stalwartErrors: lastEnvBulkSyncSummary.stalwartErrors,
+              createdInApp: lastEnvBulkSyncSummary.createdInApp,
+              updatedInApp: lastEnvBulkSyncSummary.updatedInApp,
+              stalwartMode: lastEnvBulkSyncSummary.stalwartMode,
+              ranAt: lastEnvBulkSyncSummary.ranAt
+            }
+          : null
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/stalwart/test', requireApiKey, async (_req, res) => {
+    try {
+      const api = await discoverStalwartAdminApi();
+      res.json({
+        success: true,
+        mode: api.mode,
+        apiUrl: api.apiUrl,
+        domainCount: api.domains.length,
+        domains: api.domains.map((d) => d.name),
+        existingAccountCount: api.existingEmails.size,
+        message: `Connected to Stalwart (${api.mode === 'jmap' ? 'JMAP Management API' : 'REST Admin API'}) — ${api.domains.length} domain(s), ${api.existingEmails.size} existing mailbox(es).`
+      });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err.message || 'Could not reach Stalwart Admin API' });
+    }
+  });
+
+  app.post('/api/stalwart/sync-env', requireApiKey, async (_req, res) => {
+    try {
+      const envEntries = parseBulkMailboxesEnv();
+      if (envEntries.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'No mailboxes found in BULK_MAILBOXES environment variable. Add BULK_MAILBOXES in Dokploy .env and redeploy first.'
+        });
+      }
+      const summary = await syncBulkMailboxesFromEnv();
+      res.json({ success: true, ...summary });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Env mailbox sync failed' });
+    }
+  });
+
+  app.post('/api/accounts/bulk-provision', requireApiKey, async (req, res) => {
+    try {
+      const rawList = Array.isArray(req.body?.mailboxes) ? req.body.mailboxes : [];
+      if (rawList.length === 0) {
+        return res.status(400).json({ success: false, error: 'Provide at least one valid mailbox to create.' });
+      }
+      if (rawList.length > 500) {
+        return res.status(400).json({ success: false, error: 'Maximum 500 mailboxes per batch. Split larger lists into chunks of 500.' });
+      }
+      const summary = await provisionMailboxesInStalwartAndApp(rawList, {
+        defaultPassword: typeof req.body?.defaultPassword === 'string' ? req.body.defaultPassword : undefined,
+        defaultDailyLimit: parsePositiveInt(req.body?.defaultDailyLimit) ?? 30,
+        createInStalwart: req.body?.createInStalwart !== false,
+        autoCreateDomains: req.body?.autoCreateDomains !== false,
+        smtpHost: typeof req.body?.smtpHost === 'string' && req.body.smtpHost.trim() ? req.body.smtpHost.trim() : undefined,
+        smtpPort: parsePositiveInt(req.body?.smtpPort) ?? undefined,
+        securityMode: typeof req.body?.securityMode === 'string' ? req.body.securityMode : undefined,
+        imapHost: typeof req.body?.imapHost === 'string' && req.body.imapHost.trim() ? req.body.imapHost.trim() : undefined,
+        imapPort: parsePositiveInt(req.body?.imapPort) ?? undefined,
+        folderId: req.body?.folderId ? Number(req.body.folderId) : null
+      });
+      res.json({ success: true, ...summary });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Bulk mailbox provisioning failed' });
+    }
+  });
+
+  // Sending Inbox Folders (Organize different numbers of mailboxes for different campaigns)
+  app.get('/api/inbox-folders', requireApiKey, async (_req, res) => {
+    try {
+      if (!dbConnected) {
+        const folders = memoryInboxFolders.map((f) => {
+          const members = memoryInboxes.filter((i) => Number(i.folder_id) === f.id);
+          return {
+            ...f,
+            inboxCount: members.length,
+            dailyCapacity: members.reduce((sum, m) => sum + Math.max(0, Number(m.daily_limit) || 0), 0),
+            emails: members.map((m) => m.email)
+          };
+        });
+        const unassignedCount = memoryInboxes.filter((i) => !i.folder_id).length;
+        return res.json({ success: true, folders, unassignedCount, totalCount: memoryInboxes.length });
+      }
+
+      const { rows: folderRows } = await pool.query('SELECT id, name, color, description, created_at FROM inbox_folders ORDER BY id ASC');
+      const { rows: inboxRows } = await pool.query('SELECT id, email, daily_limit, folder_id FROM sending_inboxes ORDER BY id ASC');
+      const folders = folderRows.map((f: any) => {
+        const fid = Number(f.id);
+        const members = inboxRows.filter((i: any) => Number(i.folder_id) === fid);
+        return {
+          id: fid,
+          name: String(f.name),
+          color: String(f.color || 'blue'),
+          description: String(f.description || ''),
+          created_at: f.created_at,
+          inboxCount: members.length,
+          dailyCapacity: members.reduce((sum: number, m: any) => sum + Math.max(0, Number(m.daily_limit) || 0), 0),
+          emails: members.map((m: any) => String(m.email))
+        };
+      });
+      const unassignedCount = inboxRows.filter((i: any) => !i.folder_id).length;
+      res.json({ success: true, folders, unassignedCount, totalCount: inboxRows.length });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message, folders: [] });
+    }
+  });
+
+  app.post('/api/inbox-folders', requireApiKey, async (req, res) => {
+    try {
+      const name = String(req.body?.name || '').trim();
+      const description = String(req.body?.description || '').trim().slice(0, 240);
+      const allowedColors = new Set(['blue', 'emerald', 'amber', 'rose', 'violet', 'slate']);
+      const rawColor = String(req.body?.color || 'blue').trim().toLowerCase();
+      const color = allowedColors.has(rawColor) ? rawColor : 'blue';
+
+      if (!name || name.length > 80) {
+        return res.status(400).json({ success: false, error: 'Folder name must be between 1 and 80 characters.' });
+      }
+
+      if (!dbConnected) {
+        const dup = memoryInboxFolders.find((f) => f.name.toLowerCase() === name.toLowerCase());
+        if (dup) {
+          return res.status(409).json({ success: false, error: `A mailbox folder named "${name}" already exists.` });
+        }
+        const created = {
+          id: memoryInboxFolders.length ? Math.max(...memoryInboxFolders.map((f) => f.id)) + 1 : 1,
+          name,
+          color,
+          description,
+          created_at: new Date().toISOString()
+        };
+        memoryInboxFolders.push(created);
+        return res.json({ success: true, folder: { ...created, inboxCount: 0, dailyCapacity: 0, emails: [] } });
+      }
+
+      const { rows: existing } = await pool.query('SELECT id FROM inbox_folders WHERE LOWER(name) = LOWER($1)', [name]);
+      if (existing.length > 0) {
+        return res.status(409).json({ success: false, error: `A mailbox folder named "${name}" already exists.` });
+      }
+      const { rows } = await pool.query(
+        'INSERT INTO inbox_folders (name, color, description) VALUES ($1, $2, $3) RETURNING id, name, color, description, created_at',
+        [name, color, description]
+      );
+      res.json({ success: true, folder: { ...rows[0], inboxCount: 0, dailyCapacity: 0, emails: [] } });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to create inbox folder' });
+    }
+  });
+
+  app.delete('/api/inbox-folders/:id', requireApiKey, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isFinite(id) || id <= 0) {
+        return res.status(400).json({ success: false, error: 'Invalid folder ID.' });
+      }
+
+      if (!dbConnected) {
+        const idx = memoryInboxFolders.findIndex((f) => f.id === id);
+        if (idx < 0) return res.status(404).json({ success: false, error: 'Folder not found.' });
+        const [removed] = memoryInboxFolders.splice(idx, 1);
+        let unassignedCount = 0;
+        for (const ibx of memoryInboxes) {
+          if (Number(ibx.folder_id) === id) {
+            ibx.folder_id = null;
+            unassignedCount += 1;
+          }
+        }
+        return res.json({
+          success: true,
+          unassignedCount,
+          message: `Deleted folder "${removed.name}" (${unassignedCount} mailbox(es) moved to Unassigned).`
+        });
+      }
+
+      const { rows } = await pool.query('SELECT id, name FROM inbox_folders WHERE id = $1', [id]);
+      if (rows.length === 0) return res.status(404).json({ success: false, error: 'Folder not found.' });
+      const upd = await pool.query('UPDATE sending_inboxes SET folder_id = NULL WHERE folder_id = $1', [id]);
+      await pool.query('DELETE FROM inbox_folders WHERE id = $1', [id]);
+      res.json({
+        success: true,
+        unassignedCount: upd.rowCount || 0,
+        message: `Deleted folder "${rows[0].name}" (${upd.rowCount || 0} mailbox(es) moved to Unassigned).`
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to delete folder' });
+    }
+  });
+
+  app.post('/api/accounts/assign-folder', requireApiKey, async (req, res) => {
+    try {
+      const rawFolderId = req.body?.folderId;
+      const folderId = rawFolderId === null || rawFolderId === '' || rawFolderId === undefined ? null : Number(rawFolderId);
+      if (folderId !== null && (!Number.isFinite(folderId) || folderId <= 0)) {
+        return res.status(400).json({ success: false, error: 'Invalid folderId.' });
+      }
+
+      const emails = Array.isArray(req.body?.emails)
+        ? req.body.emails.map((e: any) => String(e || '').trim().toLowerCase()).filter(Boolean)
+        : [];
+      const autoAssignCount = parsePositiveInt(req.body?.autoAssignUnassignedCount) ?? 0;
+
+      if (emails.length === 0 && autoAssignCount === 0) {
+        return res.status(400).json({ success: false, error: 'Provide emails to assign or autoAssignUnassignedCount.' });
+      }
+      if (autoAssignCount > 0 && folderId === null) {
+        return res.status(400).json({ success: false, error: 'Select a target folder before auto-assigning unassigned mailboxes.' });
+      }
+
+      let targetFolderName = 'Unassigned';
+      if (folderId !== null) {
+        if (!dbConnected) {
+          const f = memoryInboxFolders.find((x) => x.id === folderId);
+          if (!f) return res.status(404).json({ success: false, error: 'Target folder not found.' });
+          targetFolderName = f.name;
+        } else {
+          const { rows } = await pool.query('SELECT name FROM inbox_folders WHERE id = $1', [folderId]);
+          if (rows.length === 0) return res.status(404).json({ success: false, error: 'Target folder not found.' });
+          targetFolderName = String(rows[0].name);
+        }
+      }
+
+      let updatedCount = 0;
+      if (!dbConnected) {
+        if (autoAssignCount > 0) {
+          const unassigned = memoryInboxes.filter((i) => !i.folder_id).slice(0, autoAssignCount);
+          for (const ibx of unassigned) {
+            ibx.folder_id = folderId;
+            updatedCount += 1;
+          }
+        } else {
+          const emailSet = new Set(emails);
+          for (const ibx of memoryInboxes) {
+            if (emailSet.has(String(ibx.email || '').toLowerCase())) {
+              ibx.folder_id = folderId;
+              updatedCount += 1;
+            }
+          }
+        }
+      } else {
+        if (autoAssignCount > 0) {
+          const { rows: picked } = await pool.query(
+            'SELECT id FROM sending_inboxes WHERE folder_id IS NULL ORDER BY id ASC LIMIT $1',
+            [Math.min(500, autoAssignCount)]
+          );
+          if (picked.length > 0) {
+            const ids = picked.map((r: any) => Number(r.id));
+            const upd = await pool.query('UPDATE sending_inboxes SET folder_id = $1 WHERE id = ANY($2::int[])', [folderId, ids]);
+            updatedCount = upd.rowCount || 0;
+          }
+        } else {
+          const upd = await pool.query(
+            'UPDATE sending_inboxes SET folder_id = $1 WHERE LOWER(email) = ANY($2::text[])',
+            [folderId, emails]
+          );
+          updatedCount = upd.rowCount || 0;
+        }
+      }
+
+      res.json({
+        success: true,
+        updatedCount,
+        folderId,
+        targetFolderName,
+        message:
+          folderId === null
+            ? `Moved ${updatedCount} mailbox(es) to Unassigned.`
+            : `Assigned ${updatedCount} mailbox(es) to "${targetFolderName}".`
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to assign mailboxes to folder' });
     }
   });
 
@@ -7006,6 +8010,15 @@ async function startServer() {
     console.log(`[Startup] SMTP Transport Configured -> Host: ${STALWART_HOST}, Port: ${STALWART_SMTP_PORT}, Secure: ${SMTP_SECURE}`);
     console.log(`University-Tutors Studio running on http://0.0.0.0:${PORT}`);
   });
+
+  // Auto-provision any mailboxes defined in Dokploy .env (BULK_MAILBOXES) non-blockingly on startup
+  setTimeout(() => {
+    if ((process.env.BULK_MAILBOXES || '').trim()) {
+      syncBulkMailboxesFromEnv().catch((err) => {
+        console.warn('[Bulk Env Provision Startup Warning]:', err?.message || err);
+      });
+    }
+  }, 2500);
 
   // Start background IMAP sync worker (every 30s)
   startBackgroundSyncWorker();
