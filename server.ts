@@ -2690,10 +2690,13 @@ function getStalwartAdminConfig(): {
   urlValid: boolean;
   urlError?: string;
 } {
-  const rawUrl = (process.env.STALWART_ADMIN_URL || `https://${STALWART_HOST}`).trim().replace(/\/+$/, '');
+  const rawUrl = (process.env.STALWART_ADMIN_URL || `https://${STALWART_HOST}`)
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/(admin|jmap|api)$/i, '');
   const adminUser = (process.env.STALWART_ADMIN_USER || 'admin').trim();
   const adminPass = (process.env.STALWART_ADMIN_PASS || '').trim();
-  const adminToken = (process.env.STALWART_ADMIN_TOKEN || '').trim();
+  const adminToken = (process.env.STALWART_ADMIN_TOKEN || '').trim().replace(/^Bearer\s+/i, '');
 
   let urlValid = false;
   let urlError: string | undefined;
@@ -2719,7 +2722,7 @@ function getStalwartAdminConfig(): {
   let authLabel = 'Not configured';
   if (adminToken) {
     authHeader = `Bearer ${adminToken}`;
-    authLabel = 'Bearer Token';
+    authLabel = 'API Token';
   } else if (adminUser && adminPass) {
     authHeader = `Basic ${Buffer.from(`${adminUser}:${adminPass}`).toString('base64')}`;
     authLabel = adminUser;
@@ -2839,13 +2842,12 @@ async function stalwartFetchJson(url: string, init: RequestInit, timeoutMs = 150
 async function discoverStalwartAdminApi(): Promise<{
   mode: 'jmap' | 'rest';
   apiUrl: string;
-  accountId?: string;
   domains: Array<{ id: string; name: string }>;
   existingEmails: Set<string>;
 }> {
   const cfg = getStalwartAdminConfig();
   if (!cfg.configured) {
-    throw new Error(cfg.urlError || 'Stalwart Admin credentials are not configured in .env (set STALWART_ADMIN_USER + STALWART_ADMIN_PASS or STALWART_ADMIN_TOKEN).');
+    throw new Error(cfg.urlError || 'Stalwart Admin credentials are not configured in .env (set STALWART_ADMIN_TOKEN or STALWART_ADMIN_USER + STALWART_ADMIN_PASS).');
   }
 
   const headers: Record<string, string> = {
@@ -2853,79 +2855,84 @@ async function discoverStalwartAdminApi(): Promise<{
     Accept: 'application/json'
   };
 
-  // 1. Try Stalwart v0.15+ JMAP Management API via /.well-known/jmap
-  try {
-    const wellKnown = await stalwartFetchJson(`${cfg.adminUrl}/.well-known/jmap`, { method: 'GET', headers }, 12000);
-    if (wellKnown.status === 401 || wellKnown.status === 403) {
-      throw new Error(`Stalwart rejected admin credentials (HTTP ${wellKnown.status}). Check STALWART_ADMIN_USER and STALWART_ADMIN_PASS.`);
-    }
-    if (wellKnown.ok && wellKnown.data && wellKnown.data.capabilities && wellKnown.data.capabilities['urn:stalwart:jmap']) {
-      let apiUrl = String(wellKnown.data.apiUrl || `${cfg.adminUrl}/jmap/`);
-      if (apiUrl.startsWith('/')) apiUrl = `${cfg.adminUrl}${apiUrl}`;
-      const primaryAccountId =
-        wellKnown.data.primaryAccounts?.['urn:stalwart:jmap'] ||
-        Object.keys(wellKnown.data.accounts || {}).find((id) => wellKnown.data.accounts[id]?.accountCapabilities?.['urn:stalwart:jmap']) ||
-        Object.keys(wellKnown.data.accounts || {})[0] ||
-        'a';
+  // 1. Primary: Stalwart v0.15 / v1.0+ JMAP Management API directly at POST /jmap/
+  // (Stalwart v1.0 /jmap/session does not list urn:stalwart:jmap in public capabilities,
+  //  and /.well-known/jmap redirects 307 -> /jmap/session which can strip Authorization headers.)
+  const jmapUrl = `${cfg.adminUrl}/jmap/`;
+  const queryRes = await stalwartFetchJson(
+    jmapUrl,
+    {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'],
+        methodCalls: [
+          ['x:Domain/get', { ids: null }, 'd0'],
+          ['x:Account/get', { ids: null }, 'a0']
+        ]
+      })
+    },
+    15000
+  );
 
-      const queryRes = await stalwartFetchJson(
-        apiUrl,
-        {
-          method: 'POST',
-          headers: { ...headers, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'],
-            methodCalls: [
-              ['x:Domain/get', { accountId: primaryAccountId, ids: null }, 'd0'],
-              ['x:Account/get', { accountId: primaryAccountId, ids: null }, 'a0']
-            ]
-          })
-        },
-        15000
-      );
-
-      if (queryRes.ok && Array.isArray(queryRes.data?.methodResponses)) {
-        const domainResp = queryRes.data.methodResponses.find((r: any) => r[0] === 'x:Domain/get')?.[1];
-        const acctResp = queryRes.data.methodResponses.find((r: any) => r[0] === 'x:Account/get')?.[1];
-
-        const domains: Array<{ id: string; name: string }> = Array.isArray(domainResp?.list)
-          ? domainResp.list
-              .map((d: any) => ({ id: String(d.id || ''), name: String(d.name || '').toLowerCase() }))
-              .filter((d: any) => d.id && d.name)
-          : [];
-        const domainById = new Map<string, string>(domains.map((d) => [d.id, d.name]));
-
-        const existingEmails = new Set<string>();
-        if (Array.isArray(acctResp?.list)) {
-          for (const a of acctResp.list) {
-            if (a.emailAddress) existingEmails.add(String(a.emailAddress).toLowerCase());
-            if (a.name && a.domainId && domainById.has(String(a.domainId))) {
-              existingEmails.add(`${String(a.name).toLowerCase()}@${domainById.get(String(a.domainId))}`);
-            }
-            if (Array.isArray(a.emails)) {
-              for (const em of a.emails) existingEmails.add(String(em).toLowerCase());
-            }
-          }
-        }
-
-        return { mode: 'jmap', apiUrl, accountId: primaryAccountId, domains, existingEmails };
-      }
-    }
-  } catch (err: any) {
-    if (/rejected admin credentials/i.test(String(err?.message || ''))) {
-      throw err;
-    }
-    // Fall through to legacy REST check
+  if (queryRes.status === 401 || queryRes.status === 403) {
+    throw new Error(
+      `Stalwart rejected your admin credentials at ${jmapUrl} (HTTP ${queryRes.status}). Check STALWART_ADMIN_TOKEN (API_... key from Stalwart Account > Credentials > API Keys) or STALWART_ADMIN_USER + STALWART_ADMIN_PASS in Dokploy .env.`
+    );
   }
 
-  // 2. Fallback: Legacy Stalwart REST Admin API (/api/principal)
+  if (queryRes.ok && Array.isArray(queryRes.data?.methodResponses)) {
+    const jmapErrors = queryRes.data.methodResponses.filter((r: any) => r[0] === 'error');
+    const domainResp = queryRes.data.methodResponses.find((r: any) => r[0] === 'x:Domain/get')?.[1];
+    const acctResp = queryRes.data.methodResponses.find((r: any) => r[0] === 'x:Account/get')?.[1];
+
+    if (!domainResp && !acctResp && jmapErrors.length > 0) {
+      const firstErr = jmapErrors[0]?.[1] || {};
+      const errDetail = firstErr.description || firstErr.type || JSON.stringify(firstErr);
+      throw new Error(
+        `Stalwart JMAP API denied management access (${errDetail}). Ensure your admin account or API key has System Administrator permissions (sysDomainGet, sysAccountGet, sysAccountCreate).`
+      );
+    }
+
+    const domains: Array<{ id: string; name: string }> = Array.isArray(domainResp?.list)
+      ? domainResp.list
+          .map((d: any) => ({ id: String(d.id || ''), name: String(d.name || '').toLowerCase() }))
+          .filter((d: any) => d.id && d.name)
+      : [];
+    const domainById = new Map<string, string>(domains.map((d) => [d.id, d.name]));
+
+    const existingEmails = new Set<string>();
+    if (Array.isArray(acctResp?.list)) {
+      for (const a of acctResp.list) {
+        if (a.emailAddress) existingEmails.add(String(a.emailAddress).toLowerCase());
+        if (a.name && a.domainId && domainById.has(String(a.domainId))) {
+          existingEmails.add(`${String(a.name).toLowerCase()}@${domainById.get(String(a.domainId))}`);
+        }
+        if (Array.isArray(a.emails)) {
+          for (const em of a.emails) existingEmails.add(String(em).toLowerCase());
+        }
+      }
+    }
+
+    return { mode: 'jmap', apiUrl: jmapUrl, domains, existingEmails };
+  }
+
+  // If /jmap/ returned a JSON problem response (other than 404/405), surface it clearly instead of hiding behind legacy 404
+  if (queryRes.status !== 404 && queryRes.status !== 405 && queryRes.status !== 0) {
+    const detail = queryRes.data?.detail || queryRes.data?.title || queryRes.rawText.slice(0, 180);
+    throw new Error(`Stalwart JMAP API error at ${jmapUrl} (HTTP ${queryRes.status}: ${detail}).`);
+  }
+
+  // 2. Fallback: Legacy Stalwart v0.11–v0.14 REST Admin API (/api/principal)
   const restUrl = `${cfg.adminUrl}/api/principal`;
   const domRes = await stalwartFetchJson(`${restUrl}?type=domain&limit=500`, { method: 'GET', headers }, 12000);
   if (domRes.status === 401 || domRes.status === 403) {
     throw new Error(`Stalwart rejected admin credentials (HTTP ${domRes.status}). Check STALWART_ADMIN_USER and STALWART_ADMIN_PASS.`);
   }
   if (!domRes.ok) {
-    throw new Error(`Could not connect to Stalwart Admin API at ${cfg.adminUrl} (HTTP ${domRes.status}: ${domRes.rawText.slice(0, 140)}).`);
+    throw new Error(
+      `Could not connect to Stalwart Admin API at ${cfg.adminUrl} (JMAP HTTP ${queryRes.status}, REST HTTP ${domRes.status}: ${domRes.rawText.slice(0, 140)}).`
+    );
   }
 
   const domItems = Array.isArray(domRes.data?.data?.items) ? domRes.data.data.items : Array.isArray(domRes.data?.items) ? domRes.data.items : [];
@@ -3027,7 +3034,7 @@ async function provisionMailboxesInStalwartAndApp(
 
       // Auto-create missing domains in Stalwart if requested
       if (missingDomains.length > 0 && options.autoCreateDomains !== false) {
-        if (api.mode === 'jmap' && api.accountId) {
+        if (api.mode === 'jmap') {
           const createObj: Record<string, any> = {};
           missingDomains.forEach((dom, idx) => {
             createObj[`dom${idx}`] = { name: dom };
@@ -3039,7 +3046,7 @@ async function provisionMailboxesInStalwartAndApp(
               headers,
               body: JSON.stringify({
                 using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'],
-                methodCalls: [['x:Domain/set', { accountId: api.accountId, create: createObj }, 'dc0']]
+                methodCalls: [['x:Domain/set', { create: createObj }, 'dc0']]
               })
             },
             15000
@@ -3082,7 +3089,7 @@ async function provisionMailboxesInStalwartAndApp(
         return true;
       });
 
-      if (api.mode === 'jmap' && api.accountId) {
+      if (api.mode === 'jmap') {
         const chunkSize = 10;
         for (let i = 0; i < toCreate.length; i += chunkSize) {
           const chunk = toCreate.slice(i, i + chunkSize);
@@ -3123,12 +3130,13 @@ async function provisionMailboxesInStalwartAndApp(
               headers,
               body: JSON.stringify({
                 using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'],
-                methodCalls: [['x:Account/set', { accountId: api.accountId, create: createMap }, 'ac0']]
+                methodCalls: [['x:Account/set', { create: createMap }, 'ac0']]
               })
             },
             20000
           );
 
+          const methodError = createRes.data?.methodResponses?.find((r: any) => r[0] === 'error')?.[1];
           const setResp = createRes.data?.methodResponses?.find((r: any) => r[0] === 'x:Account/set')?.[1];
           const created = setResp?.created || {};
           const notCreated = setResp?.notCreated || {};
@@ -3145,12 +3153,15 @@ async function provisionMailboxesInStalwartAndApp(
                 resItem.stalwartStatus = 'error';
                 resItem.error = `Stalwart: ${desc}`;
               }
+            } else if (methodError) {
+              resItem.stalwartStatus = 'error';
+              resItem.error = `Stalwart JMAP error: ${methodError.description || methodError.type || JSON.stringify(methodError)}`;
             } else if (!createRes.ok) {
               resItem.stalwartStatus = 'error';
               resItem.error = `Stalwart HTTP ${createRes.status}: ${createRes.rawText.slice(0, 140)}`;
             } else {
               resItem.stalwartStatus = 'error';
-              resItem.error = 'Unexpected Stalwart JMAP response.';
+              resItem.error = `Unexpected Stalwart JMAP response: ${createRes.rawText.slice(0, 140)}`;
             }
           }
 

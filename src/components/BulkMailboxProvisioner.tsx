@@ -391,8 +391,11 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
 
   const dokployEnvSnippet = [
     `STALWART_ADMIN_URL=https://${defaultSmtpHost}`,
-    `STALWART_ADMIN_USER=admin`,
-    `STALWART_ADMIN_PASS=YOUR_STALWART_ADMIN_PASSWORD`,
+    `# Recommended for Stalwart v1.0: generate in Stalwart WebUI -> Account -> Credentials -> API Keys`,
+    `STALWART_ADMIN_TOKEN=API_YOUR_GENERATED_KEY_HERE`,
+    `# (Or use Basic Auth instead of STALWART_ADMIN_TOKEN:)`,
+    `# STALWART_ADMIN_USER=admin`,
+    `# STALWART_ADMIN_PASS=YOUR_STALWART_ADMIN_PASSWORD`,
     `BULK_MAILBOX_DEFAULT_PASS=SharedStrongMailboxPass2026!`,
     `BULK_MAILBOX_DAILY_LIMIT=30`,
     `BULK_MAILBOXES=alex@myclass.website,emma@myclass.website,oliver@myclass.website`
