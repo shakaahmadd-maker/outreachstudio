@@ -49,7 +49,7 @@ interface BulkProvisionResultItem {
   email: string;
   senderName: string;
   dailyLimit: number;
-  stalwartStatus: 'created' | 'exists' | 'skipped' | 'error';
+  stalwartStatus: 'created' | 'updated' | 'exists' | 'skipped' | 'error';
   appStatus: 'created' | 'updated' | 'error';
   error?: string;
 }
@@ -57,6 +57,7 @@ interface BulkProvisionResultItem {
 interface BulkProvisionSummary {
   total: number;
   createdInStalwart: number;
+  updatedInStalwart?: number;
   alreadyInStalwart: number;
   stalwartErrors: number;
   createdInApp: number;
@@ -167,8 +168,9 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
   const [showDefaultPassword, setShowDefaultPassword] = useState(false);
   const [defaultDailyLimit, setDefaultDailyLimit] = useState(30);
   const [smtpHost, setSmtpHost] = useState(defaultSmtpHost);
-  const [smtpPort, setSmtpPort] = useState(465);
+  const [smtpPort, setSmtpPort] = useState(587);
   const [createInStalwart, setCreateInStalwart] = useState(true);
+  const [syncExistingPasswords, setSyncExistingPasswords] = useState(true);
   const [autoCreateDomains, setAutoCreateDomains] = useState(true);
   const [targetFolderId, setTargetFolderId] = useState<string>('');
   const [showQuickFolderInput, setShowQuickFolderInput] = useState(false);
@@ -429,6 +431,7 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
           defaultPassword: defaultPassword.trim() || undefined,
           defaultDailyLimit,
           createInStalwart,
+          syncExistingPasswords,
           autoCreateDomains,
           smtpHost: smtpHost.trim() || defaultSmtpHost,
           smtpPort,
@@ -446,7 +449,7 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
       await fetchStalwartStatus();
       await onProvisionComplete();
       onToast(
-        `Processed ${data.total} mailbox(es): Stalwart (+${data.createdInStalwart} created, ${data.alreadyInStalwart} existing) · App (+${data.createdInApp} created, ${data.updatedInApp} updated).`,
+        `Processed ${data.total} mailbox(es): Stalwart (+${data.createdInStalwart} created, ${data.updatedInStalwart || 0} password synced, ${data.alreadyInStalwart} existing${data.stalwartErrors ? `, ${data.stalwartErrors} errors` : ''}) · App (+${data.createdInApp} created, ${data.updatedInApp} updated).`,
         data.stalwartErrors > 0 || data.appErrors > 0 ? 'warning' : 'success'
       );
     } catch (err: any) {
@@ -736,6 +739,16 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
               <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
                 <input
                   type="checkbox"
+                  checked={syncExistingPasswords}
+                  onChange={(e) => setSyncExistingPasswords(e.target.checked)}
+                  disabled={!createInStalwart}
+                  className="rounded border-slate-300 text-indigo-600 disabled:opacity-40"
+                />
+                Sync password in Stalwart if mailbox already exists
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
+                <input
+                  type="checkbox"
                   checked={autoCreateDomains}
                   onChange={(e) => setAutoCreateDomains(e.target.checked)}
                   disabled={!createInStalwart}
@@ -958,6 +971,11 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
               <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
                 Stalwart Created: {provisionSummary.createdInStalwart}
               </span>
+              {(provisionSummary.updatedInStalwart || 0) > 0 && (
+                <span className="px-2 py-0.5 rounded bg-teal-50 text-teal-700 border border-teal-200">
+                  Stalwart Synced: {provisionSummary.updatedInStalwart}
+                </span>
+              )}
               <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200">
                 Stalwart Existing: {provisionSummary.alreadyInStalwart}
               </span>
@@ -1015,7 +1033,7 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
                 <div className="flex items-center gap-1.5 shrink-0 text-[11px] font-semibold">
                   <span
                     className={`px-2 py-0.5 rounded border ${
-                      r.stalwartStatus === 'created'
+                      r.stalwartStatus === 'created' || r.stalwartStatus === 'updated'
                         ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                         : r.stalwartStatus === 'exists'
                           ? 'bg-blue-50 text-blue-700 border-blue-200'
@@ -1024,7 +1042,7 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
                             : 'bg-slate-50 text-slate-500 border-slate-200'
                     }`}
                   >
-                    Stalwart: {r.stalwartStatus}
+                    Stalwart: {r.stalwartStatus === 'updated' ? 'password synced' : r.stalwartStatus}
                   </span>
                   <span
                     className={`px-2 py-0.5 rounded border ${

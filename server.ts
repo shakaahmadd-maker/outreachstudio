@@ -2630,7 +2630,7 @@ async function sendAndLogEmail(
 
   console.log(`[SMTP] Sending ${plainTextOnly ? 'PLAIN-TEXT' : 'HTML'} email from ${effectiveFrom} (auth: ${authUser}) to ${recipientEmail} via ${smtpHost}:${smtpPort} (${smtpSecure ? 'SSL/TLS' : 'STARTTLS'})`);
 
-  const createSmtpTransporter = () =>
+  const createSmtpTransporter = (userOverride?: string) =>
     nodemailer.createTransport({
       host: smtpHost,
       port: smtpPort,
@@ -2639,7 +2639,7 @@ async function sendAndLogEmail(
       connectionTimeout: 10000,
       greetingTimeout: 10000,
       socketTimeout: 15000,
-      auth: { user: authUser, pass },
+      auth: { user: userOverride || authUser, pass },
       tls: { rejectUnauthorized: false, servername: smtpHost }
     });
 
@@ -2677,13 +2677,22 @@ async function sendAndLogEmail(
   }
 
   let info: any;
+  let effectiveAuthUser = authUser;
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const transporter = createSmtpTransporter();
+    const transporter = createSmtpTransporter(effectiveAuthUser);
     try {
       info = await transporter.sendMail(mailOptions);
       break;
     } catch (sendErr: any) {
       const msg = String(sendErr?.message || '');
+      const isAuthErr = /535\b|authentication|invalid login|credentials/i.test(msg);
+      if (attempt < 2 && isAuthErr && effectiveAuthUser.includes('@') && !isMajorCloudImapHost(smtpHost)) {
+        const localPart = effectiveAuthUser.split('@')[0].trim();
+        if (localPart) {
+          effectiveAuthUser = localPart;
+          continue;
+        }
+      }
       const isTransientDrop = /connection closed unexpectedly|econnreset|etimedout|too many connections|421\b/i.test(msg);
       if (attempt < 2 && isTransientDrop) {
         console.warn(`[SMTP] Transient connection drop for ${effectiveFrom} (${msg}); retrying once in 2.5s...`);
@@ -3096,7 +3105,7 @@ interface BulkProvisionResultItem {
   email: string;
   senderName: string;
   dailyLimit: number;
-  stalwartStatus: 'created' | 'exists' | 'skipped' | 'error';
+  stalwartStatus: 'created' | 'updated' | 'exists' | 'skipped' | 'error';
   appStatus: 'created' | 'updated' | 'error';
   error?: string;
 }
@@ -3104,6 +3113,7 @@ interface BulkProvisionResultItem {
 interface BulkProvisionSummary {
   total: number;
   createdInStalwart: number;
+  updatedInStalwart: number;
   alreadyInStalwart: number;
   stalwartErrors: number;
   createdInApp: number;
@@ -3278,6 +3288,7 @@ async function discoverStalwartAdminApi(): Promise<{
   apiUrl: string;
   domains: Array<{ id: string; name: string }>;
   existingEmails: Set<string>;
+  existingAccountIdByEmail: Map<string, string>;
 }> {
   const cfg = getStalwartAdminConfig();
   if (!cfg.configured) {
@@ -3336,19 +3347,29 @@ async function discoverStalwartAdminApi(): Promise<{
     const domainById = new Map<string, string>(domains.map((d) => [d.id, d.name]));
 
     const existingEmails = new Set<string>();
+    const existingAccountIdByEmail = new Map<string, string>();
     if (Array.isArray(acctResp?.list)) {
       for (const a of acctResp.list) {
-        if (a.emailAddress) existingEmails.add(String(a.emailAddress).toLowerCase());
+        const acctId = a.id ? String(a.id) : '';
+        const recordEmail = (em: string) => {
+          const clean = em.trim().toLowerCase();
+          if (!clean) return;
+          existingEmails.add(clean);
+          if (acctId && !existingAccountIdByEmail.has(clean)) {
+            existingAccountIdByEmail.set(clean, acctId);
+          }
+        };
+        if (a.emailAddress) recordEmail(String(a.emailAddress));
         if (a.name && a.domainId && domainById.has(String(a.domainId))) {
-          existingEmails.add(`${String(a.name).toLowerCase()}@${domainById.get(String(a.domainId))}`);
+          recordEmail(`${String(a.name)}@${domainById.get(String(a.domainId))}`);
         }
         if (Array.isArray(a.emails)) {
-          for (const em of a.emails) existingEmails.add(String(em).toLowerCase());
+          for (const em of a.emails) recordEmail(String(em));
         }
       }
     }
 
-    return { mode: 'jmap', apiUrl: jmapUrl, domains, existingEmails };
+    return { mode: 'jmap', apiUrl: jmapUrl, domains, existingEmails, existingAccountIdByEmail };
   }
 
   // If /jmap/ returned a JSON problem response (other than 404/405), surface it clearly instead of hiding behind legacy 404
@@ -3377,14 +3398,24 @@ async function discoverStalwartAdminApi(): Promise<{
   const indRes = await stalwartFetchJson(`${restUrl}?type=individual&limit=1000`, { method: 'GET', headers }, 12000);
   const indItems = Array.isArray(indRes.data?.data?.items) ? indRes.data.data.items : Array.isArray(indRes.data?.items) ? indRes.data.items : [];
   const existingEmails = new Set<string>();
+  const existingAccountIdByEmail = new Map<string, string>();
   for (const ind of indItems) {
-    if (ind.name && String(ind.name).includes('@')) existingEmails.add(String(ind.name).toLowerCase());
+    const principalName = ind.name ? String(ind.name) : '';
+    const recordEmail = (em: string) => {
+      const clean = em.trim().toLowerCase();
+      if (!clean) return;
+      existingEmails.add(clean);
+      if (principalName && !existingAccountIdByEmail.has(clean)) {
+        existingAccountIdByEmail.set(clean, principalName);
+      }
+    };
+    if (principalName.includes('@')) recordEmail(principalName);
     if (Array.isArray(ind.emails)) {
-      for (const em of ind.emails) existingEmails.add(String(em).toLowerCase());
+      for (const em of ind.emails) recordEmail(String(em));
     }
   }
 
-  return { mode: 'rest', apiUrl: restUrl, domains, existingEmails };
+  return { mode: 'rest', apiUrl: restUrl, domains, existingEmails, existingAccountIdByEmail };
 }
 
 async function provisionMailboxesInStalwartAndApp(
@@ -3393,6 +3424,7 @@ async function provisionMailboxesInStalwartAndApp(
     defaultPassword?: string;
     defaultDailyLimit?: number;
     createInStalwart?: boolean;
+    syncExistingPasswords?: boolean;
     autoCreateDomains?: boolean;
     smtpHost?: string;
     smtpPort?: number;
@@ -3508,70 +3540,102 @@ async function provisionMailboxesInStalwartAndApp(
         }
       }
 
-      // Create missing user accounts in Stalwart
-      const toCreate = entries.filter((e) => {
+      // Partition accounts into brand-new vs already-existing in Stalwart
+      const shouldSyncExisting = options.syncExistingPasswords !== false;
+      const toCreate: typeof entries = [];
+      const toUpdatePassword: Array<{ entry: (typeof entries)[number]; accountId: string }> = [];
+
+      for (const e of entries) {
         const resItem = resultsMap.get(e.email)!;
-        if (api.existingEmails.has(e.email)) {
-          resItem.stalwartStatus = 'exists';
-          return false;
-        }
         if (!e.password) {
           resItem.stalwartStatus = 'error';
           resItem.error = 'Missing password (provide per-row password or Default Password).';
-          return false;
+          continue;
         }
-        return true;
-      });
+        if (api.existingEmails.has(e.email)) {
+          const existingId = api.existingAccountIdByEmail.get(e.email);
+          if (shouldSyncExisting && existingId) {
+            toUpdatePassword.push({ entry: e, accountId: existingId });
+          } else {
+            resItem.stalwartStatus = 'exists';
+          }
+          continue;
+        }
+        toCreate.push(e);
+      }
 
       if (api.mode === 'jmap') {
-        const chunkSize = 10;
-        for (let i = 0; i < toCreate.length; i += chunkSize) {
-          const chunk = toCreate.slice(i, i + chunkSize);
-          const createMap: Record<string, any> = {};
-          const keyToEmail = new Map<string, string>();
-
-          chunk.forEach((entry, idx) => {
-            const [localPart, domainName] = entry.email.split('@');
-            const domainId = domainIdByName.get(domainName.toLowerCase());
-            const resItem = resultsMap.get(entry.email)!;
-            if (!domainId) {
-              resItem.stalwartStatus = 'error';
-              resItem.error = `Domain "${domainName}" does not exist in Stalwart (enable Auto-create domains or add it in Stalwart first).`;
-              return;
-            }
-            const key = `u${idx}`;
-            keyToEmail.set(key, entry.email);
-            createMap[key] = {
-              '@type': 'User',
-              name: localPart,
-              domainId,
-              description: entry.senderName,
-              credentials: {
-                '0': {
-                  '@type': 'Password',
-                  secret: entry.password
-                }
-              }
-            };
-          });
-
-          if (Object.keys(createMap).length === 0) continue;
-
-          const createRes = await stalwartFetchJson(
+        const sendJmapAccountSet = async (payload: Record<string, any>) =>
+          stalwartFetchJson(
             api.apiUrl,
             {
               method: 'POST',
               headers,
               body: JSON.stringify({
                 using: ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'],
-                methodCalls: [['x:Account/set', { create: createMap }, 'ac0']]
+                methodCalls: [['x:Account/set', payload, 'ac0']]
               })
             },
             20000
           );
 
-          const methodError = createRes.data?.methodResponses?.find((r: any) => r[0] === 'error')?.[1];
-          const setResp = createRes.data?.methodResponses?.find((r: any) => r[0] === 'x:Account/set')?.[1];
+        const buildCreds = (secret: string, asArray: boolean) =>
+          asArray
+            ? [{ '@type': 'Password', secret }]
+            : { '0': { '@type': 'Password', secret } };
+
+        const chunkSize = 10;
+        let useArrayCreds = false;
+
+        // 1A. Create brand-new accounts in Stalwart
+        for (let i = 0; i < toCreate.length; i += chunkSize) {
+          const chunk = toCreate.slice(i, i + chunkSize);
+          const buildCreateMap = (asArray: boolean) => {
+            const createMap: Record<string, any> = {};
+            const keyToEmail = new Map<string, string>();
+            chunk.forEach((entry, idx) => {
+              const [localPart, domainName] = entry.email.split('@');
+              const domainId = domainIdByName.get(domainName.toLowerCase());
+              const resItem = resultsMap.get(entry.email)!;
+              if (!domainId) {
+                resItem.stalwartStatus = 'error';
+                resItem.error = `Domain "${domainName}" does not exist in Stalwart (enable Auto-create domains or add it in Stalwart first).`;
+                return;
+              }
+              const key = `u${idx}`;
+              keyToEmail.set(key, entry.email);
+              createMap[key] = {
+                '@type': 'User',
+                name: localPart,
+                domainId,
+                description: entry.senderName,
+                credentials: buildCreds(entry.password, asArray)
+              };
+            });
+            return { createMap, keyToEmail };
+          };
+
+          let { createMap, keyToEmail } = buildCreateMap(useArrayCreds);
+          if (Object.keys(createMap).length === 0) continue;
+
+          let createRes = await sendJmapAccountSet({ create: createMap });
+          let methodError = createRes.data?.methodResponses?.find((r: any) => r[0] === 'error')?.[1];
+          let setResp = createRes.data?.methodResponses?.find((r: any) => r[0] === 'x:Account/set')?.[1];
+
+          // Automatically retry with alternate credentials representation (array vs indexed object) if Stalwart rejects schema
+          const failedAllWithSchema =
+            (!setResp || Object.keys(setResp.created || {}).length === 0) &&
+            /credential|invalidProperties|invalidArguments|expected a sequence|expected a map/i.test(
+              JSON.stringify(methodError || setResp?.notCreated || createRes.rawText || '')
+            );
+          if (failedAllWithSchema) {
+            useArrayCreds = !useArrayCreds;
+            ({ createMap, keyToEmail } = buildCreateMap(useArrayCreds));
+            createRes = await sendJmapAccountSet({ create: createMap });
+            methodError = createRes.data?.methodResponses?.find((r: any) => r[0] === 'error')?.[1];
+            setResp = createRes.data?.methodResponses?.find((r: any) => r[0] === 'x:Account/set')?.[1];
+          }
+
           const created = setResp?.created || {};
           const notCreated = setResp?.notCreated || {};
 
@@ -3603,6 +3667,60 @@ async function provisionMailboxesInStalwartAndApp(
             await new Promise((r) => setTimeout(r, 150));
           }
         }
+
+        // 1B. Sync passwords for already-existing accounts in Stalwart so Stalwart & PostgreSQL never desync
+        for (let i = 0; i < toUpdatePassword.length; i += chunkSize) {
+          const chunk = toUpdatePassword.slice(i, i + chunkSize);
+          const buildUpdateMap = (asArray: boolean) => {
+            const updateMap: Record<string, any> = {};
+            for (const { entry, accountId } of chunk) {
+              updateMap[accountId] = {
+                credentials: buildCreds(entry.password, asArray)
+              };
+            }
+            return updateMap;
+          };
+
+          let updRes = await sendJmapAccountSet({ update: buildUpdateMap(useArrayCreds) });
+          let methodError = updRes.data?.methodResponses?.find((r: any) => r[0] === 'error')?.[1];
+          let setResp = updRes.data?.methodResponses?.find((r: any) => r[0] === 'x:Account/set')?.[1];
+
+          const failedUpdateSchema =
+            (!setResp || Object.keys(setResp.updated || {}).length === 0) &&
+            /credential|invalidProperties|invalidArguments|expected a sequence|expected a map/i.test(
+              JSON.stringify(methodError || setResp?.notUpdated || updRes.rawText || '')
+            );
+          if (failedUpdateSchema) {
+            useArrayCreds = !useArrayCreds;
+            updRes = await sendJmapAccountSet({ update: buildUpdateMap(useArrayCreds) });
+            methodError = updRes.data?.methodResponses?.find((r: any) => r[0] === 'error')?.[1];
+            setResp = updRes.data?.methodResponses?.find((r: any) => r[0] === 'x:Account/set')?.[1];
+          }
+
+          const updated = setResp?.updated || {};
+          const notUpdated = setResp?.notUpdated || {};
+
+          for (const { entry, accountId } of chunk) {
+            const resItem = resultsMap.get(entry.email)!;
+            if (accountId in updated) {
+              resItem.stalwartStatus = 'updated';
+            } else if (notUpdated[accountId]) {
+              const desc = String(notUpdated[accountId]?.description || notUpdated[accountId]?.type || 'Stalwart rejected password update');
+              resItem.stalwartStatus = 'error';
+              resItem.error = `Stalwart password sync failed: ${desc}`;
+            } else if (methodError) {
+              resItem.stalwartStatus = 'error';
+              resItem.error = `Stalwart JMAP update error: ${methodError.description || methodError.type || JSON.stringify(methodError)}`;
+            } else {
+              resItem.stalwartStatus = 'error';
+              resItem.error = `Stalwart HTTP ${updRes.status}: ${updRes.rawText.slice(0, 140)}`;
+            }
+          }
+
+          if (i + chunkSize < toUpdatePassword.length) {
+            await new Promise((r) => setTimeout(r, 150));
+          }
+        }
       } else {
         // Legacy Stalwart REST API (/api/principal)
         for (const entry of toCreate) {
@@ -3631,6 +3749,25 @@ async function provisionMailboxesInStalwartAndApp(
             resItem.error = `Stalwart HTTP ${createRes.status}: ${createRes.rawText.slice(0, 140)}`;
           }
         }
+
+        for (const { entry, accountId } of toUpdatePassword) {
+          const resItem = resultsMap.get(entry.email)!;
+          const patchRes = await stalwartFetchJson(
+            `${api.apiUrl}/${encodeURIComponent(accountId)}`,
+            {
+              method: 'PATCH',
+              headers,
+              body: JSON.stringify([{ action: 'set', field: 'secrets', value: [entry.password] }])
+            },
+            12000
+          );
+          if (patchRes.ok) {
+            resItem.stalwartStatus = 'updated';
+          } else {
+            resItem.stalwartStatus = 'error';
+            resItem.error = `Stalwart password sync HTTP ${patchRes.status}: ${patchRes.rawText.slice(0, 140)}`;
+          }
+        }
       }
     } catch (stalwartErr: any) {
       const msg = stalwartErr?.message || 'Stalwart Admin API connection failed';
@@ -3652,6 +3789,17 @@ async function provisionMailboxesInStalwartAndApp(
       continue;
     }
 
+    // Never save phantom/broken mailboxes into PostgreSQL if Stalwart creation/sync failed!
+    if (options.createInStalwart !== false && resItem.stalwartStatus === 'error') {
+      resItem.appStatus = 'error';
+      continue;
+    }
+
+    const preserveExistingDbPass =
+      options.createInStalwart !== false &&
+      options.syncExistingPasswords === false &&
+      resItem.stalwartStatus === 'exists';
+
     const encPass = encrypt(entry.password);
     const eHost = entry.host || sHost;
     const ePort = Number(entry.port) || sPort;
@@ -3661,8 +3809,9 @@ async function provisionMailboxesInStalwartAndApp(
 
     try {
       if (dbConnected) {
-        const { rows: existing } = await pool.query('SELECT id FROM sending_inboxes WHERE LOWER(email) = LOWER($1)', [entry.email]);
+        const { rows: existing } = await pool.query('SELECT id, pass_encrypted FROM sending_inboxes WHERE LOWER(email) = LOWER($1)', [entry.email]);
         if (existing.length > 0) {
+          const finalEncPass = preserveExistingDbPass && existing[0].pass_encrypted ? existing[0].pass_encrypted : encPass;
           await pool.query(
             `UPDATE sending_inboxes
              SET sender_name = $1,
@@ -3676,7 +3825,7 @@ async function provisionMailboxesInStalwartAndApp(
                  daily_limit = $9,
                  folder_id = COALESCE($10, folder_id)
              WHERE id = $11`,
-            [entry.senderName, eHost, ePort, eMode, entry.email, encPass, eImapHost, eImapPort, entry.dailyLimit, targetFolderId, existing[0].id]
+            [entry.senderName, eHost, ePort, eMode, entry.email, finalEncPass, eImapHost, eImapPort, entry.dailyLimit, targetFolderId, existing[0].id]
           );
           resItem.appStatus = 'updated';
         } else {
@@ -3690,6 +3839,9 @@ async function provisionMailboxesInStalwartAndApp(
       } else {
         const existingIdx = memoryInboxes.findIndex((i) => String(i.email || '').toLowerCase() === entry.email);
         if (existingIdx >= 0) {
+          const finalEncPass = preserveExistingDbPass && memoryInboxes[existingIdx].pass_encrypted
+            ? memoryInboxes[existingIdx].pass_encrypted
+            : encPass;
           memoryInboxes[existingIdx] = {
             ...memoryInboxes[existingIdx],
             sender_name: entry.senderName,
@@ -3698,7 +3850,7 @@ async function provisionMailboxesInStalwartAndApp(
             security_mode: eMode,
             user_name: entry.email,
             user: entry.email,
-            pass_encrypted: encPass,
+            pass_encrypted: finalEncPass,
             imap_host: eImapHost,
             imap_port: eImapPort,
             daily_limit: entry.dailyLimit,
@@ -3739,6 +3891,7 @@ async function provisionMailboxesInStalwartAndApp(
   return {
     total: results.length,
     createdInStalwart: results.filter((r) => r.stalwartStatus === 'created').length,
+    updatedInStalwart: results.filter((r) => r.stalwartStatus === 'updated').length,
     alreadyInStalwart: results.filter((r) => r.stalwartStatus === 'exists').length,
     stalwartErrors: results.filter((r) => r.stalwartStatus === 'error').length,
     createdInApp: results.filter((r) => r.appStatus === 'created').length,
@@ -6114,23 +6267,48 @@ async function startServer() {
       }
 
       const started = Date.now();
-      const transporter = nodemailer.createTransport({
-        host: testHost,
-        port: testPort,
-        secure: testSecure,
-        requireTLS: !testSecure,
-        connectionTimeout: 8000,
-        greetingTimeout: 8000,
-        auth: { user: testUser, pass: testPass },
-        tls: { rejectUnauthorized: false, servername: testHost }
-      });
-      try {
-        await transporter.verify();
-      } finally {
+      const verifySmtpUser = async (userCandidate: string) => {
+        const transporter = nodemailer.createTransport({
+          host: testHost,
+          port: testPort,
+          secure: testSecure,
+          requireTLS: !testSecure,
+          connectionTimeout: 8000,
+          greetingTimeout: 8000,
+          auth: { user: userCandidate, pass: testPass },
+          tls: { rejectUnauthorized: false, servername: testHost }
+        });
         try {
-          transporter.close();
-        } catch {
-          // ignore
+          await transporter.verify();
+        } finally {
+          try {
+            transporter.close();
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      let authenticatedUser = testUser;
+      try {
+        await verifySmtpUser(testUser);
+      } catch (primaryErr: any) {
+        const errMsg = String(primaryErr?.message || '');
+        const isAuthErr = /535\b|authentication|invalid login|credentials/i.test(errMsg);
+        if (isAuthErr && testUser.includes('@') && !isMajorCloudImapHost(testHost)) {
+          const localPart = testUser.split('@')[0].trim();
+          if (localPart) {
+            try {
+              await verifySmtpUser(localPart);
+              authenticatedUser = localPart;
+            } catch {
+              throw primaryErr;
+            }
+          } else {
+            throw primaryErr;
+          }
+        } else {
+          throw primaryErr;
         }
       }
 
@@ -6140,12 +6318,16 @@ async function startServer() {
         port: testPort,
         securityMode: testMode,
         latencyMs: Date.now() - started,
-        detail: `Authenticated via ${testHost}:${testPort} (${testMode})`
+        detail: `Authenticated via ${testHost}:${testPort} (${testMode})${authenticatedUser !== testUser ? ` using username "${authenticatedUser}"` : ''}`
       });
     } catch (err: any) {
+      const rawErr = String(err?.message || 'SMTP connection failed');
+      const isAuthErr = /535\b|authentication|invalid login|credentials/i.test(rawErr);
       res.status(200).json({
         success: false,
-        error: err.message || 'SMTP connection failed'
+        error: isAuthErr
+          ? `${rawErr} — Click "Sync to Stalwart" on the folder bar above to push your saved password(s) to Stalwart, or update the password and Save Settings.`
+          : rawErr
       });
     }
   });
@@ -6273,6 +6455,7 @@ async function startServer() {
         defaultPassword: typeof req.body?.defaultPassword === 'string' ? req.body.defaultPassword : undefined,
         defaultDailyLimit: parsePositiveInt(req.body?.defaultDailyLimit) ?? 30,
         createInStalwart: req.body?.createInStalwart !== false,
+        syncExistingPasswords: req.body?.syncExistingPasswords !== false,
         autoCreateDomains: req.body?.autoCreateDomains !== false,
         smtpHost: typeof req.body?.smtpHost === 'string' && req.body.smtpHost.trim() ? req.body.smtpHost.trim() : undefined,
         smtpPort: parsePositiveInt(req.body?.smtpPort) ?? undefined,
@@ -6284,6 +6467,132 @@ async function startServer() {
       res.json({ success: true, ...summary });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message || 'Bulk mailbox provisioning failed' });
+    }
+  });
+
+  // One-click repair: Create missing accounts & sync saved PostgreSQL passwords to Stalwart for a folder or email list
+  app.post('/api/accounts/sync-folder-stalwart', requireApiKey, async (req, res) => {
+    try {
+      const cfg = getStalwartAdminConfig();
+      if (!cfg.configured) {
+        return res.status(400).json({
+          success: false,
+          error: 'Stalwart Admin credentials are not configured in Dokploy .env (set STALWART_ADMIN_TOKEN or STALWART_ADMIN_USER + STALWART_ADMIN_PASS).'
+        });
+      }
+
+      const folderId = req.body?.folderId !== undefined && req.body?.folderId !== null && Number.isFinite(Number(req.body.folderId))
+        ? Number(req.body.folderId)
+        : null;
+      const requestedEmails: string[] = Array.isArray(req.body?.emails)
+        ? req.body.emails.map((e: any) => String(e || '').trim().toLowerCase()).filter(Boolean)
+        : [];
+
+      let rows: any[] = [];
+      if (dbConnected) {
+        if (requestedEmails.length > 0) {
+          const r = await pool.query('SELECT * FROM sending_inboxes WHERE LOWER(email) = ANY($1::text[]) ORDER BY id ASC', [requestedEmails]);
+          rows = r.rows;
+        } else if (folderId !== null) {
+          const r = await pool.query('SELECT * FROM sending_inboxes WHERE folder_id = $1 ORDER BY id ASC', [folderId]);
+          rows = r.rows;
+        } else {
+          const r = await pool.query('SELECT * FROM sending_inboxes ORDER BY id ASC');
+          rows = r.rows;
+        }
+      } else {
+        rows = memoryInboxes.filter((m) => {
+          if (requestedEmails.length > 0) return requestedEmails.includes(String(m.email || '').toLowerCase());
+          if (folderId !== null) return Number(m.folder_id) === folderId;
+          return true;
+        });
+      }
+
+      // Only sync custom/Stalwart mailboxes (never attempt to push Gmail/Yahoo/Outlook accounts into Stalwart)
+      const stalwartRows = rows.filter((r) => !isMajorCloudImapHost(String(r.host || STALWART_HOST)));
+      if (stalwartRows.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'No Stalwart mailboxes found in this selection to sync.'
+        });
+      }
+
+      const bulkInputs: BulkMailboxInput[] = stalwartRows
+        .map((r) => {
+          const pass = (r.pass_encrypted ? decrypt(r.pass_encrypted) : '') || getMailPassword(r.email);
+          return {
+            email: String(r.email || '').trim().toLowerCase(),
+            password: pass,
+            senderName: String(r.sender_name || formatDefaultSenderName(r.email)),
+            dailyLimit: Number(r.daily_limit) || 30,
+            host: String(r.host || STALWART_HOST),
+            port: Number(r.port) || STALWART_SMTP_PORT,
+            securityMode: r.security_mode || (Number(r.port) === 465 ? 'SSL/TLS' : 'STARTTLS'),
+            imapHost: String(r.imap_host || r.host || STALWART_HOST),
+            imapPort: Number(r.imap_port) || STALWART_IMAP_PORT
+          };
+        })
+        .filter((item) => item.email && item.password);
+
+      if (bulkInputs.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'Selected mailboxes do not have saved passwords in PostgreSQL yet.'
+        });
+      }
+
+      const summary = await provisionMailboxesInStalwartAndApp(bulkInputs, {
+        createInStalwart: true,
+        syncExistingPasswords: true,
+        autoCreateDomains: true,
+        folderId
+      });
+
+      // Immediately verify SMTP login on the first synced mailbox so user gets live confirmation
+      let sampleSmtpCheck: { email: string; ok: boolean; detail: string } | null = null;
+      const firstOk = bulkInputs.find((b) => {
+        const r = summary.results.find((x) => x.email === b.email);
+        return r && r.stalwartStatus !== 'error';
+      });
+      if (firstOk && firstOk.password) {
+        const checkHost = firstOk.host || STALWART_HOST;
+        const checkPort = Number(firstOk.port) || STALWART_SMTP_PORT;
+        const checkSecure = String(firstOk.securityMode || '').toUpperCase() === 'SSL/TLS';
+        const tryVerify = async (u: string) => {
+          const t = nodemailer.createTransport({
+            host: checkHost,
+            port: checkPort,
+            secure: checkSecure,
+            requireTLS: !checkSecure,
+            connectionTimeout: 8000,
+            greetingTimeout: 8000,
+            auth: { user: u, pass: firstOk.password! },
+            tls: { rejectUnauthorized: false, servername: checkHost }
+          });
+          try { await t.verify(); } finally { try { t.close(); } catch {} }
+        };
+        try {
+          await tryVerify(firstOk.email);
+          sampleSmtpCheck = { email: firstOk.email, ok: true, detail: `SMTP login verified (${checkHost}:${checkPort})` };
+        } catch (err1: any) {
+          const localPart = firstOk.email.split('@')[0];
+          try {
+            await tryVerify(localPart);
+            sampleSmtpCheck = { email: firstOk.email, ok: true, detail: `SMTP login verified with local username "${localPart}"` };
+          } catch {
+            sampleSmtpCheck = { email: firstOk.email, ok: false, detail: err1?.message || 'SMTP check failed' };
+          }
+        }
+      }
+
+      res.json({
+        success: true,
+        ...summary,
+        sampleSmtpCheck,
+        message: `Stalwart sync complete: +${summary.createdInStalwart} created, ${summary.updatedInStalwart} password(s) synced${summary.stalwartErrors > 0 ? `, ${summary.stalwartErrors} error(s)` : ''}${sampleSmtpCheck ? ` · Sample SMTP (${sampleSmtpCheck.email}): ${sampleSmtpCheck.ok ? 'OK' : sampleSmtpCheck.detail}` : ''}.`
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Stalwart folder sync failed' });
     }
   });
 

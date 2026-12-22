@@ -866,6 +866,38 @@ export default function App() {
     }
   };
 
+  const [syncingFolderToStalwart, setSyncingFolderToStalwart] = useState(false);
+
+  const handleSyncFolderToStalwart = async (opts: { folderId?: number | null; emails?: string[]; label: string }) => {
+    setSyncingFolderToStalwart(true);
+    try {
+      const res = await fetch('/api/accounts/sync-folder-stalwart', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          folderId: opts.folderId ?? null,
+          emails: opts.emails
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Could not sync mailboxes to Stalwart');
+      }
+      await loadAccountsFromBackend();
+      const firstErr = Array.isArray(data.results) ? data.results.find((r: any) => r.error)?.error : null;
+      triggerToast(
+        data.stalwartErrors > 0 && firstErr
+          ? `${data.message} First error: ${firstErr}`
+          : data.message || `Synced ${opts.label} to Stalwart.`,
+        data.stalwartErrors > 0 || (data.sampleSmtpCheck && !data.sampleSmtpCheck.ok) ? 'warning' : 'success'
+      );
+    } catch (err: any) {
+      triggerToast(err.message || 'Stalwart sync failed', 'error');
+    } finally {
+      setSyncingFolderToStalwart(false);
+    }
+  };
+
   const handleSaveInboxDailyLimit = async (inbox: any, customLimit?: number) => {
     const targetLimit = Math.max(1, Math.min(50000, Number(customLimit ?? inbox.dailyLimit) || 50));
     setSavingInboxLimitId(inbox.id);
@@ -5609,6 +5641,15 @@ export default function App() {
                               >
                                 {assigningInboxFolders ? 'Adding...' : `Add ${Math.min(autoFillFolderCount, unassignedCount || autoFillFolderCount)} to Folder`}
                               </button>
+                              <button
+                                type="button"
+                                disabled={syncingFolderToStalwart || activeFolderObj.inboxCount === 0}
+                                onClick={() => handleSyncFolderToStalwart({ folderId: activeFolderObj.id, label: activeFolderObj.name })}
+                                title="Create any missing mailboxes and sync saved passwords into Stalwart Mail Server"
+                                className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-40"
+                              >
+                                {syncingFolderToStalwart ? 'Syncing to Stalwart...' : 'Sync to Stalwart'}
+                              </button>
                             </div>
                           </div>
                         )}
@@ -5662,6 +5703,19 @@ export default function App() {
                                   className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
                                 >
                                   {assigningInboxFolders ? 'Moving...' : `Move (${selectedInboxEmailsForBulk.length})`}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={syncingFolderToStalwart}
+                                  onClick={() =>
+                                    handleSyncFolderToStalwart({
+                                      emails: selectedInboxEmailsForBulk,
+                                      label: `${selectedInboxEmailsForBulk.length} selected mailbox(es)`
+                                    })
+                                  }
+                                  className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                                >
+                                  {syncingFolderToStalwart ? 'Syncing...' : `Sync to Stalwart (${selectedInboxEmailsForBulk.length})`}
                                 </button>
                               </div>
                             )}
