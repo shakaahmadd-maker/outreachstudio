@@ -20,7 +20,13 @@ import {
   Copy,
   Users,
   Sparkles,
-  Check
+  Check,
+  Upload,
+  KeyRound,
+  Activity,
+  ShieldAlert,
+  ChevronDown,
+  ChevronUp
 } from 'lucide-react';
 import {
   AreaChart,
@@ -64,6 +70,13 @@ interface WarmupInboxConfig {
   warmup_tag: string;
   last_run_at: string | null;
   has_credentials?: boolean;
+  inbox_landed?: number;
+  promotions_landed?: number;
+  spam_landed?: number;
+  readiness_status?: 'ready' | 'warming_up' | 'needs_recovery';
+  placement_score?: number | null;
+  total_checked?: number;
+  auto_shield_paused?: boolean;
 }
 
 interface WarmupRule {
@@ -97,6 +110,17 @@ interface WarmupPeer {
   provider: string;
   label: string;
   enabled: boolean;
+  smtp_host?: string;
+  smtp_port?: number;
+  security_mode?: string;
+  imap_host?: string;
+  imap_port?: number;
+  has_password?: boolean;
+  daily_reply_limit?: number;
+  replies_today?: number;
+  last_test_ok?: boolean | null;
+  last_test_message?: string | null;
+  last_tested_at?: string | null;
 }
 
 interface WarmupLog {
@@ -143,15 +167,18 @@ const TRIGGER_LABELS: Record<string, string> = {
   on_daily_schedule: 'Daily 24h Ramp Cycle',
   on_weekend: 'Weekend Schedule',
   on_bounce_threshold: 'Consecutive Send Failures',
-  on_send: 'Outgoing Warmup Send'
+  on_send: 'Outgoing Warmup Send',
+  on_spam_rate_high: 'Seed Spam Rate High (>15%)'
 };
 
 const ACTION_LABELS: Record<string, string> = {
   rescue_from_spam: 'Move to Primary INBOX & Flag',
-  auto_reply: 'Send Threaded Auto-Reply',
+  auto_reply: 'Send Delayed Plain-Text Reply',
   ramp_volume: 'Increment Daily Volume',
   throttle_volume: 'Throttle Volume (%)',
   pause_inbox: 'Auto-Pause Inbox Warmup',
+  stealth_track: 'Stealth Message-ID Tracking (Zero Headers)',
+  shield_from_campaigns: 'Shield from Real Campaigns (Needs Recovery)',
   tag_and_organize: 'Attach Header & Reference Tag',
   mark_important: 'Mark Read & Important',
   archive_after_reply: 'Archive After Reply'
@@ -178,11 +205,33 @@ function previewSpintax(text: string): string {
 }
 
 export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }) => {
-  const [activeTab, setActiveTab] = useState<'overview' | 'rules' | 'dns' | 'templates' | 'logs'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'seeds' | 'rules' | 'dns' | 'templates' | 'logs'>('overview');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
-  const [summary, setSummary] = useState({
+  const [summary, setSummary] = useState<{
+    activeInboxes: number;
+    totalInboxes: number;
+    totalSentToday: number;
+    totalDailyTarget: number;
+    totalRepliedToday: number;
+    totalRescued: number;
+    enabledRules: number;
+    totalRules: number;
+    smtpHost: string;
+    smtpPort: number;
+    imapPort: number;
+    stealthMode?: boolean;
+    connectedSeeds?: number;
+    credentialedSeeds?: number;
+    gmailSeeds?: number;
+    outlookSeeds?: number;
+    yahooSeeds?: number;
+    pendingDispatches?: number;
+    overallInboxRatePct?: number | null;
+    gmailInboxRatePct?: number | null;
+    outlookInboxRatePct?: number | null;
+  }>({
     activeInboxes: 0,
     totalInboxes: 0,
     totalSentToday: 0,
@@ -193,7 +242,17 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
     totalRules: 0,
     smtpHost: 'mail.myclass.website',
     smtpPort: 587,
-    imapPort: 993
+    imapPort: 993,
+    stealthMode: true,
+    connectedSeeds: 0,
+    credentialedSeeds: 0,
+    gmailSeeds: 0,
+    outlookSeeds: 0,
+    yahooSeeds: 0,
+    pendingDispatches: 0,
+    overallInboxRatePct: null,
+    gmailInboxRatePct: null,
+    outlookInboxRatePct: null
   });
   const [scheduler, setScheduler] = useState<{
     running: boolean;
@@ -212,10 +271,19 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
   // Interactive controls
   const [isRunningBatch, setIsRunningBatch] = useState(false);
   const [isRescuingSpam, setIsRescuingSpam] = useState(false);
+  const [isProcessingEngagements, setIsProcessingEngagements] = useState(false);
   const [runningInboxEmail, setRunningInboxEmail] = useState<string | null>(null);
   const [batchCount, setBatchCount] = useState(1);
   const [schedulerIntervalInput, setSchedulerIntervalInput] = useState(30);
   const [chartMode, setChartMode] = useState<'actual' | 'ramp'>('actual');
+
+  // Seed Pool Bulk Import & Testing state
+  const [seedPreset, setSeedPreset] = useState<'auto' | 'gmail' | 'outlook' | 'yahoo'>('gmail');
+  const [seedBulkText, setSeedBulkText] = useState('');
+  const [seedDailyReplyLimit, setSeedDailyReplyLimit] = useState(15);
+  const [importingSeeds, setImportingSeeds] = useState(false);
+  const [testingSeedId, setTestingSeedId] = useState<number | null>(null);
+  const [showGmailGuide, setShowGmailGuide] = useState(false);
 
   // Selected inbox editor drawer
   const [editingInbox, setEditingInbox] = useState<WarmupInboxConfig | null>(null);
@@ -633,7 +701,118 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
   const handleDeletePeer = async (id: number) => {
     try {
       await fetch(`/api/warmup/peers/${id}`, { method: 'DELETE' });
-      triggerToast('Removed seed peer', 'info');
+      triggerToast('Removed seed account from Warmup Seed Pool', 'info');
+      await loadOverview(true);
+    } catch (err: any) {
+      triggerToast(err.message, 'error');
+    }
+  };
+
+  const handleBulkImportSeeds = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!seedBulkText.trim()) {
+      triggerToast('Paste at least one email,app_password line first.', 'warning');
+      return;
+    }
+    setImportingSeeds(true);
+    try {
+      const res = await fetch('/api/warmup/peers/bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: seedPreset === 'auto' ? '' : seedPreset,
+          rawText: seedBulkText,
+          dailyReplyLimit: seedDailyReplyLimit
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Bulk seed import failed');
+      triggerToast(data.message || `Imported ${data.imported} seed account(s)`, 'success');
+      setSeedBulkText('');
+      await loadOverview(true);
+    } catch (err: any) {
+      triggerToast(err.message, 'error');
+    } finally {
+      setImportingSeeds(false);
+    }
+  };
+
+  const handleSeedCsvUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = String(reader.result || '').trim();
+      if (text) {
+        setSeedBulkText((prev) => (prev.trim() ? `${prev.trim()}\n${text}` : text));
+        triggerToast(`Loaded ${file.name} into import box`, 'info');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const handleTestSeed = async (seed: WarmupPeer) => {
+    setTestingSeedId(seed.id);
+    try {
+      const res = await fetch(`/api/warmup/peers/${seed.id}/test`, { method: 'POST' });
+      const data = await res.json();
+      triggerToast(
+        `${seed.email}: ${data.message || (data.ok ? 'SMTP & IMAP verified' : 'Connection failed')}`,
+        data.ok ? 'success' : 'error'
+      );
+      await loadOverview(true);
+    } catch (err: any) {
+      triggerToast(err.message || 'Seed test failed', 'error');
+    } finally {
+      setTestingSeedId(null);
+    }
+  };
+
+  const handleToggleSeedEnabled = async (seed: WarmupPeer) => {
+    try {
+      const res = await fetch(`/api/warmup/peers/${seed.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !seed.enabled })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Update failed');
+      await loadOverview(true);
+    } catch (err: any) {
+      triggerToast(err.message, 'error');
+    }
+  };
+
+  const handleProcessEngagements = async (forceAll = false) => {
+    setIsProcessingEngagements(true);
+    try {
+      const res = await fetch('/api/warmup/process-engagements', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ forceAll })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Engagement check failed');
+      triggerToast(data.message || 'Seed IMAP engagement check complete.', 'success');
+      await loadOverview(true);
+    } catch (err: any) {
+      triggerToast(err.message || 'Failed to process engagements', 'error');
+    } finally {
+      setIsProcessingEngagements(false);
+    }
+  };
+
+  const handleClearAutoShield = async (inbox: WarmupInboxConfig) => {
+    try {
+      const res = await fetch(`/api/warmup/inboxes/${encodeURIComponent(inbox.email)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clear_auto_shield: true, reset_failures: true })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to clear shield');
+      triggerToast(`Cleared Auto-Shield on ${inbox.email} — back in Warming Up state.`, 'success');
       await loadOverview(true);
     } catch (err: any) {
       triggerToast(err.message, 'error');
@@ -664,10 +843,13 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
         <div>
           <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
             <Flame className="w-5 h-5 text-orange-500 shrink-0" />
-            Email Warmup &amp; Deliverability Engine
+            Stealth Cross-Provider Warmup Engine
+            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
+              Zero Warmup Headers
+            </span>
           </h2>
           <p className="text-xs text-slate-500 mt-1">
-            Automated peer-to-peer SMTP warmup on <span className="font-mono text-slate-700">{summary.smtpHost}:{summary.smtpPort}</span> · IMAP spam rescue on port <span className="font-mono text-slate-700">{summary.imapPort}</span> · Gradual ramp-up and custom rules.
+            Plain-text Stalwart &rarr; Gmail/Outlook/Yahoo warmup on <span className="font-mono text-slate-700">{summary.smtpHost}:{summary.smtpPort}</span> · Invisible DB Message-ID tracking · 15–90m human-delayed IMAP rescue &amp; replies.
           </p>
         </div>
 
@@ -698,12 +880,13 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
           </div>
 
           <button
-            onClick={handleScanSpamRescue}
-            disabled={isRescuingSpam}
+            onClick={() => handleProcessEngagements(true)}
+            disabled={isProcessingEngagements}
             className="bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold px-3.5 py-2 rounded-xl text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            title="Check Gmail/Outlook/Yahoo seed IMAP folders now, rescue Spam to Primary INBOX, and send queued replies"
           >
-            <ShieldCheck className={`w-3.5 h-3.5 text-emerald-600 ${isRescuingSpam ? 'animate-spin' : ''}`} />
-            {isRescuingSpam ? 'Scanning Spam...' : 'Scan & Rescue Spam'}
+            <ShieldCheck className={`w-3.5 h-3.5 text-emerald-600 ${isProcessingEngagements ? 'animate-spin' : ''}`} />
+            {isProcessingEngagements ? 'Checking Seeds...' : `Check Seeds (${summary.pendingDispatches || 0})`}
           </button>
 
           <button
@@ -729,45 +912,80 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
           </div>
         </div>
 
+        <div
+          onClick={() => setActiveTab('seeds')}
+          className="bg-white border border-slate-200 hover:border-blue-300 transition-colors rounded-xl p-4 cursor-pointer"
+        >
+          <div className="text-xs text-slate-500 font-medium flex items-center justify-between">
+            <span>External Seed Pool</span>
+            <span className="text-[11px] font-semibold text-blue-600">Manage &rarr;</span>
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
+            {summary.credentialedSeeds || 0}{' '}
+            <span className="text-sm font-normal text-slate-400">ready / {summary.connectedSeeds || 0} total</span>
+          </div>
+          <div className="mt-1 text-xs text-slate-500">
+            {summary.gmailSeeds || 0} Gmail · {summary.outlookSeeds || 0} Outlook · {summary.yahooSeeds || 0} Yahoo
+          </div>
+        </div>
+
         <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="text-xs text-slate-500 font-medium">Sent Today vs Target</div>
+          <div className="text-xs text-slate-500 font-medium">Seed Inbox Placement (14d)</div>
+          <div className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
+            {summary.overallInboxRatePct !== null && summary.overallInboxRatePct !== undefined
+              ? `${summary.overallInboxRatePct}%`
+              : '—'}
+            <span className="text-sm font-normal text-slate-400 ml-1.5">
+              {summary.pendingDispatches ? `${summary.pendingDispatches} queued` : 'live IMAP'}
+            </span>
+          </div>
+          <div className="mt-1 text-xs text-slate-500">
+            Gmail: {summary.gmailInboxRatePct !== null && summary.gmailInboxRatePct !== undefined ? `${summary.gmailInboxRatePct}%` : '—'} · Outlook:{' '}
+            {summary.outlookInboxRatePct !== null && summary.outlookInboxRatePct !== undefined ? `${summary.outlookInboxRatePct}%` : '—'}
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="text-xs text-slate-500 font-medium">Today&apos;s Stealth Activity</div>
           <div className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
             {summary.totalSentToday} <span className="text-sm font-normal text-slate-400">/ {summary.totalDailyTarget}</span>
           </div>
           <div className="mt-1 text-xs text-slate-500">
-            Gradual daily ramp-up limit active
-          </div>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="text-xs text-slate-500 font-medium">Replies &amp; Spam Rescues</div>
-          <div className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
-            {summary.totalRepliedToday} <span className="text-sm font-normal text-slate-400">replies · {summary.totalRescued} rescued</span>
-          </div>
-          <div className="mt-1 text-xs text-slate-500">
-            Verified SMTP threads &amp; IMAP moves
-          </div>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="text-xs text-slate-500 font-medium">Automation Rules</div>
-          <div className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
-            {summary.enabledRules} <span className="text-sm font-normal text-slate-400">/ {summary.totalRules} active</span>
-          </div>
-          <div className="mt-1 text-xs text-slate-500">
-            Spam rescue, ramp-up, circuit-breaker
+            {summary.totalRepliedToday} delayed replies · {summary.totalRescued} rescued
           </div>
         </div>
       </div>
+
+      {/* Seed Pool Setup Callout when 0 credentialed seeds exist */}
+      {(summary.credentialedSeeds || 0) === 0 && activeTab !== 'seeds' && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <KeyRound className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <div className="text-xs text-amber-900">
+              <div className="font-bold">Connect your Gmail / Outlook / Yahoo Seed Pool for real cross-provider reputation</div>
+              <p className="text-amber-800 mt-0.5">
+                Warming Stalwart mailboxes against each other alone does not train Google or Microsoft spam filters. Import your warmup Gmail/Outlook App Passwords in the dedicated <strong>Seed Pool</strong> tab (kept completely separate from your real campaign mailboxes).
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={() => setActiveTab('seeds')}
+            className="bg-amber-600 hover:bg-amber-700 text-white font-semibold px-4 py-2 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Open Seed Pool &rarr;
+          </button>
+        </div>
+      )}
 
       {/* Navigation Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
         <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto">
           {[
             { id: 'overview', label: 'Overview & Inboxes' },
+            { id: 'seeds', label: `Seed Pool (${peers.length})` },
             { id: 'rules', label: `Warmup Rules (${summary.enabledRules})` },
             { id: 'dns', label: 'Deliverability & DNS' },
-            { id: 'templates', label: `Templates & Peers (${templates.length})` },
+            { id: 'templates', label: `Templates (${templates.length})` },
             { id: 'logs', label: `Activity Logs (${logs.length})` }
           ].map((t) => (
             <button
@@ -852,21 +1070,22 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
                     <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500">
                       <th className="py-3 px-4">Mailbox</th>
                       <th className="py-3 px-4">Warmup Status</th>
+                      <th className="py-3 px-4">Readiness &amp; Placement</th>
                       <th className="py-3 px-4">Daily Ramp Progress</th>
-                      <th className="py-3 px-4">Reply / Window</th>
-                      <th className="py-3 px-4">Protection</th>
+                      <th className="py-3 px-4">Engagement</th>
                       <th className="py-3 px-4 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs">
                     {inboxes.map((ib) => {
                       const pct = Math.min(100, Math.round(((ib.sent_today || 0) / Math.max(1, ib.current_daily_target || 5)) * 100));
+                      const readiness = ib.readiness_status || 'warming_up';
                       return (
                         <tr key={ib.email} className="hover:bg-slate-50/70 transition-colors">
                           <td className="py-3.5 px-4">
                             <div className="font-mono font-semibold text-slate-900">{ib.email}</div>
                             <div className="text-slate-500 mt-0.5">
-                              {ib.sender_name} · Day {ib.warmup_day} · Tag {ib.warmup_tag}
+                              {ib.sender_name} · Day {ib.warmup_day} · Stealth Mode
                             </div>
                           </td>
                           <td className="py-3.5 px-4">
@@ -898,7 +1117,36 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
                               </div>
                             </div>
                           </td>
-                          <td className="py-3.5 px-4 min-w-[190px]">
+                          <td className="py-3.5 px-4">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${
+                                  readiness === 'ready'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : readiness === 'needs_recovery'
+                                      ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                      : 'bg-amber-50 text-amber-700 border-amber-200'
+                                }`}
+                              >
+                                {readiness === 'ready' ? 'Ready' : readiness === 'needs_recovery' ? 'Needs Recovery' : 'Warming Up'}
+                              </span>
+                              {ib.auto_shield_paused && (
+                                <button
+                                  onClick={() => handleClearAutoShield(ib)}
+                                  className="text-[11px] text-blue-600 hover:underline font-medium cursor-pointer"
+                                  title="Clear Auto-Shield pause after fixing DNS/copy"
+                                >
+                                  Clear Shield
+                                </button>
+                              )}
+                            </div>
+                            <div className="text-slate-400 mt-1 tabular-nums">
+                              {ib.placement_score !== null && ib.placement_score !== undefined
+                                ? `${ib.placement_score}% inbox (${ib.inbox_landed || 0} Pri · ${ib.spam_landed || 0} Spam)`
+                                : 'Awaiting seed IMAP checks'}
+                            </div>
+                          </td>
+                          <td className="py-3.5 px-4 min-w-[180px]">
                             <div className="flex items-center justify-between text-slate-700 tabular-nums">
                               <span className="font-semibold">{ib.sent_today} / {ib.current_daily_target} today</span>
                               <span className="text-slate-400">+{ib.daily_ramp_increment}/d · cap {ib.daily_limit}</span>
@@ -910,14 +1158,8 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
                               />
                             </div>
                           </td>
-                          <td className="py-3.5 px-4 tabular-nums text-slate-600">
-                            <div>Reply target: <span className="font-semibold text-slate-800">{ib.reply_rate_pct}%</span></div>
-                            <div className="text-slate-400 mt-0.5">
-                              {ib.send_window_start}–{ib.send_window_end} · {ib.weekdays_only ? 'Mon–Fri' : 'Daily'}
-                            </div>
-                          </td>
                           <td className="py-3.5 px-4 text-slate-600">
-                            <div>Spam rescue: <span className="font-semibold text-slate-800">{ib.move_from_spam ? 'On' : 'Off'}</span></div>
+                            <div>Reply target: <span className="font-semibold text-slate-800">{ib.reply_rate_pct}%</span></div>
                             <div className="text-slate-400 mt-0.5 tabular-nums">
                               {ib.replied_today} replies · {ib.rescued_from_spam} rescued
                             </div>
@@ -1014,6 +1256,234 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
                   )}
                 </AreaChart>
               </ResponsiveContainer>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DEDICATED WARMUP SEED POOL TAB (Gmail / Outlook / Yahoo) */}
+      {activeTab === 'seeds' && (
+        <div className="flex flex-col gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+            {/* Left: Bulk Import Panel */}
+            <form onSubmit={handleBulkImportSeeds} className="lg:col-span-2 bg-white border border-slate-200 rounded-2xl p-6 flex flex-col gap-4">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-blue-600" />
+                  Bulk Import Warmup Seed Accounts
+                </h3>
+                <p className="text-xs text-slate-500 mt-1">
+                  Add your Gmail, Outlook/Hotmail, and Yahoo warmup accounts here. They stay completely isolated from your real campaign mailboxes and Unibox.
+                </p>
+              </div>
+
+              {/* Provider Preset Picker */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">Provider Preset</label>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {[
+                    { id: 'gmail', label: 'Gmail', meta: '465 / 993' },
+                    { id: 'outlook', label: 'Outlook', meta: '587 / 993' },
+                    { id: 'yahoo', label: 'Yahoo', meta: '465 / 993' },
+                    { id: 'auto', label: 'Auto-Detect', meta: 'Mixed CSV' }
+                  ].map((p) => (
+                    <button
+                      type="button"
+                      key={p.id}
+                      onClick={() => setSeedPreset(p.id as any)}
+                      className={`px-2.5 py-2 rounded-xl border text-left transition-colors cursor-pointer ${
+                        seedPreset === p.id
+                          ? 'bg-blue-50 border-blue-500 text-blue-900'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="text-xs font-bold">{p.label}</div>
+                      <div className="text-[10px] text-slate-500">{p.meta}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-semibold text-slate-700">
+                    Paste Seeds (1 per line: <span className="font-mono">email,app_password</span>)
+                  </label>
+                  <label className="text-xs font-semibold text-blue-600 hover:text-blue-700 cursor-pointer flex items-center gap-1">
+                    <Upload className="w-3.5 h-3.5" />
+                    Upload CSV
+                    <input type="file" accept=".csv,.txt" onChange={handleSeedCsvUpload} className="hidden" />
+                  </label>
+                </div>
+                <textarea
+                  rows={7}
+                  value={seedBulkText}
+                  onChange={(e) => setSeedBulkText(e.target.value)}
+                  placeholder={'seed1@gmail.com,xxxx yyyy zzzz wwww\nseed2@gmail.com,aaaa bbbb cccc dddd\nseed3@outlook.com,YourAppPassword123'}
+                  className="w-full border border-slate-300 rounded-xl px-3 py-2.5 text-xs font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <div className="text-[11px] text-slate-400 mt-1">
+                  Passwords are encrypted with AES-256-CBC before storage and are never returned to the browser.
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <label className="text-xs font-semibold text-slate-700">Max Replies / Seed / Day</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={seedDailyReplyLimit}
+                  onChange={(e) => setSeedDailyReplyLimit(Math.max(1, Math.min(50, Number(e.target.value) || 15)))}
+                  className="w-24 border border-slate-300 rounded-xl px-3 py-1.5 text-xs font-mono text-slate-900 tabular-nums"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={importingSeeds}
+                className="w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold py-2.5 rounded-xl text-xs cursor-pointer disabled:opacity-50"
+              >
+                {importingSeeds ? 'Importing Seeds...' : 'Import to Warmup Seed Pool'}
+              </button>
+
+              {/* Collapsible Gmail App Password Help */}
+              <div className="border-t border-slate-100 pt-3">
+                <button
+                  type="button"
+                  onClick={() => setShowGmailGuide((v) => !v)}
+                  className="w-full flex items-center justify-between text-xs font-semibold text-slate-700 hover:text-slate-900 cursor-pointer"
+                >
+                  <span>How to get a Gmail 16-char App Password</span>
+                  {showGmailGuide ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                </button>
+                {showGmailGuide && (
+                  <ol className="mt-2.5 text-xs text-slate-600 space-y-1.5 list-decimal pl-4">
+                    <li>Open Google Account &rarr; <strong>Security</strong> &rarr; enable <strong>2-Step Verification</strong>.</li>
+                    <li>Search for <strong>App passwords</strong> in Google Account Security and create one named <span className="font-mono">OutreachWarmup</span>.</li>
+                    <li>Copy the 16-character code and paste <span className="font-mono">you@gmail.com,xxxx xxxx xxxx xxxx</span> above.</li>
+                    <li>Recommended mix for best deliverability: 60% Gmail + 30% Outlook/Hotmail + 10% Yahoo.</li>
+                  </ol>
+                )}
+              </div>
+            </form>
+
+            {/* Right: Connected Seed Pool List */}
+            <div className="lg:col-span-3 bg-white border border-slate-200 rounded-2xl overflow-hidden flex flex-col">
+              <div className="px-6 py-4 border-b border-slate-200 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Warmup Seed Pool ({peers.length})
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Stalwart mailboxes send stealth warmup mail here; these seeds check Spam/Primary via IMAP after 15–90m, rescue Spam, and send natural replies.
+                  </p>
+                </div>
+                <button
+                  onClick={() => handleProcessEngagements(true)}
+                  disabled={isProcessingEngagements}
+                  className="px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 flex items-center gap-1.5"
+                >
+                  <Activity className={`w-3.5 h-3.5 ${isProcessingEngagements ? 'animate-spin' : ''}`} />
+                  {isProcessingEngagements ? 'Checking...' : 'Check Pending IMAP Now'}
+                </button>
+              </div>
+
+              {peers.length === 0 ? (
+                <div className="p-10 text-center flex flex-col items-center gap-2">
+                  <Users className="w-7 h-7 text-slate-300" />
+                  <div className="text-sm font-semibold text-slate-800">No warmup seed accounts yet</div>
+                  <p className="text-xs text-slate-500 max-w-md">
+                    Paste your Gmail, Outlook, and Yahoo warmup accounts on the left (even 10–40 accounts work great!) to build real cross-provider trust with Google and Microsoft.
+                  </p>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500">
+                        <th className="py-3 px-4">Seed Account</th>
+                        <th className="py-3 px-4">Provider &amp; Auth</th>
+                        <th className="py-3 px-4">Replies Today</th>
+                        <th className="py-3 px-4">Last Test</th>
+                        <th className="py-3 px-4 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-xs">
+                      {peers.map((p) => (
+                        <tr key={p.id} className="hover:bg-slate-50/70">
+                          <td className="py-3 px-4">
+                            <div className="font-mono font-semibold text-slate-900">{p.email}</div>
+                            <div className="text-[11px] text-slate-400">
+                              {p.smtp_host || 'auto'}:{p.smtp_port || 465} · IMAP {p.imap_host || 'auto'}:{p.imap_port || 993}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="flex items-center gap-1.5">
+                              <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-semibold text-[11px]">
+                                {p.provider}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-md font-semibold text-[11px] ${
+                                  p.has_password
+                                    ? 'bg-emerald-50 text-emerald-700'
+                                    : 'bg-amber-50 text-amber-700'
+                                }`}
+                              >
+                                {p.has_password ? 'SMTP+IMAP Ready' : 'No Password'}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 tabular-nums text-slate-700">
+                            <span className="font-semibold">{p.replies_today || 0}</span> / {p.daily_reply_limit || 15}
+                          </td>
+                          <td className="py-3 px-4 max-w-[180px]">
+                            {p.last_test_ok === true ? (
+                              <span className="text-emerald-700 font-semibold flex items-center gap-1">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> Verified
+                              </span>
+                            ) : p.last_test_ok === false ? (
+                              <span className="text-rose-600 font-medium truncate block" title={p.last_test_message || ''}>
+                                {p.last_test_message || 'Failed'}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">Not tested</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                onClick={() => handleToggleSeedEnabled(p)}
+                                className={`px-2 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer ${
+                                  p.enabled
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : 'bg-slate-100 text-slate-500 border-slate-200'
+                                }`}
+                              >
+                                {p.enabled ? 'On' : 'Off'}
+                              </button>
+                              <button
+                                onClick={() => handleTestSeed(p)}
+                                disabled={testingSeedId === p.id || !p.has_password}
+                                className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+                              >
+                                {testingSeedId === p.id ? 'Testing...' : 'Test'}
+                              </button>
+                              <button
+                                onClick={() => handleDeletePeer(p.id)}
+                                className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                                title="Delete seed"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1926,8 +2396,8 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
                       className="mt-0.5 accent-blue-600"
                     />
                     <span>
-                      <span className="font-semibold text-slate-900 block">Keep Unibox Clean</span>
-                      <span className="text-slate-500">Tag warmup mail cleanly with X-Outreach-Warmup headers.</span>
+                      <span className="font-semibold text-slate-900 block">Stealth DB Tracking</span>
+                      <span className="text-slate-500">Zero warmup headers or tags — threads tracked invisibly by Message-ID.</span>
                     </span>
                   </label>
                 </div>

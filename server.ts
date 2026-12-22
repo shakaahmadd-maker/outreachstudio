@@ -102,6 +102,9 @@ const memoryWarmupRules: any[] = [];
 const memoryWarmupLogs: any[] = [];
 const memoryWarmupTemplates: any[] = [];
 const memoryWarmupPeers: any[] = [];
+const memoryWarmupDispatches: any[] = [];
+const memoryPlacementTests: any[] = [];
+const recentDomainSendTimestamps = new Map<string, number[]>();
 const memoryAliases: any[] = [];
 const memoryUniboxFolders: Array<{ id: number; slug: string; name: string; color: string; created_at: string }> = [];
 const memoryInboxFolders: Array<{ id: number; name: string; color: string; description: string; created_at: string }> = [];
@@ -1259,24 +1262,65 @@ async function processCampaignQueue(run: CampaignRunState) {
       }
 
       // 2. Rotate across selected mailboxes and pick the first mailbox that still has remaining daily quota
+      // Also honor Auto-Shield: skip mailboxes paused for high spam rate if other healthy mailboxes are available
       if (!run.exhaustedSendersNotified) {
         run.exhaustedSendersNotified = {};
       }
+      const skipUnhealthy = run.settings?.skipUnhealthyInboxes !== false;
+      const autoShieldPausedSet = new Set<string>();
+      if (skipUnhealthy) {
+        try {
+          if (dbConnected) {
+            const { rows: shieldRows } = await pool.query(
+              `SELECT LOWER(email) AS email FROM warmup_configs WHERE auto_shield_paused = TRUE`
+            );
+            shieldRows.forEach((r: any) => autoShieldPausedSet.add(String(r.email || '').toLowerCase()));
+          } else {
+            memoryWarmupConfigs.forEach((c) => {
+              if (c.auto_shield_paused) autoShieldPausedSet.add(String(c.email || '').toLowerCase());
+            });
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+
       const totalSenders = quotas.length;
       const startIndex = totalSenders > 0 ? (run.rotationIndex || 0) % totalSenders : 0;
       let chosenQuota: InboxQuotaStatus | null = null;
       let chosenIndex = -1;
       const skippedThisTick: InboxQuotaStatus[] = [];
 
+      // First pass: prefer healthy (non-auto-shielded) mailboxes with remaining quota
       for (let offset = 0; offset < totalSenders; offset++) {
         const idx = (startIndex + offset) % totalSenders;
         const candidate = quotas[idx];
-        if (candidate.remaining > 0) {
+        const isShielded = autoShieldPausedSet.has(candidate.email.toLowerCase());
+        if (candidate.remaining > 0 && !isShielded) {
           chosenQuota = candidate;
           chosenIndex = idx;
           break;
         }
-        skippedThisTick.push(candidate);
+        if (candidate.remaining <= 0) {
+          skippedThisTick.push(candidate);
+        }
+      }
+
+      // Fallback: if ALL remaining mailboxes are auto-shielded and user explicitly disabled skipUnhealthy, allow them;
+      // otherwise pause safely to protect domain reputation.
+      if (!chosenQuota && autoShieldPausedSet.size > 0 && quotas.some((q) => q.remaining > 0)) {
+        run.status = 'Paused';
+        run.updatedAt = new Date().toISOString();
+        await persistCampaignStatusOnly(run.campaignId, 'Paused');
+        const pauseKey = `auto-shield:${todayUtc}:${autoShieldPausedSet.size}`;
+        recordCampaignPauseLog(
+          run,
+          pauseKey,
+          `Auto-Shield Protection`,
+          'Deliverability Shield',
+          `All remaining selected mailboxes are flagged "Needs Recovery" by Auto-Shield (high spam placement). Campaign paused automatically to protect your domain reputation.`
+        );
+        return;
       }
 
       // 3. Only pause the campaign if ALL selected mailboxes have hit their individual daily limits
@@ -1319,8 +1363,73 @@ async function processCampaignQueue(run: CampaignRunState) {
       run.rotationIndex = (chosenIndex + 1) % totalSenders;
       run.lastPauseLogKey = undefined;
 
+      // 4. Per-Recipient-Domain Hourly Throttling (protects .edu / corporate gateways like Proofpoint & Mimecast)
+      const maxPerDomainPerHour = Math.max(0, Math.min(100, Number(run.settings?.maxPerDomainPerHour ?? 0) || 0));
+      if (maxPerDomainPerHour > 0) {
+        const nowTs = Date.now();
+        const oneHourAgo = nowTs - 3600_000;
+        const getDomainHourlyCount = async (domain: string): Promise<number> => {
+          if (!domain) return 0;
+          const memList = (recentDomainSendTimestamps.get(domain) || []).filter((ts) => ts >= oneHourAgo);
+          recentDomainSendTimestamps.set(domain, memList);
+          let count = memList.length;
+          if (dbConnected) {
+            try {
+              const { rows: domRows } = await pool.query(
+                `SELECT COUNT(*)::int AS cnt FROM campaign_sends
+                 WHERE status = 'sent' AND LOWER(SPLIT_PART(lead_email, '@', 2)) = LOWER($1)
+                   AND created_at >= NOW() - INTERVAL '60 minutes'`,
+                [domain]
+              );
+              count = Math.max(count, Number(domRows[0]?.cnt) || 0);
+            } catch {
+              // fallback to memory count
+            }
+          }
+          return count;
+        };
+
+        const currentLeadDomain = String(run.queue[run.cursor]?.email || '').split('@')[1]?.toLowerCase() || '';
+        const currentDomainCount = await getDomainHourlyCount(currentLeadDomain);
+        if (currentDomainCount >= maxPerDomainPerHour) {
+          // Look ahead for a lead belonging to a different, unthrottled domain and swap it into the current slot
+          let swappedIndex = -1;
+          const scanLimit = Math.min(run.queue.length, run.cursor + 120);
+          for (let look = run.cursor + 1; look < scanLimit; look++) {
+            const candDomain = String(run.queue[look]?.email || '').split('@')[1]?.toLowerCase() || '';
+            if (candDomain && candDomain !== currentLeadDomain) {
+              const candCount = await getDomainHourlyCount(candDomain);
+              if (candCount < maxPerDomainPerHour) {
+                swappedIndex = look;
+                break;
+              }
+            }
+          }
+          if (swappedIndex > run.cursor) {
+            const temp = run.queue[run.cursor];
+            run.queue[run.cursor] = run.queue[swappedIndex];
+            run.queue[swappedIndex] = temp;
+          } else {
+            // All remaining leads belong to throttled domain(s); log once and pause safely to avoid tripping university spam filters
+            run.status = 'Paused';
+            run.updatedAt = new Date().toISOString();
+            await persistCampaignStatusOnly(run.campaignId, 'Paused');
+            const pauseKey = `domain-throttle:${currentLeadDomain}:${new Date().toISOString().slice(0, 13)}`;
+            recordCampaignPauseLog(
+              run,
+              pauseKey,
+              `Domain Throttle (@${currentLeadDomain})`,
+              'Anti-Spam Guardrail',
+              `Hourly domain cap (${maxPerDomainPerHour}/hr) reached for @${currentLeadDomain} and no other unthrottled domains remain in queue. Paused to prevent university/corporate burst filtering; resume in ~60 min.`
+            );
+            return;
+          }
+        }
+      }
+
       const lead = run.queue[run.cursor];
       const leadEmail = String(lead.email || '').trim();
+      const leadDomain = leadEmail.split('@')[1]?.toLowerCase() || '';
       const leadName = [lead.firstName, lead.lastName].filter(Boolean).join(' ') || leadEmail;
       const senderEmail = chosenQuota.email;
       const variant = activeVariants[run.cursor % activeVariants.length] || { label: 'A', subject: '', body: '' };
@@ -1331,13 +1440,30 @@ async function processCampaignQueue(run: CampaignRunState) {
       run.updatedAt = new Date().toISOString();
 
       try {
-        const result = await sendAndLogEmail(senderEmail, leadEmail, subjectRaw, htmlRaw, {
-          firstName: lead.firstName || leadEmail.split('@')[0],
-          lastName: lead.lastName || '',
-          company: lead.company || '',
-          jobTitle: lead.jobTitle || '',
-          email: leadEmail
-        });
+        const result = await sendAndLogEmail(
+          senderEmail,
+          leadEmail,
+          subjectRaw,
+          htmlRaw,
+          {
+            firstName: lead.firstName || leadEmail.split('@')[0],
+            lastName: lead.lastName || '',
+            company: lead.company || '',
+            jobTitle: lead.jobTitle || '',
+            email: leadEmail
+          },
+          undefined,
+          {
+            plainTextOnly: Boolean(run.settings?.plainTextOnly),
+            trackOpens: run.settings?.trackOpens !== false
+          }
+        );
+
+        if (leadDomain) {
+          const list = (recentDomainSendTimestamps.get(leadDomain) || []).filter((ts) => ts >= Date.now() - 3600_000);
+          list.push(Date.now());
+          recentDomainSendTimestamps.set(leadDomain, list);
+        }
 
         run.sent += 1;
         run.pending = Math.max(0, run.queue.length - (run.cursor + 1));
@@ -1850,15 +1976,83 @@ async function initDatabase() {
           description TEXT DEFAULT '',
           created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         );
+
+        CREATE TABLE IF NOT EXISTS warmup_dispatches (
+          id SERIAL PRIMARY KEY,
+          message_id VARCHAR(255) NOT NULL,
+          from_email VARCHAR(255) NOT NULL,
+          to_email VARCHAR(255) NOT NULL,
+          provider VARCHAR(60) DEFAULT 'Custom',
+          subject TEXT,
+          reply_template TEXT,
+          thread_depth INT DEFAULT 1,
+          should_reply BOOLEAN DEFAULT FALSE,
+          due_at TIMESTAMPTZ NOT NULL,
+          status VARCHAR(30) DEFAULT 'pending',
+          placement VARCHAR(30),
+          rescued BOOLEAN DEFAULT FALSE,
+          replied BOOLEAN DEFAULT FALSE,
+          detail TEXT,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+          processed_at TIMESTAMPTZ
+        );
+
+        CREATE TABLE IF NOT EXISTS warmup_placement_tests (
+          id SERIAL PRIMARY KEY,
+          campaign_id VARCHAR(255),
+          sender_email VARCHAR(255) NOT NULL,
+          subject TEXT,
+          copy_score INT DEFAULT 100,
+          copy_warnings JSONB DEFAULT '[]'::jsonb,
+          seed_results JSONB DEFAULT '[]'::jsonb,
+          status VARCHAR(30) DEFAULT 'running',
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+          completed_at TIMESTAMPTZ
+        );
       `);
 
       // Seed default sending inboxes (Edward, Sara, Daniel)
       const accountsToSeed = getDefaultEnvAccounts();
 
-      // Ensure security_mode and folder_id columns exist on sending_inboxes
+      // Non-destructive column upgrades on sending_inboxes, warmup_seed_peers, and warmup_configs
       await client.query(`
         ALTER TABLE sending_inboxes ADD COLUMN IF NOT EXISTS security_mode VARCHAR(20);
         ALTER TABLE sending_inboxes ADD COLUMN IF NOT EXISTS folder_id INTEGER REFERENCES inbox_folders(id) ON DELETE SET NULL;
+
+        ALTER TABLE warmup_seed_peers ADD COLUMN IF NOT EXISTS smtp_host VARCHAR(255);
+        ALTER TABLE warmup_seed_peers ADD COLUMN IF NOT EXISTS smtp_port INT DEFAULT 465;
+        ALTER TABLE warmup_seed_peers ADD COLUMN IF NOT EXISTS security_mode VARCHAR(20) DEFAULT 'SSL/TLS';
+        ALTER TABLE warmup_seed_peers ADD COLUMN IF NOT EXISTS imap_host VARCHAR(255);
+        ALTER TABLE warmup_seed_peers ADD COLUMN IF NOT EXISTS imap_port INT DEFAULT 993;
+        ALTER TABLE warmup_seed_peers ADD COLUMN IF NOT EXISTS pass_encrypted TEXT;
+        ALTER TABLE warmup_seed_peers ADD COLUMN IF NOT EXISTS daily_reply_limit INT DEFAULT 15;
+        ALTER TABLE warmup_seed_peers ADD COLUMN IF NOT EXISTS replies_today INT DEFAULT 0;
+        ALTER TABLE warmup_seed_peers ADD COLUMN IF NOT EXISTS last_reset_date VARCHAR(20);
+        ALTER TABLE warmup_seed_peers ADD COLUMN IF NOT EXISTS last_test_ok BOOLEAN;
+        ALTER TABLE warmup_seed_peers ADD COLUMN IF NOT EXISTS last_test_message TEXT;
+        ALTER TABLE warmup_seed_peers ADD COLUMN IF NOT EXISTS last_tested_at TIMESTAMPTZ;
+
+        ALTER TABLE warmup_configs ADD COLUMN IF NOT EXISTS inbox_landed INT DEFAULT 0;
+        ALTER TABLE warmup_configs ADD COLUMN IF NOT EXISTS promotions_landed INT DEFAULT 0;
+        ALTER TABLE warmup_configs ADD COLUMN IF NOT EXISTS spam_landed INT DEFAULT 0;
+        ALTER TABLE warmup_configs ADD COLUMN IF NOT EXISTS readiness_status VARCHAR(30) DEFAULT 'warming_up';
+        ALTER TABLE warmup_configs ADD COLUMN IF NOT EXISTS auto_shield_paused BOOLEAN DEFAULT FALSE;
+
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS flagged BOOLEAN DEFAULT FALSE;
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS pinned BOOLEAN DEFAULT FALSE;
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS important BOOLEAN DEFAULT FALSE;
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS category VARCHAR(20) DEFAULT 'primary';
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS snoozed_until TIMESTAMPTZ;
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS cc_emails TEXT;
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS in_reply_to VARCHAR(255);
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS references_header TEXT;
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS attachments_json JSONB DEFAULT '[]'::jsonb;
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS imap_uid INT;
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS imap_folder VARCHAR(255);
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS replied BOOLEAN DEFAULT FALSE;
+
+        CREATE INDEX IF NOT EXISTS idx_unibox_acct_folder_date ON unibox_messages (LOWER(account_email), folder, date DESC);
+        CREATE INDEX IF NOT EXISTS idx_unibox_thread_id ON unibox_messages (thread_id);
       `);
 
       for (const acc of accountsToSeed) {
@@ -2049,11 +2243,111 @@ function extractRawMessageId(storedMessageId: string, threadId?: string | null):
   return idx >= 0 ? s.slice(0, idx) : s;
 }
 
+function inferAccountProvider(email: string, host?: string | null, imapHost?: string | null): 'gmail' | 'yahoo' | 'outlook' | 'custom' {
+  const e = String(email || '').trim().toLowerCase();
+  const h = `${String(host || '').toLowerCase()} ${String(imapHost || '').toLowerCase()}`;
+  if (e.endsWith('@gmail.com') || e.endsWith('@googlemail.com') || h.includes('gmail.com')) return 'gmail';
+  if (e.endsWith('@yahoo.com') || e.endsWith('@ymail.com') || e.endsWith('@rocketmail.com') || h.includes('mail.yahoo.com')) return 'yahoo';
+  if (
+    e.endsWith('@outlook.com') ||
+    e.endsWith('@hotmail.com') ||
+    e.endsWith('@live.com') ||
+    e.endsWith('@msn.com') ||
+    h.includes('office365.com') ||
+    h.includes('outlook.com')
+  ) {
+    return 'outlook';
+  }
+  return 'custom';
+}
+
+function normalizeSubjectForThread(subject: string): string {
+  return String(subject || '')
+    .replace(/^(\s*(re|fwd|fw|aw|sv|antw)\s*:\s*)+/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function computeThreadKey(parsed: any, subject: string, accountEmail: string, fallbackMsgId: string): string {
+  const refs = Array.isArray(parsed?.references)
+    ? parsed.references.filter(Boolean).map((r: any) => String(r).trim())
+    : typeof parsed?.references === 'string' && parsed.references.trim()
+      ? parsed.references.trim().split(/\s+/).filter(Boolean)
+      : [];
+  if (refs.length > 0) return refs[0].slice(0, 240);
+  const inReply = String(parsed?.inReplyTo || '').trim();
+  if (inReply) return inReply.slice(0, 240);
+  const normSubj = normalizeSubjectForThread(subject);
+  if (normSubj && normSubj !== 'no subject') {
+    const hash = crypto
+      .createHash('sha1')
+      .update(`${String(accountEmail || '').toLowerCase()}::${normSubj}`)
+      .digest('hex')
+      .slice(0, 20);
+    return `subj-${hash}`;
+  }
+  return String(fallbackMsgId || '').slice(0, 240);
+}
+
+function classifyMessageCategory(parsed: any, fromEmail: string, subject: string): 'primary' | 'other' {
+  const fromLower = String(fromEmail || '').toLowerCase();
+  const subjLower = String(subject || '').toLowerCase();
+  // Keep university, government, consular, visa, and portal emails in Primary
+  if (
+    /\.(edu|ac\.[a-z]{2}|gov|gouv\.[a-z]{2}|diplo\.de)\b/i.test(fromLower) ||
+    /(univ|university|college|moodle|admission|application|visa|consular|auslandsportal|embassy|portal|verification|security code|otp|password|invoice|receipt)/i.test(
+      `${fromLower} ${subjLower}`
+    )
+  ) {
+    return 'primary';
+  }
+  const headersMap = parsed?.headers;
+  const getHeader = (name: string) => {
+    if (!headersMap) return '';
+    if (typeof headersMap.get === 'function') return String(headersMap.get(name) || '');
+    return String(headersMap[name] || '');
+  };
+  const listUnsub = getHeader('list-unsubscribe');
+  const precedence = getHeader('precedence').toLowerCase();
+  const autoSubmitted = getHeader('auto-submitted').toLowerCase();
+  if (
+    listUnsub ||
+    precedence.includes('bulk') ||
+    precedence.includes('list') ||
+    (autoSubmitted && autoSubmitted !== 'no') ||
+    /^(newsletter|marketing|promo|promotions|deals|digest|updates|notifications)@/i.test(fromLower)
+  ) {
+    return 'other';
+  }
+  return 'primary';
+}
+
+function extractAttachmentMetadata(parsed: any): Array<{ filename: string; contentType: string; size: number; partIndex: number }> {
+  if (!Array.isArray(parsed?.attachments)) return [];
+  const list: Array<{ filename: string; contentType: string; size: number; partIndex: number }> = [];
+  parsed.attachments.forEach((att: any, idx: number) => {
+    const ctype = String(att?.contentType || 'application/octet-stream');
+    if (/(delivery-status|rfc822-headers)/i.test(ctype)) return;
+    if (att?.contentDisposition === 'inline' && !att?.filename && Number(att?.size || 0) < 4096) return;
+    const filename = String(att?.filename || `attachment-${idx + 1}`).replace(/[^\w.\- ()]/g, '_').slice(0, 140);
+    list.push({
+      filename,
+      contentType: ctype.slice(0, 120),
+      size: Number(att?.size || (Buffer.isBuffer(att?.content) ? att.content.length : 0)) || 0,
+      partIndex: idx
+    });
+  });
+  return list;
+}
+
 async function upsertUniboxMessage(msg: {
   message_id: string;
   thread_id: string;
   sender_email: string;
+  sender_name?: string | null;
   recipient_email: string;
+  cc_emails?: string | null;
   subject: string;
   body_html: string;
   body_text: string;
@@ -2062,17 +2356,40 @@ async function upsertUniboxMessage(msg: {
   account_email: string;
   date: Date;
   unread: boolean;
+  flagged?: boolean;
+  pinned?: boolean;
+  important?: boolean;
+  category?: 'primary' | 'other';
+  in_reply_to?: string | null;
+  references_header?: string | null;
+  attachments_json?: Array<{ filename: string; contentType: string; size: number; partIndex: number }>;
+  imap_uid?: number | null;
+  imap_folder?: string | null;
+  replied?: boolean;
 }, updateUnreadOnConflict: boolean) {
   const rawMessageId = extractRawMessageId(msg.message_id, msg.thread_id);
   const scopedMessageId = buildScopedUniboxMessageId(rawMessageId, msg.account_email, msg.folder);
   const preservedThreadId = (msg.thread_id && !msg.thread_id.includes('::acct::') ? msg.thread_id : rawMessageId).slice(0, 250);
+  const senderName = msg.sender_name ? String(msg.sender_name).trim().slice(0, 250) : null;
+  const ccEmails = msg.cc_emails ? String(msg.cc_emails).trim().slice(0, 1000) : null;
+  const category = msg.category === 'other' ? 'other' : 'primary';
+  const attachmentsJson = Array.isArray(msg.attachments_json) ? msg.attachments_json : [];
 
   if (dbConnected) {
     const conflictClause = updateUnreadOnConflict
       ? `ON CONFLICT (message_id) DO UPDATE SET
           unread = EXCLUDED.unread,
+          flagged = COALESCE(EXCLUDED.flagged, unibox_messages.flagged),
+          sender_name = COALESCE(NULLIF(EXCLUDED.sender_name, ''), unibox_messages.sender_name),
+          cc_emails = COALESCE(NULLIF(EXCLUDED.cc_emails, ''), unibox_messages.cc_emails),
+          imap_uid = COALESCE(EXCLUDED.imap_uid, unibox_messages.imap_uid),
+          imap_folder = COALESCE(EXCLUDED.imap_folder, unibox_messages.imap_folder),
+          attachments_json = CASE
+            WHEN jsonb_array_length(COALESCE(EXCLUDED.attachments_json, '[]'::jsonb)) > 0 THEN EXCLUDED.attachments_json
+            ELSE unibox_messages.attachments_json
+          END,
           folder = CASE
-            WHEN unibox_messages.folder NOT IN ('inbox', 'sent', 'spam') THEN unibox_messages.folder
+            WHEN unibox_messages.folder NOT IN ('inbox', 'sent', 'spam', 'drafts', 'trash') THEN unibox_messages.folder
             ELSE EXCLUDED.folder
           END,
           recipient_email = EXCLUDED.recipient_email,
@@ -2082,8 +2399,16 @@ async function upsertUniboxMessage(msg: {
             ELSE unibox_messages.body_text
           END`
       : `ON CONFLICT (message_id) DO UPDATE SET
+          sender_name = COALESCE(NULLIF(EXCLUDED.sender_name, ''), unibox_messages.sender_name),
+          cc_emails = COALESCE(NULLIF(EXCLUDED.cc_emails, ''), unibox_messages.cc_emails),
+          imap_uid = COALESCE(EXCLUDED.imap_uid, unibox_messages.imap_uid),
+          imap_folder = COALESCE(EXCLUDED.imap_folder, unibox_messages.imap_folder),
+          attachments_json = CASE
+            WHEN jsonb_array_length(COALESCE(EXCLUDED.attachments_json, '[]'::jsonb)) > 0 THEN EXCLUDED.attachments_json
+            ELSE unibox_messages.attachments_json
+          END,
           folder = CASE
-            WHEN unibox_messages.folder NOT IN ('inbox', 'sent', 'spam') THEN unibox_messages.folder
+            WHEN unibox_messages.folder NOT IN ('inbox', 'sent', 'spam', 'drafts', 'trash') THEN unibox_messages.folder
             ELSE EXCLUDED.folder
           END,
           recipient_email = EXCLUDED.recipient_email,
@@ -2093,14 +2418,21 @@ async function upsertUniboxMessage(msg: {
             ELSE unibox_messages.body_text
           END`;
     await pool.query(
-      `INSERT INTO unibox_messages (message_id, thread_id, sender_email, recipient_email, subject, body_html, body_text, direction, folder, account_email, date, unread)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      `INSERT INTO unibox_messages (
+         message_id, thread_id, sender_email, sender_name, recipient_email, cc_emails,
+         subject, body_html, body_text, direction, folder, account_email, date, unread,
+         flagged, pinned, important, category, in_reply_to, references_header,
+         attachments_json, imap_uid, imap_folder, replied
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21::jsonb, $22, $23, $24)
        ${conflictClause}`,
       [
         scopedMessageId,
         preservedThreadId,
         msg.sender_email,
+        senderName,
         msg.recipient_email,
+        ccEmails,
         msg.subject,
         msg.body_html,
         msg.body_text,
@@ -2108,7 +2440,17 @@ async function upsertUniboxMessage(msg: {
         msg.folder,
         msg.account_email,
         msg.date,
-        msg.unread
+        msg.unread,
+        Boolean(msg.flagged),
+        Boolean(msg.pinned),
+        Boolean(msg.important),
+        category,
+        msg.in_reply_to ? String(msg.in_reply_to).slice(0, 250) : null,
+        msg.references_header ? String(msg.references_header).slice(0, 2000) : null,
+        JSON.stringify(attachmentsJson),
+        msg.imap_uid ?? null,
+        msg.imap_folder ? String(msg.imap_folder).slice(0, 250) : null,
+        Boolean(msg.replied)
       ]
     );
     return;
@@ -2116,18 +2458,35 @@ async function upsertUniboxMessage(msg: {
 
   const existing = memoryUniboxMessages.find((m) => m.message_id === scopedMessageId);
   if (existing) {
-    if (['inbox', 'sent', 'spam'].includes(String(existing.folder || '').toLowerCase())) {
+    if (['inbox', 'sent', 'spam', 'drafts', 'trash'].includes(String(existing.folder || '').toLowerCase())) {
       existing.folder = msg.folder;
     }
+    if (senderName) existing.sender_name = senderName;
+    if (ccEmails) existing.cc_emails = ccEmails;
+    if (attachmentsJson.length > 0) existing.attachments_json = attachmentsJson;
+    if (msg.imap_uid != null) existing.imap_uid = msg.imap_uid;
+    if (msg.imap_folder) existing.imap_folder = msg.imap_folder;
     existing.recipient_email = msg.recipient_email;
     if ((msg.body_text || '').length > (existing.body_text || '').length) {
       existing.body_text = msg.body_text;
     }
-    if (updateUnreadOnConflict) existing.unread = msg.unread;
+    if (updateUnreadOnConflict) {
+      existing.unread = msg.unread;
+      if (typeof msg.flagged === 'boolean') existing.flagged = msg.flagged;
+    }
   } else {
     memoryUniboxMessages.unshift({
-      id: memoryUniboxMessages.length + 1,
+      id: memoryUniboxMessages.length ? Math.max(...memoryUniboxMessages.map((m) => Number(m.id) || 0)) + 1 : 1,
       ...msg,
+      sender_name: senderName,
+      cc_emails: ccEmails,
+      flagged: Boolean(msg.flagged),
+      pinned: Boolean(msg.pinned),
+      important: Boolean(msg.important),
+      category,
+      snoozed_until: null,
+      attachments_json: attachmentsJson,
+      replied: Boolean(msg.replied),
       message_id: scopedMessageId,
       thread_id: preservedThreadId,
       date: msg.date.toISOString()
@@ -2187,7 +2546,24 @@ async function upsertVerifiedLead(lead: {
 }
 
 // Function to send email via SMTP, append to IMAP Sent, and save to unibox_messages
-async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subjectRaw: string, htmlRaw: string, mergeData: any = {}, fromAliasEmail?: string) {
+async function sendAndLogEmail(
+  senderEmail: string,
+  recipientEmail: string,
+  subjectRaw: string,
+  htmlRaw: string,
+  mergeData: any = {},
+  fromAliasEmail?: string,
+  options: {
+    plainTextOnly?: boolean;
+    trackOpens?: boolean;
+    cc?: string;
+    bcc?: string;
+    inReplyTo?: string;
+    references?: string;
+    threadId?: string;
+    attachments?: Array<{ filename: string; contentType?: string; contentBase64: string }>;
+  } = {}
+) {
   let inbox: any = null;
   if (dbConnected) {
     try {
@@ -2219,8 +2595,32 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
   const subject = applyMergeTags(subjectRaw, mergeData);
   const html = applyMergeTags(htmlRaw, mergeData);
   const text = htmlToPlainText(html);
+  const plainTextOnly = Boolean(options?.plainTextOnly);
   const senderDomain = effectiveFrom.split('@')[1] || 'myclass.website';
   const generatedMessageId = `<${crypto.randomUUID()}@${senderDomain}>`;
+
+  // Validate optional attachments (max 10 MB decoded total)
+  const compiledAttachments: Array<{ filename: string; content: Buffer; contentType: string }> = [];
+  const attachmentMeta: Array<{ filename: string; contentType: string; size: number; partIndex: number }> = [];
+  if (Array.isArray(options?.attachments) && options.attachments.length > 0) {
+    let totalBytes = 0;
+    for (let i = 0; i < Math.min(options.attachments.length, 10); i++) {
+      const att = options.attachments[i];
+      if (!att?.filename || !att?.contentBase64) continue;
+      const safeName = String(att.filename).replace(/[^\w.\- ()]/g, '_').slice(0, 140);
+      const buf = Buffer.from(String(att.contentBase64).replace(/^data:[^;]+;base64,/, ''), 'base64');
+      totalBytes += buf.length;
+      if (totalBytes > 10 * 1024 * 1024) {
+        throw new Error('Total attachment size exceeds the 10 MB limit.');
+      }
+      const ctype = String(att.contentType || 'application/octet-stream').slice(0, 120);
+      compiledAttachments.push({ filename: safeName, content: buf, contentType: ctype });
+      attachmentMeta.push({ filename: safeName, contentType: ctype, size: buf.length, partIndex: i });
+    }
+  }
+
+  const ccClean = options?.cc ? String(options.cc).trim() : '';
+  const bccClean = options?.bcc ? String(options.bcc).trim() : '';
 
   const smtpHost = inbox?.host || STALWART_HOST;
   const smtpPort = Number(inbox?.port) || STALWART_SMTP_PORT;
@@ -2228,7 +2628,7 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
     ? String(inbox.security_mode).toUpperCase() === 'SSL/TLS'
     : smtpPort === 465;
 
-  console.log(`[SMTP] Sending email from ${effectiveFrom} (auth: ${authUser}) to ${recipientEmail} via ${smtpHost}:${smtpPort} (${smtpSecure ? 'SSL/TLS' : 'STARTTLS'}, secure: ${smtpSecure})`);
+  console.log(`[SMTP] Sending ${plainTextOnly ? 'PLAIN-TEXT' : 'HTML'} email from ${effectiveFrom} (auth: ${authUser}) to ${recipientEmail} via ${smtpHost}:${smtpPort} (${smtpSecure ? 'SSL/TLS' : 'STARTTLS'})`);
 
   const createSmtpTransporter = () =>
     nodemailer.createTransport({
@@ -2243,25 +2643,38 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
       tls: { rejectUnauthorized: false, servername: smtpHost }
     });
 
-  const mailOptions = {
+  const envelopeTo = [recipientEmail, ...(ccClean ? ccClean.split(',') : []), ...(bccClean ? bccClean.split(',') : [])]
+    .map((s) => s.trim())
+    .filter((s) => s.includes('@'));
+
+  const mailOptions: any = {
     from: inbox?.sender_name && effectiveFrom.toLowerCase() === accountEmail.toLowerCase()
       ? `"${inbox.sender_name}" <${effectiveFrom}>`
       : effectiveFrom,
     replyTo: effectiveFrom,
     to: recipientEmail,
+    ...(ccClean ? { cc: ccClean } : {}),
+    ...(bccClean ? { bcc: bccClean } : {}),
     subject,
-    html,
     text,
     messageId: generatedMessageId,
+    ...(options?.inReplyTo ? { inReplyTo: options.inReplyTo } : {}),
+    ...(options?.references ? { references: options.references } : {}),
+    ...(compiledAttachments.length > 0 ? { attachments: compiledAttachments } : {}),
     envelope: {
       from: effectiveFrom,
-      to: recipientEmail
-    },
-    headers: {
-      'List-Unsubscribe': `<mailto:${effectiveFrom}?subject=Unsubscribe>`,
-      'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'
+      to: envelopeTo.length > 0 ? envelopeTo : recipientEmail
     }
   };
+  if (!plainTextOnly) {
+    mailOptions.html = html;
+    if (!options?.inReplyTo) {
+      mailOptions.headers = {
+        'List-Unsubscribe': `<mailto:${effectiveFrom}?subject=Unsubscribe>`,
+        'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'
+      };
+    }
+  }
 
   let info: any;
   for (let attempt = 1; attempt <= 2; attempt++) {
@@ -2294,51 +2707,54 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
   }
 
   const messageId = info.messageId || generatedMessageId;
-  const threadId = messageId;
+  const threadId = options?.threadId || computeThreadKey({ inReplyTo: options?.inReplyTo, references: options?.references }, subject, accountEmail, messageId);
   const smtpResponse = info.response || '250 OK';
 
-  // 1. Build raw RFC-822 MIME message using MailComposer and append to IMAP Sent folder
-  try {
-    const mail = new MailComposer({
-      from: effectiveFrom,
-      to: recipientEmail,
-      subject,
-      html,
-      text,
-      messageId
-    });
-    const rawMessage = await new Promise<Buffer>((resolve, reject) => {
-      mail.compile().build((err, msg) => {
-        if (err) reject(err);
-        else resolve(msg);
-      });
-    });
-
-    const imap = new ImapFlow({
-      host: inbox?.imap_host || STALWART_HOST,
-      port: Number(inbox?.imap_port) || STALWART_IMAP_PORT,
-      secure: true,
-      auth: { user: authUser, pass },
-      tls: { rejectUnauthorized: false },
-      logger: false
-    });
-    await imap.connect();
-    
-    // Find sent folder dynamically or fallback to 'Sent'
-    let sentFolder = 'Sent';
+  // 1. Build raw RFC-822 MIME message using MailComposer and append to IMAP Sent folder (Gmail auto-saves Sent via SMTP)
+  const provider = inferAccountProvider(accountEmail, smtpHost, inbox?.imap_host);
+  if (provider !== 'gmail') {
     try {
-      const mailboxes = await imap.list();
-      const found = mailboxes.find((m: any) => m.specialUse === '\\Sent' || /sent/i.test(m.name));
-      if (found) sentFolder = found.path || found.name;
-    } catch {
-      // fallback
-    }
+      const mail = new MailComposer({
+        from: effectiveFrom,
+        to: recipientEmail,
+        ...(ccClean ? { cc: ccClean } : {}),
+        subject,
+        ...(plainTextOnly ? {} : { html }),
+        text,
+        messageId,
+        ...(options?.inReplyTo ? { inReplyTo: options.inReplyTo } : {}),
+        ...(options?.references ? { references: options.references } : {}),
+        ...(compiledAttachments.length > 0 ? { attachments: compiledAttachments } : {})
+      });
+      const rawMessage = await new Promise<Buffer>((resolve, reject) => {
+        mail.compile().build((err, msg) => {
+          if (err) reject(err);
+          else resolve(msg);
+        });
+      });
 
-    await imap.append(sentFolder, rawMessage, ['\\Seen']);
-    await imap.logout();
-    console.log(`[IMAP] Appended sent message to folder '${sentFolder}' for ${accountEmail}`);
-  } catch (imapErr: any) {
-    console.warn(`[IMAP Append Warning]:`, imapErr.message);
+      const imap = await connectImapClient(
+        inbox?.imap_host || STALWART_HOST,
+        Number(inbox?.imap_port) || STALWART_IMAP_PORT,
+        authUser,
+        pass
+      );
+
+      let sentFolder = 'Sent';
+      try {
+        const mailboxes = await imap.list();
+        const found = mailboxes.find((m: any) => m.specialUse === '\\Sent' || /sent/i.test(m.name));
+        if (found) sentFolder = found.path || found.name;
+      } catch {
+        // fallback
+      }
+
+      await imap.append(sentFolder, rawMessage, ['\\Seen']);
+      await imap.logout();
+      console.log(`[IMAP] Appended sent message to folder '${sentFolder}' for ${accountEmail}`);
+    } catch (imapErr: any) {
+      console.warn(`[IMAP Append Warning]:`, imapErr.message);
+    }
   }
 
   // 2. Insert record into PostgreSQL unibox_messages table (or dev fallback)
@@ -2347,7 +2763,9 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
       message_id: messageId,
       thread_id: threadId,
       sender_email: effectiveFrom,
+      sender_name: inbox?.sender_name || null,
       recipient_email: recipientEmail,
+      cc_emails: ccClean || null,
       subject,
       body_html: html,
       body_text: text,
@@ -2355,29 +2773,94 @@ async function sendAndLogEmail(senderEmail: string, recipientEmail: string, subj
       folder: 'sent',
       account_email: accountEmail,
       date: new Date(),
-      unread: false
+      unread: false,
+      category: 'primary',
+      in_reply_to: options?.inReplyTo || null,
+      references_header: options?.references || null,
+      attachments_json: attachmentMeta
     }, false);
   } catch (dbErr: any) {
     console.warn(`[DB Insert Warning]:`, dbErr.message);
   }
 
-  return { success: true, messageId, smtpResponse, accepted, rejected };
+  return { success: true, messageId, threadId, smtpResponse, accepted, rejected };
 }
 
 // IMAP Sync Function for background sync and manual /api/unibox/sync
 const imapAccountBackoffUntil = new Map<string, number>();
+const imapAccountErrors = new Map<string, { email: string; error: string; at: string }>();
+
 const clearImapBackoff = (email?: string) => {
   if (!email) {
     imapAccountBackoffUntil.clear();
+    imapAccountErrors.clear();
     return;
   }
   const needle = email.trim().toLowerCase();
   for (const key of Array.from(imapAccountBackoffUntil.keys())) {
     if (key.endsWith(`:${needle}`)) imapAccountBackoffUntil.delete(key);
   }
+  imapAccountErrors.delete(needle);
 };
 
-async function syncAllInboxes(force = false) {
+const isMajorCloudImapHost = (host: string): boolean => {
+  const h = host.trim().toLowerCase();
+  return (
+    h.includes('gmail.com') ||
+    h.includes('googlemail.com') ||
+    h.includes('yahoo.com') ||
+    h.includes('outlook.') ||
+    h.includes('office365.') ||
+    h.includes('hotmail.') ||
+    h.includes('live.com') ||
+    h.includes('icloud.com') ||
+    h.includes('me.com')
+  );
+};
+
+async function connectImapClient(imapHost: string, imapPort: number, imapUser: string, pass: string): Promise<ImapFlow> {
+  const createClient = (user: string) => {
+    const client = new ImapFlow({
+      host: imapHost,
+      port: imapPort,
+      secure: imapPort !== 143,
+      connectionTimeout: 12000,
+      greetingTimeout: 12000,
+      auth: { user, pass },
+      tls: { rejectUnauthorized: false, servername: imapHost },
+      logger: false
+    });
+    client.on('error', () => {
+      // Handled cleanly by try/catch around connect/sync
+    });
+    return client;
+  };
+
+  const primary = createClient(imapUser);
+  try {
+    await primary.connect();
+    return primary;
+  } catch (err: any) {
+    try { primary.close(); } catch { /* ignore */ }
+    const isAuthErr = Boolean(err?.authenticationFailed) || /auth|credential|login|invalid/i.test(String(err?.responseText || err?.message || ''));
+    // Stalwart and some custom IMAP servers may authenticate principals by local-part username
+    if (isAuthErr && imapUser.includes('@') && !isMajorCloudImapHost(imapHost)) {
+      const localPart = imapUser.split('@')[0].trim();
+      if (localPart) {
+        const fallback = createClient(localPart);
+        try {
+          await fallback.connect();
+          return fallback;
+        } catch {
+          try { fallback.close(); } catch { /* ignore */ }
+        }
+      }
+    }
+    throw err;
+  }
+}
+
+async function syncAllInboxes(force = false, targetAccountEmail?: string) {
   let inboxes: any[] = [];
   if (dbConnected) {
     try {
@@ -2387,15 +2870,19 @@ async function syncAllInboxes(force = false) {
       console.warn('[IMAP Sync DB Warning]: Unable to load sending_inboxes from PostgreSQL:', dbErr.message);
       dbConnected = false;
       dbLastError = dbErr.message;
-      return { syncedAccounts: 0, skipped: true, reason: 'Database unavailable' };
+      return { syncedAccounts: 0, errors: 0, skipped: true, reason: 'Database unavailable' };
     }
   } else {
     inboxes = memoryInboxes;
   }
 
+  if (targetAccountEmail) {
+    const needle = targetAccountEmail.trim().toLowerCase();
+    inboxes = inboxes.filter((i) => String(i.email || '').trim().toLowerCase() === needle);
+  }
+
   const configuredAliases = await getConfiguredAliases();
   const knownAliasEmails = new Set<string>(configuredAliases.map((a) => String(a.alias_email || '').trim().toLowerCase()).filter(Boolean));
-  // Also include any sending_inboxes where email !== user_name (alias added as a sending account)
   for (const inbox of inboxes) {
     if (inbox.email && inbox.user_name && inbox.email.toLowerCase() !== inbox.user_name.toLowerCase()) {
       knownAliasEmails.add(inbox.email.toLowerCase());
@@ -2408,90 +2895,94 @@ async function syncAllInboxes(force = false) {
   });
 
   if (configuredInboxes.length === 0) {
-    return { syncedAccounts: 0, skipped: true, reason: 'No mailbox passwords configured' };
+    return { syncedAccounts: 0, errors: 0, skipped: true, reason: 'No mailbox passwords configured' };
   }
 
   let syncedAccounts = 0;
+  let errorCount = 0;
   const syncedImapKeys = new Set<string>();
 
-  for (const inbox of configuredInboxes) {
+  const syncSingleInbox = async (inbox: any) => {
     const email = inbox.email;
+    const emailLower = String(email || '').trim().toLowerCase();
     const imapHost = (inbox.imap_host || STALWART_HOST).trim();
     const imapPort = Number(inbox.imap_port) || STALWART_IMAP_PORT;
     const imapUser = (inbox.user_name || email).trim();
     const pass = (inbox.pass_encrypted ? decrypt(inbox.pass_encrypted) : '') || getMailPassword(email) || getMailPassword(imapUser);
-    if (!pass) continue;
+    if (!pass) return;
 
-    // Deduplicate if multiple aliases share the same physical IMAP mailbox login
     const imapKey = `${imapHost.toLowerCase()}:${imapPort}:${imapUser.toLowerCase()}`;
-    if (syncedImapKeys.has(imapKey)) continue;
+    if (syncedImapKeys.has(imapKey)) return;
     syncedImapKeys.add(imapKey);
 
-    // Back off after an auth/connection failure so background sync never triggers Stalwart Fail2Ban
     const backoffUntil = imapAccountBackoffUntil.get(imapKey) || 0;
-    if (!force && backoffUntil > Date.now()) continue;
+    if (!force && backoffUntil > Date.now()) return;
 
     try {
-      const client = new ImapFlow({
-        host: imapHost,
-        port: imapPort,
-        secure: true,
-        auth: { user: imapUser, pass },
-        tls: { rejectUnauthorized: false, servername: imapHost },
-        logger: false
-      });
-      client.on('error', () => {
-        // Handled cleanly by try/catch around connect/sync
-      });
-
-      await client.connect();
+      const client = await connectImapClient(imapHost, imapPort, imapUser, pass);
       const mailboxes = await client.list();
 
-      // Categorize ALL folders so custom/alias subfolders (e.g. INBOX/Sales, Aliases) are synced too!
       const inboxFolders: string[] = [];
       const spamFolders: string[] = [];
       const sentFolders: string[] = [];
+      const draftsFolders: string[] = [];
+      const trashFolders: string[] = [];
 
       for (const m of mailboxes) {
         const folderPath = m.path || m.name;
         const special = String(m.specialUse || '');
+        const lowerPath = String(folderPath || '').toLowerCase();
         const lowerName = String(m.name || folderPath).toLowerCase();
         const flags = m.flags ? Array.from(m.flags) : [];
         if (flags.includes('\\Noselect')) continue;
-
-        if (special === '\\Trash' || special === '\\Drafts' || /^(trash|deleted|drafts?|bin)$/i.test(lowerName)) {
+        if (special === '\\All' || special === '\\Flagged' || special === '\\Important' || /\[gmail\]\/(all mail|starred|important)/i.test(lowerPath)) {
           continue;
         }
-        if (special === '\\Sent' || /(^|[/.])sent( items| messages)?$/i.test(folderPath)) {
+
+        if (special === '\\Trash' || /^(trash|deleted|deleted items|bin)$/i.test(lowerName) || /\[gmail\]\/(trash|bin)/i.test(lowerPath)) {
+          if (!trashFolders.includes(folderPath)) trashFolders.push(folderPath);
+        } else if (special === '\\Drafts' || /^drafts?$/i.test(lowerName) || /\[gmail\]\/drafts/i.test(lowerPath)) {
+          if (!draftsFolders.includes(folderPath)) draftsFolders.push(folderPath);
+        } else if (special === '\\Sent' || /(^|[/.])sent( items| messages| mail)?$/i.test(folderPath)) {
           if (!sentFolders.includes(folderPath)) sentFolders.push(folderPath);
         } else if (special === '\\Junk' || /(junk|spam|bulk)/i.test(folderPath)) {
           if (!spamFolders.includes(folderPath)) spamFolders.push(folderPath);
-        } else {
-          // Includes INBOX and any custom/Sieve/alias subfolders
+        } else if (special === '\\Inbox' || /^inbox$/i.test(lowerName) || /^inbox[/.]/i.test(lowerPath)) {
           if (!inboxFolders.includes(folderPath)) inboxFolders.push(folderPath);
         }
       }
 
       if (inboxFolders.length === 0) inboxFolders.push('INBOX');
-      if (sentFolders.length === 0) sentFolders.push('Sent');
 
-      // Fetch INBOX + custom/alias subfolders
-      for (const folderPath of inboxFolders) {
+      const fetchFolderMessages = async (
+        folderPath: string,
+        logicalFolder: 'inbox' | 'spam' | 'sent' | 'drafts' | 'trash',
+        directionDefault: 'inbound' | 'outbound',
+        maxFetch: number,
+        updateUnread: boolean
+      ) => {
         try {
           const lock = await client.getMailboxLock(folderPath);
           try {
             const mailbox = client.mailbox;
             const total = mailbox && typeof mailbox === 'object' && 'exists' in mailbox ? Number((mailbox as any).exists) || 0 : 0;
-            const start = Math.max(1, total - 49);
+            const start = Math.max(1, total - (maxFetch - 1));
             if (total > 0) {
               for await (const msg of client.fetch(`${start}:*`, { envelope: true, source: true, uid: true, flags: true })) {
                 if (!msg.source) continue;
                 const parsed: any = await simpleParser(msg.source as any);
-                const msgId = parsed.messageId || `msg-${folderPath}-${msg.uid}-${email}`;
-                const fromEmail = parsed.from?.value?.[0]?.address || parsed.from?.text || 'mailer-daemon';
-                const toEmail = resolveDeliveredRecipient(parsed, email, knownAliasEmails);
+                const msgId = parsed.messageId || `${logicalFolder}-${folderPath}-${msg.uid}-${email}`;
+                const fromObj = parsed.from?.value?.[0];
+                const fromEmail = fromObj?.address || parsed.from?.text || (directionDefault === 'outbound' ? email : 'mailer-daemon');
+                const fromName = fromObj?.name ? String(fromObj.name).trim() : null;
+                const toEmail = directionDefault === 'outbound'
+                  ? (parsed.to?.value?.[0]?.address || email)
+                  : resolveDeliveredRecipient(parsed, email, knownAliasEmails);
+                const ccList = Array.isArray(parsed.cc?.value)
+                  ? parsed.cc.value.map((v: any) => v.address).filter(Boolean).join(', ')
+                  : '';
                 const subject = parsed.subject || 'No Subject';
-                const bodyHtml = parsed.html || parsed.text || '';
+                const bodyHtml = parsed.html || '';
                 const dsnParts = Array.isArray(parsed.attachments)
                   ? parsed.attachments
                       .filter((att: any) => /(delivery-status|rfc822-headers|message\/rfc822)/i.test(String(att?.contentType || '')) && att?.content)
@@ -2500,22 +2991,46 @@ async function syncAllInboxes(force = false) {
                   : '';
                 const bodyText = dsnParts ? `${parsed.text || ''}\n\n${dsnParts}`.trim() : (parsed.text || '');
                 const date = parsed.date ? new Date(parsed.date) : new Date();
-                const unread = !msg.flags?.has('\\Seen');
+                const unread = directionDefault === 'outbound' ? false : !msg.flags?.has('\\Seen');
+                const flagged = Boolean(msg.flags?.has('\\Flagged'));
+                const direction: 'inbound' | 'outbound' =
+                  logicalFolder === 'sent' || logicalFolder === 'drafts'
+                    ? 'outbound'
+                    : fromEmail.toLowerCase() === emailLower
+                      ? 'outbound'
+                      : 'inbound';
+                const threadId = computeThreadKey(parsed, subject, email, msgId);
+                const category = logicalFolder === 'inbox' ? classifyMessageCategory(parsed, fromEmail, subject) : 'primary';
+                const refsHeader = Array.isArray(parsed.references)
+                  ? parsed.references.join(' ')
+                  : typeof parsed.references === 'string'
+                    ? parsed.references
+                    : null;
+                const attachmentsMeta = extractAttachmentMetadata(parsed);
 
                 await upsertUniboxMessage({
                   message_id: msgId,
-                  thread_id: msgId,
+                  thread_id: threadId,
                   sender_email: fromEmail,
+                  sender_name: fromName,
                   recipient_email: toEmail,
+                  cc_emails: ccList || null,
                   subject,
-                  body_html: bodyHtml,
+                  body_html: bodyHtml || bodyText,
                   body_text: bodyText,
-                  direction: 'inbound',
-                  folder: 'inbox',
+                  direction,
+                  folder: logicalFolder,
                   account_email: email,
                   date,
-                  unread
-                }, true);
+                  unread,
+                  flagged,
+                  category,
+                  in_reply_to: parsed.inReplyTo ? String(parsed.inReplyTo) : null,
+                  references_header: refsHeader,
+                  attachments_json: attachmentsMeta,
+                  imap_uid: typeof msg.uid === 'number' ? msg.uid : null,
+                  imap_folder: folderPath
+                }, updateUnread);
               }
             }
           } finally {
@@ -2524,121 +3039,40 @@ async function syncAllInboxes(force = false) {
         } catch (err: any) {
           console.warn(`[IMAP Sync Folder '${folderPath}' Warning for ${email}]:`, err.message);
         }
-      }
+      };
 
-      // Fetch Spam / Junk
-      for (const spamPath of spamFolders) {
-        try {
-          const lock = await client.getMailboxLock(spamPath);
-          try {
-            const mailbox = client.mailbox;
-            const total = mailbox && typeof mailbox === 'object' && 'exists' in mailbox ? Number((mailbox as any).exists) || 0 : 0;
-            const start = Math.max(1, total - 49);
-            if (total > 0) {
-              for await (const msg of client.fetch(`${start}:*`, { envelope: true, source: true, uid: true, flags: true })) {
-                if (!msg.source) continue;
-                const parsed: any = await simpleParser(msg.source as any);
-                const msgId = parsed.messageId || `spam-${msg.uid}-${email}`;
-                const fromEmail = parsed.from?.value?.[0]?.address || parsed.from?.text || 'mailer-daemon';
-                const toEmail = resolveDeliveredRecipient(parsed, email, knownAliasEmails);
-                const subject = parsed.subject || 'No Subject';
-                const bodyHtml = parsed.html || parsed.text || '';
-                const dsnParts = Array.isArray(parsed.attachments)
-                  ? parsed.attachments
-                      .filter((att: any) => /(delivery-status|rfc822-headers|message\/rfc822)/i.test(String(att?.contentType || '')) && att?.content)
-                      .map((att: any) => Buffer.isBuffer(att.content) ? att.content.toString('utf8').slice(0, 8192) : String(att.content).slice(0, 8192))
-                      .join('\n\n')
-                  : '';
-                const bodyText = dsnParts ? `${parsed.text || ''}\n\n${dsnParts}`.trim() : (parsed.text || '');
-                const date = parsed.date ? new Date(parsed.date) : new Date();
-                const unread = !msg.flags?.has('\\Seen');
-
-                await upsertUniboxMessage({
-                  message_id: msgId,
-                  thread_id: msgId,
-                  sender_email: fromEmail,
-                  recipient_email: toEmail,
-                  subject,
-                  body_html: bodyHtml,
-                  body_text: bodyText,
-                  direction: 'inbound',
-                  folder: 'spam',
-                  account_email: email,
-                  date,
-                  unread
-                }, true);
-              }
-            }
-          } finally {
-            lock.release();
-          }
-        } catch (err: any) {
-          console.warn(`[IMAP Sync Spam Warning for ${email}]:`, err.message);
-        }
-      }
-
-      // Fetch Sent
-      for (const sentPath of sentFolders) {
-        try {
-          const lock = await client.getMailboxLock(sentPath);
-          try {
-            const mailbox = client.mailbox;
-            const total = mailbox && typeof mailbox === 'object' && 'exists' in mailbox ? Number((mailbox as any).exists) || 0 : 0;
-            const start = Math.max(1, total - 49);
-            if (total > 0) {
-              for await (const msg of client.fetch(`${start}:*`, { envelope: true, source: true, uid: true, flags: true })) {
-                if (!msg.source) continue;
-                const parsed: any = await simpleParser(msg.source as any);
-                const msgId = parsed.messageId || `sent-${msg.uid}-${email}`;
-                const fromEmail = parsed.from?.value?.[0]?.address || email;
-                const toEmail = parsed.to?.value?.[0]?.address || email;
-                const subject = parsed.subject || 'No Subject';
-                const bodyHtml = parsed.html || parsed.text || '';
-                const bodyText = parsed.text || '';
-                const date = parsed.date ? new Date(parsed.date) : new Date();
-
-                await upsertUniboxMessage({
-                  message_id: msgId,
-                  thread_id: msgId,
-                  sender_email: fromEmail,
-                  recipient_email: toEmail,
-                  subject,
-                  body_html: bodyHtml,
-                  body_text: bodyText,
-                  direction: 'outbound',
-                  folder: 'sent',
-                  account_email: email,
-                  date,
-                  unread: false
-                }, false);
-              }
-            }
-          } finally {
-            lock.release();
-          }
-        } catch (err: any) {
-          console.warn(`[IMAP Sync Sent Warning for ${email}]:`, err.message);
-        }
-      }
+      for (const fp of inboxFolders) await fetchFolderMessages(fp, 'inbox', 'inbound', 45, true);
+      for (const fp of spamFolders) await fetchFolderMessages(fp, 'spam', 'inbound', 30, true);
+      for (const fp of sentFolders) await fetchFolderMessages(fp, 'sent', 'outbound', 35, false);
+      for (const fp of draftsFolders) await fetchFolderMessages(fp, 'drafts', 'outbound', 20, false);
+      for (const fp of trashFolders) await fetchFolderMessages(fp, 'trash', 'inbound', 20, false);
 
       await client.logout();
       imapAccountBackoffUntil.delete(imapKey);
+      imapAccountErrors.delete(emailLower);
       syncedAccounts++;
     } catch (accErr: any) {
-      // Pause background IMAP sync for 30 minutes on failure to avoid triggering Stalwart Fail2Ban
+      errorCount++;
       imapAccountBackoffUntil.set(imapKey, Date.now() + 30 * 60_000);
-      const reason = accErr?.responseText || (accErr?.authenticationFailed ? 'Invalid IMAP credentials' : accErr?.message || 'IMAP connection failed');
-      console.log(`[IMAP Sync] Paused background retries for ${email} for 30m (${reason}).`);
+      const isAuthErr = Boolean(accErr?.authenticationFailed) || /auth|credential|login|invalid/i.test(String(accErr?.responseText || accErr?.message || ''));
+      const reason = isAuthErr
+        ? `IMAP login rejected by ${imapHost} — check the mailbox password (or App Password) in Mail Accounts and retry.`
+        : String(accErr?.responseText || accErr?.message || `Unable to reach ${imapHost}:${imapPort}`);
+      imapAccountErrors.set(emailLower, { email, error: reason.slice(0, 220), at: new Date().toISOString() });
     }
-    if (inboxes.length > 10) {
-      await new Promise((r) => setTimeout(r, 250));
-    }
+  };
+
+  // Run up to 3 accounts concurrently so 30–100+ mailboxes sync fast without overloading the host
+  const CONCURRENCY = 3;
+  for (let i = 0; i < configuredInboxes.length; i += CONCURRENCY) {
+    const batch = configuredInboxes.slice(i, i + CONCURRENCY);
+    await Promise.all(batch.map((inbox) => syncSingleInbox(inbox)));
   }
 
   if (syncedAccounts > 0) {
     console.log(`[IMAP Sync] Completed sync for ${syncedAccounts} inbox(es).`);
   }
-  return { syncedAccounts, skipped: false };
+  return { syncedAccounts, errors: errorCount, skipped: false };
 }
 
 // =========================================================================
@@ -3417,12 +3851,23 @@ const DEFAULT_WARMUP_RULES = [
   },
   {
     rule_key: 'warmup_header_filter',
-    name: 'Warmup Identifier & Inbox Organization',
-    description: 'Tags every warmup email with X-Outreach-Warmup headers and a subtle reference code so you can filter warmup mail out of primary inbox views.',
+    name: 'Stealth Mode (Zero Warmup Headers or Tags)',
+    description: 'Sends completely clean plain-text emails with zero custom warmup headers or [OSW] subject codes, tracking threads invisibly in PostgreSQL by standard Message-ID.',
     trigger_event: 'on_send',
-    condition_label: 'All outgoing peer warmup emails',
-    action_type: 'tag_and_organize',
+    condition_label: 'All outgoing stealth warmup emails',
+    action_type: 'stealth_track',
     threshold_value: 1,
+    enabled: true,
+    is_system: true
+  },
+  {
+    rule_key: 'auto_shield_spam',
+    name: 'Auto-Shield Spam Protection',
+    description: 'Automatically flags a mailbox as Needs Recovery and shields it from real campaigns when recent seed placement shows >15% Spam across 5+ checks.',
+    trigger_event: 'on_spam_rate_high',
+    condition_label: 'Seed Spam rate > 15% (min 5 checks)',
+    action_type: 'shield_from_campaigns',
+    threshold_value: 15,
     enabled: true,
     is_system: true
   }
@@ -3480,7 +3925,12 @@ function createDefaultWarmupConfig(email: string, id = 1) {
     send_window_end: '18:00',
     timezone: 'America/New_York',
     weekdays_only: false,
-    warmup_tag: 'OSW',
+    warmup_tag: 'STEALTH',
+    inbox_landed: 0,
+    promotions_landed: 0,
+    spam_landed: 0,
+    readiness_status: 'warming_up',
+    auto_shield_paused: false,
     last_reset_date: today,
     last_run_at: null,
     updated_at: new Date().toISOString()
@@ -3621,12 +4071,137 @@ async function getWarmupTemplates(): Promise<any[]> {
   return [...memoryWarmupTemplates];
 }
 
-async function getWarmupPeers(): Promise<any[]> {
-  if (dbConnected) {
-    const { rows } = await pool.query('SELECT * FROM warmup_seed_peers ORDER BY id DESC');
-    return rows;
+const MAIL_PROVIDER_PRESETS: Record<string, {
+  provider: string;
+  smtpHost: string;
+  smtpPort: number;
+  securityMode: 'SSL/TLS' | 'STARTTLS';
+  imapHost: string;
+  imapPort: number;
+}> = {
+  gmail: {
+    provider: 'Gmail',
+    smtpHost: 'smtp.gmail.com',
+    smtpPort: 465,
+    securityMode: 'SSL/TLS',
+    imapHost: 'imap.gmail.com',
+    imapPort: 993
+  },
+  outlook: {
+    provider: 'Outlook',
+    smtpHost: 'smtp-mail.outlook.com',
+    smtpPort: 587,
+    securityMode: 'STARTTLS',
+    imapHost: 'outlook.office365.com',
+    imapPort: 993
+  },
+  yahoo: {
+    provider: 'Yahoo',
+    smtpHost: 'smtp.mail.yahoo.com',
+    smtpPort: 465,
+    securityMode: 'SSL/TLS',
+    imapHost: 'imap.mail.yahoo.com',
+    imapPort: 993
   }
-  return [...memoryWarmupPeers];
+};
+
+function inferSeedProviderPreset(email: string, explicitProvider?: string) {
+  const lowerProv = String(explicitProvider || '').trim().toLowerCase();
+  const domain = String(email || '').split('@')[1]?.toLowerCase() || '';
+  if (lowerProv.includes('gmail') || lowerProv.includes('google') || /gmail\.com|googlemail\.com/i.test(domain)) {
+    return MAIL_PROVIDER_PRESETS.gmail;
+  }
+  if (lowerProv.includes('outlook') || lowerProv.includes('microsoft') || lowerProv.includes('hotmail') || /outlook\.|hotmail\.|live\.|msn\./i.test(domain)) {
+    return MAIL_PROVIDER_PRESETS.outlook;
+  }
+  if (lowerProv.includes('yahoo') || /yahoo\.|ymail\.|aol\./i.test(domain)) {
+    return MAIL_PROVIDER_PRESETS.yahoo;
+  }
+  return {
+    provider: explicitProvider && explicitProvider.trim() ? explicitProvider.trim().slice(0, 60) : 'Custom SMTP',
+    smtpHost: domain ? `mail.${domain}` : STALWART_HOST,
+    smtpPort: 465,
+    securityMode: 'SSL/TLS' as const,
+    imapHost: domain ? `mail.${domain}` : STALWART_HOST,
+    imapPort: 993
+  };
+}
+
+function isSafeExternalMailHost(rawHost: string): boolean {
+  const host = String(rawHost || '').trim().toLowerCase();
+  if (!host || host.length > 253 || !host.includes('.')) return false;
+  if (!/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])$/i.test(host)) return false;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal' ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^0\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function sanitizeSeedPeer(p: any) {
+  if (!p) return null;
+  const { pass_encrypted, ...rest } = p;
+  return {
+    ...rest,
+    has_password: Boolean(pass_encrypted && String(pass_encrypted).length > 0),
+    daily_reply_limit: Number(rest.daily_reply_limit) || 15,
+    replies_today: Number(rest.replies_today) || 0,
+    smtp_port: Number(rest.smtp_port) || 465,
+    imap_port: Number(rest.imap_port) || 993,
+    security_mode: rest.security_mode || (Number(rest.smtp_port) === 587 ? 'STARTTLS' : 'SSL/TLS')
+  };
+}
+
+function computeWarmupReadiness(cfg: any): {
+  readiness_status: 'ready' | 'warming_up' | 'needs_recovery';
+  placement_score: number | null;
+  total_checked: number;
+} {
+  const inbox = Number(cfg?.inbox_landed) || 0;
+  const promo = Number(cfg?.promotions_landed) || 0;
+  const spam = Number(cfg?.spam_landed) || 0;
+  const total = inbox + promo + spam;
+  const score = total > 0 ? Math.round(((inbox + promo * 0.6) / total) * 100) : null;
+  const spamPct = total > 0 ? (spam / total) * 100 : 0;
+
+  if (cfg?.auto_shield_paused || (total >= 5 && spamPct > 15)) {
+    return { readiness_status: 'needs_recovery', placement_score: score, total_checked: total };
+  }
+  const warmupDay = Number(cfg?.warmup_day) || 1;
+  if ((total >= 5 && (score ?? 0) >= 85 && warmupDay >= 7) || (warmupDay >= 14 && (score === null || score >= 85))) {
+    return { readiness_status: 'ready', placement_score: score, total_checked: total };
+  }
+  return { readiness_status: 'warming_up', placement_score: score, total_checked: total };
+}
+
+async function getWarmupPeers(includeEncrypted = false): Promise<any[]> {
+  const today = new Date().toISOString().slice(0, 10);
+  if (dbConnected) {
+    await pool.query(
+      `UPDATE warmup_seed_peers SET replies_today = 0, last_reset_date = $1 WHERE last_reset_date IS DISTINCT FROM $1`,
+      [today]
+    );
+    const { rows } = await pool.query('SELECT * FROM warmup_seed_peers ORDER BY id DESC');
+    return includeEncrypted ? rows : rows.map(sanitizeSeedPeer);
+  }
+  memoryWarmupPeers.forEach((p) => {
+    if (p.last_reset_date !== today) {
+      p.replies_today = 0;
+      p.last_reset_date = today;
+    }
+  });
+  return includeEncrypted ? [...memoryWarmupPeers] : memoryWarmupPeers.map(sanitizeSeedPeer);
 }
 
 async function getWarmupLogs(limit = 150): Promise<any[]> {
@@ -3738,96 +4313,358 @@ async function sendWarmupSmtpEmail(params: {
   toEmail: string;
   subject: string;
   bodyText: string;
-  warmupTag: string;
+  warmupTag?: string;
   inReplyTo?: string;
+  seedCredentials?: {
+    email: string;
+    senderName?: string;
+    pass: string;
+    host: string;
+    port: number;
+    securityMode: string;
+    imapHost?: string;
+    imapPort?: number;
+  };
 }) {
-  const creds = await resolveInboxCredentials(params.fromEmail);
+  const creds = params.seedCredentials
+    ? {
+        email: params.seedCredentials.email,
+        userName: params.seedCredentials.email,
+        senderName: params.seedCredentials.senderName || params.seedCredentials.email.split('@')[0],
+        pass: params.seedCredentials.pass,
+        host: params.seedCredentials.host,
+        port: params.seedCredentials.port,
+        securityMode: params.seedCredentials.securityMode,
+        imapHost: params.seedCredentials.imapHost || '',
+        imapPort: params.seedCredentials.imapPort || 993
+      }
+    : await resolveInboxCredentials(params.fromEmail);
+
   if (!creds.pass) {
-    throw new Error(`Missing mailbox password for ${creds.email}. Set MAIL_PASS_* env variable or add credentials in Inboxes.`);
+    throw new Error(`Missing mailbox password for ${creds.email}. Add an App Password or mailbox credential first.`);
   }
 
-  const refCode = `[${params.warmupTag || 'OSW'}-${Math.random().toString(36).slice(2, 6).toUpperCase()}]`;
+  // STEALTH MODE: Zero [OSW-XXXX] subject tags and zero X-Outreach-Warmup headers.
+  // Emails look 100% identical to genuine 1-to-1 human plain-text correspondence.
   const finalSubject = params.inReplyTo
     ? (params.subject.startsWith('Re:') ? params.subject : `Re: ${params.subject}`)
-    : `${params.subject} ${refCode}`;
-  const html = formatBodyToHtml(params.bodyText);
+    : params.subject;
 
-  const smtpSecure = creds.securityMode === 'SSL/TLS';
+  const smtpSecure = String(creds.securityMode || '').toUpperCase() === 'SSL/TLS' || Number(creds.port) === 465;
+  const senderDomain = creds.email.split('@')[1] || 'myclass.website';
+  const generatedMessageId = `<${crypto.randomUUID()}@${senderDomain}>`;
+
   const transporter = nodemailer.createTransport({
     host: creds.host,
     port: creds.port,
     secure: smtpSecure,
     requireTLS: !smtpSecure,
+    connectionTimeout: 12000,
+    greetingTimeout: 12000,
+    socketTimeout: 18000,
     auth: { user: creds.userName || creds.email, pass: creds.pass },
     tls: { rejectUnauthorized: false, servername: creds.host }
   });
 
-  await transporter.verify();
-
-  const headers: Record<string, string> = {
-    'X-Outreach-Warmup': 'true',
-    'X-Warmup-Tag': params.warmupTag || 'OSW'
-  };
+  const headers: Record<string, string> = {};
   if (params.inReplyTo) {
     headers['In-Reply-To'] = params.inReplyTo;
     headers['References'] = params.inReplyTo;
   }
 
-  const info = await transporter.sendMail({
-    from: `"${creds.senderName}" <${creds.email}>`,
-    to: params.toEmail,
-    subject: finalSubject,
-    text: params.bodyText,
-    html,
-    headers
-  });
-
-  const messageId = info.messageId || `<warmup.${Date.now()}.${Math.random().toString(36).slice(2)}@myclass.website>`;
-
-  // Append to IMAP Sent folder (best effort)
+  let info: any;
   try {
-    const mail = new MailComposer({
+    info = await transporter.sendMail({
       from: `"${creds.senderName}" <${creds.email}>`,
       to: params.toEmail,
       subject: finalSubject,
       text: params.bodyText,
-      html,
-      messageId,
-      headers
+      messageId: generatedMessageId,
+      ...(Object.keys(headers).length > 0 ? { headers } : {})
     });
-    const rawMessage = await new Promise<Buffer>((resolve, reject) => {
-      mail.compile().build((err, msg) => (err ? reject(err) : resolve(msg)));
-    });
-    const imap = new ImapFlow({
-      host: creds.imapHost,
-      port: creds.imapPort,
-      secure: true,
-      auth: { user: creds.email, pass: creds.pass },
-      tls: { rejectUnauthorized: false },
-      logger: false
-    });
-    await imap.connect();
-    let sentFolder = 'Sent';
+  } finally {
     try {
-      const boxes = await imap.list();
-      const found = boxes.find((m: any) => m.specialUse === '\\Sent' || /sent/i.test(m.name));
-      if (found) sentFolder = found.path || found.name;
+      transporter.close();
     } catch {
-      // default Sent
+      // ignore
     }
-    await imap.append(sentFolder, rawMessage, ['\\Seen']);
-    await imap.logout();
-  } catch (imapErr: any) {
-    console.warn(`[Warmup IMAP Append Warning for ${creds.email}]:`, imapErr.message);
+  }
+
+  const messageId = info.messageId || generatedMessageId;
+
+  // Append to Stalwart IMAP Sent folder for local sending mailboxes (Gmail/Outlook auto-save Sent on SMTP)
+  if (!params.seedCredentials && creds.imapHost) {
+    try {
+      const mail = new MailComposer({
+        from: `"${creds.senderName}" <${creds.email}>`,
+        to: params.toEmail,
+        subject: finalSubject,
+        text: params.bodyText,
+        messageId,
+        ...(Object.keys(headers).length > 0 ? { headers } : {})
+      });
+      const rawMessage = await new Promise<Buffer>((resolve, reject) => {
+        mail.compile().build((err, msg) => (err ? reject(err) : resolve(msg)));
+      });
+      const imap = new ImapFlow({
+        host: creds.imapHost,
+        port: creds.imapPort,
+        secure: true,
+        auth: { user: creds.email, pass: creds.pass },
+        tls: { rejectUnauthorized: false },
+        logger: false
+      });
+      await imap.connect();
+      let sentFolder = 'Sent';
+      try {
+        const boxes = await imap.list();
+        const found = boxes.find((m: any) => m.specialUse === '\\Sent' || /sent/i.test(m.name));
+        if (found) sentFolder = found.path || found.name;
+      } catch {
+        // default Sent
+      }
+      await imap.append(sentFolder, rawMessage, ['\\Seen']);
+      await imap.logout();
+    } catch (imapErr: any) {
+      console.warn(`[Warmup IMAP Append Warning for ${creds.email}]:`, imapErr.message);
+    }
   }
 
   return { messageId, subject: finalSubject };
+}
+
+async function testSeedPeerConnection(peer: any): Promise<{ ok: boolean; smtpOk: boolean; imapOk: boolean; message: string }> {
+  const pass = peer?.pass_encrypted ? decrypt(peer.pass_encrypted) : '';
+  if (!pass) {
+    return { ok: false, smtpOk: false, imapOk: false, message: 'No App Password / password saved for this seed account.' };
+  }
+  const smtpHost = String(peer.smtp_host || '').trim();
+  const imapHost = String(peer.imap_host || '').trim();
+  if (!isSafeExternalMailHost(smtpHost) || !isSafeExternalMailHost(imapHost)) {
+    return { ok: false, smtpOk: false, imapOk: false, message: 'Invalid or disallowed SMTP/IMAP host.' };
+  }
+
+  let smtpOk = false;
+  let imapOk = false;
+  let smtpErrMsg = '';
+  let imapErrMsg = '';
+
+  const smtpPort = Number(peer.smtp_port) || 465;
+  const smtpSecure = String(peer.security_mode || '').toUpperCase() === 'SSL/TLS' || smtpPort === 465;
+  const transporter = nodemailer.createTransport({
+    host: smtpHost,
+    port: smtpPort,
+    secure: smtpSecure,
+    requireTLS: !smtpSecure,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    auth: { user: peer.email, pass },
+    tls: { rejectUnauthorized: false, servername: smtpHost }
+  });
+  try {
+    await transporter.verify();
+    smtpOk = true;
+  } catch (err: any) {
+    smtpErrMsg = err?.message || 'SMTP verification failed';
+  } finally {
+    try { transporter.close(); } catch {}
+  }
+
+  const imapClient = new ImapFlow({
+    host: imapHost,
+    port: Number(peer.imap_port) || 993,
+    secure: true,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    auth: { user: peer.email, pass },
+    tls: { rejectUnauthorized: false, servername: imapHost },
+    logger: false
+  });
+  try {
+    await imapClient.connect();
+    await imapClient.list();
+    imapOk = true;
+    await imapClient.logout();
+  } catch (err: any) {
+    imapErrMsg = err?.message || 'IMAP login failed';
+    try { await imapClient.logout(); } catch {}
+  }
+
+  const ok = smtpOk && imapOk;
+  const message = ok
+    ? `SMTP (${smtpHost}:${smtpPort}) & IMAP (${imapHost}:${peer.imap_port || 993}) verified.`
+    : [
+        smtpOk ? 'SMTP OK' : `SMTP failed: ${smtpErrMsg}`,
+        imapOk ? 'IMAP OK' : `IMAP failed: ${imapErrMsg}`
+      ].join(' | ');
+
+  if (dbConnected && peer.id) {
+    await pool.query(
+      `UPDATE warmup_seed_peers SET last_test_ok = $1, last_test_message = $2, last_tested_at = CURRENT_TIMESTAMP WHERE id = $3`,
+      [ok, message, peer.id]
+    );
+  } else {
+    const mem = memoryWarmupPeers.find((p) => p.id === peer.id);
+    if (mem) {
+      mem.last_test_ok = ok;
+      mem.last_test_message = message;
+      mem.last_tested_at = new Date().toISOString();
+    }
+  }
+  return { ok, smtpOk, imapOk, message };
+}
+
+function normalizeMessageId(id?: string | null): string {
+  return String(id || '').trim().replace(/^<|>$/g, '').toLowerCase();
+}
+
+async function locateAndEngageMessageViaImap(params: {
+  email: string;
+  pass: string;
+  imapHost: string;
+  imapPort: number;
+  messageId: string;
+  fromEmail: string;
+  subject: string;
+  rescueFromSpam: boolean;
+  markImportant: boolean;
+}): Promise<{
+  found: boolean;
+  placement: 'primary' | 'promotions' | 'spam' | 'unknown';
+  rescued: boolean;
+  detail: string;
+}> {
+  if (!isSafeExternalMailHost(params.imapHost)) {
+    return { found: false, placement: 'unknown', rescued: false, detail: 'Disallowed IMAP host' };
+  }
+  const client = new ImapFlow({
+    host: params.imapHost,
+    port: params.imapPort || 993,
+    secure: true,
+    connectionTimeout: 12000,
+    greetingTimeout: 12000,
+    auth: { user: params.email, pass: params.pass },
+    tls: { rejectUnauthorized: false, servername: params.imapHost },
+    logger: false
+  });
+
+  const targetMid = normalizeMessageId(params.messageId);
+  const targetFrom = params.fromEmail.toLowerCase();
+  const targetSubj = String(params.subject || '').trim().toLowerCase();
+
+  try {
+    await client.connect();
+    const mailboxes = await client.list();
+    const spamFolder = mailboxes.find(
+      (m: any) => m.specialUse === '\\Junk' || /(\[gmail\]\/spam|\bspam\b|\bjunk\b)/i.test(m.path || m.name || '')
+    );
+
+    const searchFolderForMessage = async (folderPath: string): Promise<{ uid: number; labels: string[] } | null> => {
+      const lock = await client.getMailboxLock(folderPath);
+      try {
+        const total = client.mailbox && typeof client.mailbox === 'object' && 'exists' in client.mailbox ? Number((client.mailbox as any).exists) || 0 : 0;
+        if (total === 0) return null;
+        const start = Math.max(1, total - 39);
+        for await (const msg of client.fetch(`${start}:*`, { envelope: true, uid: true, labels: true } as any)) {
+          const envMid = normalizeMessageId(msg.envelope?.messageId);
+          const envFrom = String(msg.envelope?.from?.[0]?.address || '').toLowerCase();
+          const envSubj = String(msg.envelope?.subject || '').trim().toLowerCase();
+          const matchesId = Boolean(targetMid && envMid && envMid === targetMid);
+          const matchesFallback = Boolean(envFrom === targetFrom && targetSubj && envSubj.includes(targetSubj.slice(0, 32)));
+          if ((matchesId || matchesFallback) && msg.uid) {
+            const labels: string[] = Array.isArray((msg as any).labels)
+              ? (msg as any).labels.map((l: any) => String(l))
+              : (msg as any).labels instanceof Set
+                ? Array.from((msg as any).labels).map((l: any) => String(l))
+                : [];
+            return { uid: msg.uid, labels };
+          }
+        }
+        return null;
+      } finally {
+        lock.release();
+      }
+    };
+
+    // 1. Check Spam / Junk folder first
+    if (spamFolder) {
+      const spamPath = spamFolder.path || spamFolder.name;
+      const foundInSpam = await searchFolderForMessage(spamPath);
+      if (foundInSpam) {
+        let rescued = false;
+        if (params.rescueFromSpam) {
+          const lock = await client.getMailboxLock(spamPath);
+          try {
+            const flags = params.markImportant ? ['\\Seen', '\\Flagged'] : ['\\Seen'];
+            await client.messageFlagsAdd(foundInSpam.uid, flags, { uid: true });
+            await client.messageMove(foundInSpam.uid, 'INBOX', { uid: true });
+            rescued = true;
+          } finally {
+            lock.release();
+          }
+        }
+        await client.logout();
+        return {
+          found: true,
+          placement: 'spam',
+          rescued,
+          detail: rescued ? `Found in ${spamPath} — rescued to Primary INBOX & flagged Important` : `Landed in ${spamPath}`
+        };
+      }
+    }
+
+    // 2. Check Primary INBOX (and inspect Gmail category labels if present)
+    const foundInInbox = await searchFolderForMessage('INBOX');
+    if (foundInInbox) {
+      const isPromotions = foundInInbox.labels.some((l) => /promotions|category_promotions/i.test(l));
+      const lock = await client.getMailboxLock('INBOX');
+      try {
+        const flags = params.markImportant ? ['\\Seen', '\\Flagged'] : ['\\Seen'];
+        await client.messageFlagsAdd(foundInInbox.uid, flags, { uid: true });
+      } finally {
+        lock.release();
+      }
+      await client.logout();
+      return {
+        found: true,
+        placement: isPromotions ? 'promotions' : 'primary',
+        rescued: false,
+        detail: isPromotions
+          ? 'Landed in Promotions tab — marked Read & Important'
+          : 'Landed in Primary INBOX — marked Read & Important'
+      };
+    }
+
+    await client.logout();
+    return { found: false, placement: 'unknown', rescued: false, detail: 'Message not delivered to seed IMAP yet' };
+  } catch (err: any) {
+    try { await client.logout(); } catch {}
+    return { found: false, placement: 'unknown', rescued: false, detail: `IMAP check error: ${err?.message || 'connection failed'}` };
+  }
 }
 
 async function scanAndRescueSpamForInbox(email: string, warmupTag: string, markImportant: boolean): Promise<{ rescued: number; scanned: number; error?: string }> {
   const creds = await resolveInboxCredentials(email);
   if (!creds.pass) {
     return { rescued: 0, scanned: 0, error: `Missing mailbox password for ${email}` };
+  }
+
+  // Look up recent tracked stealth warmup Message-IDs destined for this inbox
+  const trackedMessageIds = new Set<string>();
+  if (dbConnected) {
+    try {
+      const { rows } = await pool.query(
+        `SELECT message_id FROM warmup_dispatches WHERE LOWER(to_email) = LOWER($1) AND created_at >= NOW() - INTERVAL '7 days'`,
+        [email]
+      );
+      rows.forEach((r: any) => trackedMessageIds.add(normalizeMessageId(r.message_id)));
+    } catch {
+      // ignore
+    }
+  } else {
+    memoryWarmupDispatches
+      .filter((d) => String(d.to_email || '').toLowerCase() === email.toLowerCase())
+      .forEach((d) => trackedMessageIds.add(normalizeMessageId(d.message_id)));
   }
 
   const client = new ImapFlow({
@@ -3864,10 +4701,12 @@ async function scanAndRescueSpamForInbox(email: string, warmupTag: string, markI
         for await (const msg of client.fetch(`${start}:*`, { envelope: true, uid: true, source: true })) {
           scanned++;
           const subj = msg.envelope?.subject || '';
+          const envMid = normalizeMessageId(msg.envelope?.messageId);
           const rawStr = msg.source ? msg.source.toString('utf8', 0, 2048) : '';
           const isWarmup =
+            (envMid && trackedMessageIds.has(envMid)) ||
             rawStr.includes('X-Outreach-Warmup: true') ||
-            (warmupTag && subj.includes(`[${warmupTag}-`));
+            (warmupTag && warmupTag !== 'STEALTH' && subj.includes(`[${warmupTag}-`));
           if (isWarmup && msg.uid) {
             uidsToMove.push(msg.uid);
           }
@@ -3920,6 +4759,454 @@ async function scanAndRescueSpamForInbox(email: string, warmupTag: string, markI
     try { await client.logout(); } catch {}
     return { rescued, scanned, error: err.message };
   }
+}
+
+async function updateSenderPlacementStats(senderEmail: string, placement: 'primary' | 'promotions' | 'spam', rescued: boolean) {
+  const col = placement === 'spam' ? 'spam_landed' : placement === 'promotions' ? 'promotions_landed' : 'inbox_landed';
+  if (dbConnected) {
+    const { rows } = await pool.query(
+      `UPDATE warmup_configs
+       SET ${col} = COALESCE(${col}, 0) + 1,
+           rescued_from_spam = COALESCE(rescued_from_spam, 0) + $1,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE LOWER(email) = LOWER($2)
+       RETURNING *`,
+      [rescued ? 1 : 0, senderEmail]
+    );
+    const cfg = rows[0];
+    if (cfg) {
+      const readiness = computeWarmupReadiness(cfg);
+      const shouldShield = readiness.readiness_status === 'needs_recovery';
+      await pool.query(
+        `UPDATE warmup_configs SET readiness_status = $1, auto_shield_paused = $2 WHERE LOWER(email) = LOWER($3)`,
+        [readiness.readiness_status, shouldShield, senderEmail]
+      );
+      if (shouldShield && !cfg.auto_shield_paused) {
+        await markRuleTriggered('auto_shield_spam');
+        await recordWarmupLog({
+          from_email: senderEmail,
+          to_email: '-',
+          action_type: 'rule_triggered',
+          subject: `Auto-Shield flagged ${senderEmail} as Needs Recovery`,
+          status: 'skipped',
+          folder_placement: 'spam',
+          detail: `Recent seed Spam rate exceeded 15% (${cfg.spam_landed} spam / ${readiness.total_checked} checked). Shielded from real campaigns automatically.`
+        });
+      }
+    }
+  } else {
+    const cfg = memoryWarmupConfigs.find((c) => c.email.toLowerCase() === senderEmail.toLowerCase());
+    if (cfg) {
+      cfg[col] = (Number(cfg[col]) || 0) + 1;
+      if (rescued) cfg.rescued_from_spam = (Number(cfg.rescued_from_spam) || 0) + 1;
+      const readiness = computeWarmupReadiness(cfg);
+      cfg.readiness_status = readiness.readiness_status;
+      cfg.auto_shield_paused = readiness.readiness_status === 'needs_recovery';
+    }
+  }
+}
+
+let isEngagementWorkerRunning = false;
+
+async function processDueWarmupDispatches(options: { forceAll?: boolean; maxItems?: number } = {}) {
+  if (isEngagementWorkerRunning) {
+    return { processed: 0, rescued: 0, replied: 0, primary: 0, promotions: 0, spam: 0, skipped: 0, busy: true };
+  }
+  isEngagementWorkerRunning = true;
+  const maxItems = Math.max(1, Math.min(30, Number(options.maxItems) || 12));
+  const summary = { processed: 0, rescued: 0, replied: 0, primary: 0, promotions: 0, spam: 0, skipped: 0, busy: false };
+
+  try {
+    let dueDispatches: any[] = [];
+    if (dbConnected) {
+      const { rows } = await pool.query(
+        options.forceAll
+          ? `SELECT * FROM warmup_dispatches WHERE status = 'pending' ORDER BY due_at ASC LIMIT $1`
+          : `SELECT * FROM warmup_dispatches WHERE status = 'pending' AND due_at <= NOW() ORDER BY due_at ASC LIMIT $1`,
+        [maxItems]
+      );
+      dueDispatches = rows;
+    } else {
+      const nowMs = Date.now();
+      dueDispatches = memoryWarmupDispatches
+        .filter((d) => d.status === 'pending' && (options.forceAll || new Date(d.due_at).getTime() <= nowMs))
+        .slice(0, maxItems);
+    }
+
+    if (dueDispatches.length === 0) {
+      return summary;
+    }
+
+    const peersWithCreds = await getWarmupPeers(true);
+    const rules = await getWarmupRules();
+    const spamRescueRule = rules.find((r) => r.rule_key === 'spam_rescue');
+    const autoReplyRule = rules.find((r) => r.rule_key === 'positive_auto_reply');
+
+    for (const d of dueDispatches) {
+      const recipientEmail = String(d.to_email || '').toLowerCase();
+      const seed = peersWithCreds.find((p) => String(p.email || '').toLowerCase() === recipientEmail);
+
+      // Resolve recipient IMAP/SMTP credentials (either external Seed Pool account OR internal sending inbox)
+      let recCreds: {
+        email: string;
+        senderName: string;
+        pass: string;
+        smtpHost: string;
+        smtpPort: number;
+        securityMode: string;
+        imapHost: string;
+        imapPort: number;
+        isSeed: boolean;
+        seedRow?: any;
+      } | null = null;
+
+      if (seed && seed.pass_encrypted) {
+        const pass = decrypt(seed.pass_encrypted);
+        if (pass && seed.imap_host && seed.smtp_host) {
+          recCreds = {
+            email: seed.email,
+            senderName: seed.label || seed.email.split('@')[0],
+            pass,
+            smtpHost: seed.smtp_host,
+            smtpPort: Number(seed.smtp_port) || 465,
+            securityMode: seed.security_mode || 'SSL/TLS',
+            imapHost: seed.imap_host,
+            imapPort: Number(seed.imap_port) || 993,
+            isSeed: true,
+            seedRow: seed
+          };
+        }
+      } else {
+        const local = await resolveInboxCredentials(recipientEmail);
+        if (local.pass) {
+          recCreds = {
+            email: local.email,
+            senderName: local.senderName,
+            pass: local.pass,
+            smtpHost: local.host,
+            smtpPort: local.port,
+            securityMode: local.securityMode,
+            imapHost: local.imapHost,
+            imapPort: local.imapPort,
+            isSeed: false
+          };
+        }
+      }
+
+      if (!recCreds) {
+        // Recipient has no IMAP/SMTP credentials; mark completed/skipped cleanly
+        if (dbConnected) {
+          await pool.query(
+            `UPDATE warmup_dispatches SET status = 'completed', placement = 'unknown', detail = $1, processed_at = CURRENT_TIMESTAMP WHERE id = $2`,
+            ['Recipient seed has no IMAP/SMTP credentials configured', d.id]
+          );
+        } else {
+          d.status = 'completed';
+          d.placement = 'unknown';
+          d.processed_at = new Date().toISOString();
+        }
+        summary.skipped++;
+        continue;
+      }
+
+      const imapRes = await locateAndEngageMessageViaImap({
+        email: recCreds.email,
+        pass: recCreds.pass,
+        imapHost: recCreds.imapHost,
+        imapPort: recCreds.imapPort,
+        messageId: d.message_id,
+        fromEmail: d.from_email,
+        subject: d.subject || '',
+        rescueFromSpam: spamRescueRule ? Boolean(spamRescueRule.enabled) : true,
+        markImportant: true
+      });
+
+      // If not delivered yet and dispatched less than 20 minutes ago, defer for next tick unless forceAll
+      const ageMs = Date.now() - new Date(d.created_at).getTime();
+      if (!imapRes.found && !options.forceAll && ageMs < 20 * 60_000) {
+        continue;
+      }
+
+      summary.processed++;
+      if (imapRes.placement === 'primary') summary.primary++;
+      if (imapRes.placement === 'promotions') summary.promotions++;
+      if (imapRes.placement === 'spam') summary.spam++;
+      if (imapRes.rescued) summary.rescued++;
+
+      if (imapRes.found && (imapRes.placement === 'primary' || imapRes.placement === 'promotions' || imapRes.placement === 'spam')) {
+        await updateSenderPlacementStats(d.from_email, imapRes.placement, imapRes.rescued);
+        if (imapRes.rescued) {
+          await markRuleTriggered('spam_rescue');
+          await recordWarmupLog({
+            from_email: d.from_email,
+            to_email: recCreds.email,
+            action_type: 'spam_rescue',
+            subject: d.subject || 'Stealth Warmup Message',
+            status: 'success',
+            folder_placement: 'spam_rescued',
+            message_id: d.message_id,
+            detail: `${recCreds.isSeed ? `[${d.provider} Seed]` : '[Mailbox]'} ${imapRes.detail}`
+          });
+        }
+      }
+
+      // Send natural delayed threaded reply from seed if configured & under seed daily cap
+      let didReply = false;
+      const underSeedCap = !recCreds.isSeed || (Number(recCreds.seedRow?.replies_today) || 0) < (Number(recCreds.seedRow?.daily_reply_limit) || 15);
+      if (
+        imapRes.found &&
+        d.should_reply &&
+        (autoReplyRule ? Boolean(autoReplyRule.enabled) : true) &&
+        underSeedCap
+      ) {
+        try {
+          const replyBody = parseSpintax(
+            d.reply_template || '{Thanks for the note!|Got it, appreciate the update.} Sounds good on my end.\n\n{Best|Thanks}'
+          );
+          const replyRes = await sendWarmupSmtpEmail({
+            fromEmail: recCreds.email,
+            toEmail: d.from_email,
+            subject: d.subject || 'Following up',
+            bodyText: replyBody,
+            inReplyTo: d.message_id,
+            seedCredentials: recCreds.isSeed
+              ? {
+                  email: recCreds.email,
+                  senderName: recCreds.senderName,
+                  pass: recCreds.pass,
+                  host: recCreds.smtpHost,
+                  port: recCreds.smtpPort,
+                  securityMode: recCreds.securityMode
+                }
+              : undefined
+          });
+          didReply = true;
+          summary.replied++;
+          await markRuleTriggered('positive_auto_reply');
+
+          if (dbConnected) {
+            await pool.query('UPDATE warmup_configs SET replied_today = replied_today + 1 WHERE LOWER(email) = LOWER($1)', [d.from_email]);
+            if (recCreds.isSeed && recCreds.seedRow?.id) {
+              await pool.query(
+                `UPDATE warmup_seed_peers SET replies_today = COALESCE(replies_today, 0) + 1, last_reset_date = $1 WHERE id = $2`,
+                [new Date().toISOString().slice(0, 10), recCreds.seedRow.id]
+              );
+              recCreds.seedRow.replies_today = (Number(recCreds.seedRow.replies_today) || 0) + 1;
+            }
+          } else {
+            const senderCfg = memoryWarmupConfigs.find((c) => c.email.toLowerCase() === String(d.from_email).toLowerCase());
+            if (senderCfg) senderCfg.replied_today = (Number(senderCfg.replied_today) || 0) + 1;
+            if (recCreds.seedRow) recCreds.seedRow.replies_today = (Number(recCreds.seedRow.replies_today) || 0) + 1;
+          }
+
+          await recordWarmupLog({
+            from_email: recCreds.email,
+            to_email: d.from_email,
+            action_type: 'warmup_reply',
+            subject: replyRes.subject,
+            status: 'success',
+            folder_placement: imapRes.placement,
+            message_id: replyRes.messageId,
+            detail: `Delayed stealth reply from ${d.provider || 'Peer'} (${imapRes.placement})`
+          });
+        } catch (repErr: any) {
+          await recordWarmupLog({
+            from_email: recCreds.email,
+            to_email: d.from_email,
+            action_type: 'warmup_reply',
+            subject: `Re: ${d.subject || ''}`,
+            status: 'failed',
+            folder_placement: imapRes.placement,
+            detail: repErr.message
+          });
+        }
+      }
+
+      const finalStatus = imapRes.found ? 'completed' : 'not_found';
+      if (dbConnected) {
+        await pool.query(
+          `UPDATE warmup_dispatches SET status = $1, placement = $2, rescued = $3, replied = $4, detail = $5, processed_at = CURRENT_TIMESTAMP WHERE id = $6`,
+          [finalStatus, imapRes.placement, imapRes.rescued, didReply, imapRes.detail, d.id]
+        );
+      } else {
+        d.status = finalStatus;
+        d.placement = imapRes.placement;
+        d.rescued = imapRes.rescued;
+        d.replied = didReply;
+        d.detail = imapRes.detail;
+        d.processed_at = new Date().toISOString();
+      }
+    }
+
+    return summary;
+  } finally {
+    isEngagementWorkerRunning = false;
+  }
+}
+
+function auditCampaignCopy(subjectRaw: string, bodyRaw: string, options: { plainTextOnly?: boolean; trackOpens?: boolean } = {}) {
+  const warnings: Array<{ severity: 'high' | 'medium' | 'low'; title: string; detail: string }> = [];
+  let score = 100;
+
+  const subject = String(subjectRaw || '').trim();
+  const body = String(bodyRaw || '').trim();
+  const plain = htmlToPlainText(body);
+
+  if (!subject) {
+    score -= 15;
+    warnings.push({ severity: 'high', title: 'Missing subject line', detail: 'Add a concise 3–7 word human subject line.' });
+  } else {
+    if (subject.length > 75) {
+      score -= 8;
+      warnings.push({ severity: 'low', title: 'Long subject line', detail: `Subject is ${subject.length} characters. Keep under 60 chars for higher Primary Inbox placement.` });
+    }
+    const upperChars = subject.replace(/[^A-Z]/g, '').length;
+    const alphaChars = subject.replace(/[^A-Za-z]/g, '').length;
+    if (alphaChars >= 8 && upperChars / alphaChars > 0.45) {
+      score -= 15;
+      warnings.push({ severity: 'high', title: 'Excessive ALL-CAPS in subject', detail: 'Avoid heavy capitalization — spam filters flag shouting subjects.' });
+    }
+    if (/[!$€£%]{2,}|\b(FREE|ACT NOW|URGENT|GUARANTEED|100%|CLICK HERE)\b/i.test(subject)) {
+      score -= 18;
+      warnings.push({ severity: 'high', title: 'Spam-trigger phrasing in subject', detail: 'Remove promotional trigger words or repeated punctuation from the subject.' });
+    }
+  }
+
+  const linkMatches = body.match(/https?:\/\/[^\s"'<>]+/gi) || [];
+  if (linkMatches.length > 1) {
+    score -= 18;
+    warnings.push({
+      severity: 'high',
+      title: `${linkMatches.length} links detected in Step 1`,
+      detail: 'Cold first-touch emails with 2+ URLs are frequently routed to Spam or Promotions. Keep Step 1 to 0 or 1 link.'
+    });
+  } else if (linkMatches.length === 1) {
+    score -= 5;
+    warnings.push({
+      severity: 'low',
+      title: '1 link detected in cold email',
+      detail: 'For maximum Primary Inbox rate on new domains, ask for a reply first and share links in Step 2.'
+    });
+  }
+
+  const hasImages = /<img\b/i.test(body);
+  if (hasImages) {
+    score -= 14;
+    warnings.push({ severity: 'medium', title: 'Embedded image tag detected', detail: 'Images in cold outreach trigger Promotions/Spam heuristics at Gmail and university gateways.' });
+  }
+
+  const hasHeavyHtml = /<(table|style|iframe|button|form)\b/i.test(body);
+  if (hasHeavyHtml && !options.plainTextOnly) {
+    score -= 16;
+    warnings.push({ severity: 'high', title: 'Marketing HTML layout detected', detail: 'Enable "Plain-Text First Mode" so recipients see a genuine 1-to-1 personal note.' });
+  }
+
+  if (!options.plainTextOnly) {
+    score -= 6;
+    warnings.push({ severity: 'low', title: 'HTML mode enabled', detail: 'Turning ON Plain-Text First Mode improves Primary Inbox placement on Gmail and .edu domains.' });
+  }
+
+  if (options.trackOpens) {
+    score -= 10;
+    warnings.push({ severity: 'medium', title: 'Open-tracking pixel enabled', detail: 'Disable Open-Tracking Pixel for cold campaigns — invisible 1x1 pixels are a strong spam signal at Proofpoint/Mimecast.' });
+  }
+
+  const spamTriggers = [
+    'guaranteed', 'risk-free', 'act now', 'limited time', 'free trial', 'buy now',
+    'click below', 'unsubscribe here', 'earn extra', 'no obligation', 'winner', 'discount code', 'lowest price'
+  ];
+  const matchedTriggers = spamTriggers.filter((kw) => new RegExp(`\\b${kw.replace(/\s+/g, '\\s+')}\\b`, 'i').test(`${subject} ${plain}`));
+  if (matchedTriggers.length > 0) {
+    score -= Math.min(25, matchedTriggers.length * 9);
+    warnings.push({
+      severity: 'high',
+      title: `Promotional spam-trigger words (${matchedTriggers.slice(0, 4).join(', ')})`,
+      detail: 'Rewrite in natural conversational phrasing without marketing buzzwords.'
+    });
+  }
+
+  const hasSpintax = /\{[^{}]+\|[^{}]+\}/.test(`${subject} ${body}`);
+  if (!hasSpintax) {
+    score -= 8;
+    warnings.push({
+      severity: 'medium',
+      title: 'No Spintax variation detected',
+      detail: 'Add natural phrasing variations like {Hi|Hello} and {quick question|brief note} so identical emails are not fingerprinted across recipients.'
+    });
+  }
+
+  if (plain.length > 1800) {
+    score -= 6;
+    warnings.push({ severity: 'low', title: 'Very long first email', detail: 'Shorter 60–150 word plain-text emails get higher reply rates and fewer spam flags.' });
+  }
+
+  return {
+    copyScore: Math.max(0, Math.min(100, score)),
+    warnings
+  };
+}
+
+async function checkPlacementTestImap(testId: number) {
+  let testRow: any = null;
+  if (dbConnected) {
+    const { rows } = await pool.query('SELECT * FROM warmup_placement_tests WHERE id = $1', [testId]);
+    testRow = rows[0] || null;
+  } else {
+    testRow = memoryPlacementTests.find((t) => Number(t.id) === Number(testId)) || null;
+  }
+  if (!testRow) return null;
+
+  const seedResults: any[] = Array.isArray(testRow.seed_results) ? [...testRow.seed_results] : [];
+  const peersWithCreds = await getWarmupPeers(true);
+  let allResolved = true;
+
+  for (let i = 0; i < seedResults.length; i++) {
+    const sr = seedResults[i];
+    if (sr.status === 'failed' || (sr.placement && sr.placement !== 'pending')) continue;
+    const peer = peersWithCreds.find((p) => String(p.email || '').toLowerCase() === String(sr.seedEmail || '').toLowerCase());
+    const pass = peer?.pass_encrypted ? decrypt(peer.pass_encrypted) : '';
+    if (!peer || !pass || !peer.imap_host) {
+      sr.placement = 'unverified';
+      sr.detail = 'Seed account missing IMAP credentials';
+      continue;
+    }
+
+    const res = await locateAndEngageMessageViaImap({
+      email: peer.email,
+      pass,
+      imapHost: peer.imap_host,
+      imapPort: Number(peer.imap_port) || 993,
+      messageId: sr.messageId || '',
+      fromEmail: testRow.sender_email,
+      subject: sr.subject || testRow.subject || '',
+      rescueFromSpam: false,
+      markImportant: false
+    });
+
+    if (res.found) {
+      sr.placement = res.placement;
+      sr.detail = res.detail;
+      sr.checkedAt = new Date().toISOString();
+    } else {
+      sr.placement = 'pending';
+      sr.detail = res.detail;
+      sr.checkedAt = new Date().toISOString();
+      allResolved = false;
+    }
+  }
+
+  const finalStatus = allResolved ? 'completed' : 'checking';
+  if (dbConnected) {
+    const { rows } = await pool.query(
+      `UPDATE warmup_placement_tests SET seed_results = $1::jsonb, status = $2, completed_at = CASE WHEN $2 = 'completed' THEN CURRENT_TIMESTAMP ELSE completed_at END WHERE id = $3 RETURNING *`,
+      [JSON.stringify(seedResults), finalStatus, testId]
+    );
+    return rows[0];
+  }
+  testRow.seed_results = seedResults;
+  testRow.status = finalStatus;
+  if (finalStatus === 'completed') testRow.completed_at = new Date().toISOString();
+  return testRow;
 }
 
 async function auditDomainDns(rawDomain: string) {
@@ -4030,7 +5317,7 @@ async function auditDomainDns(rawDomain: string) {
   return result;
 }
 
-// Warmup Batch Runner
+// Stealth Cross-Provider Warmup Batch Runner
 let isWarmupBatchRunning = false;
 
 async function executeWarmupBatch(options: {
@@ -4038,6 +5325,7 @@ async function executeWarmupBatch(options: {
   count?: number;
   includeSpamRescue?: boolean;
   includeAutoReply?: boolean;
+  immediateEngage?: boolean;
 } = {}) {
   if (isWarmupBatchRunning) {
     return { success: false, error: 'A warmup batch is already running. Please wait a moment.' };
@@ -4048,7 +5336,8 @@ async function executeWarmupBatch(options: {
     const configs = await ensureWarmupConfigsForInboxes();
     const rules = await getWarmupRules();
     const templates = (await getWarmupTemplates()).filter((t) => t.is_active !== false);
-    const seedPeers = (await getWarmupPeers()).filter((p) => p.enabled !== false);
+    const seedPeersRaw = (await getWarmupPeers(true)).filter((p) => p.enabled !== false);
+    const credentialedSeeds = seedPeersRaw.filter((p) => Boolean(p.pass_encrypted));
 
     const isRuleEnabled = (key: string) => {
       const r = rules.find((x) => x.rule_key === key);
@@ -4070,15 +5359,11 @@ async function executeWarmupBatch(options: {
       };
     }
 
-    // Build peer pool (all connected mailboxes + external seed peers)
-    const allPeerEmails = Array.from(
-      new Set([
-        ...configs.map((c) => c.email.toLowerCase()),
-        ...seedPeers.map((p) => p.email.toLowerCase())
-      ])
-    );
+    // Prioritize external credentialed seeds (Gmail/Outlook/Yahoo) so real ISP reputation builds!
+    // Fall back to uncredentialed seeds + internal connected mailboxes only when no credentialed seeds exist.
+    const externalSeedCandidates = credentialedSeeds.length > 0 ? credentialedSeeds : seedPeersRaw;
 
-    const dayOfWeek = new Date().getDay(); // 0=Sun, 6=Sat
+    const dayOfWeek = new Date().getDay();
     const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
     const weekendThrottleActive = isWeekend && isRuleEnabled('weekend_throttle');
     if (weekendThrottleActive) {
@@ -4088,10 +5373,12 @@ async function executeWarmupBatch(options: {
     const sendsPerInbox = Math.max(1, Math.min(5, Number(options.count) || 1));
     const summary = {
       sent: 0,
+      queuedEngagements: 0,
       replied: 0,
       rescued: 0,
       failed: 0,
       skipped: 0,
+      usedExternalSeeds: credentialedSeeds.length > 0,
       details: [] as any[]
     };
 
@@ -4128,15 +5415,34 @@ async function executeWarmupBatch(options: {
         continue;
       }
 
-      const eligibleRecipients = allPeerEmails.filter((e) => e !== cfg.email.toLowerCase());
-      if (eligibleRecipients.length === 0) {
+      const recipientPool: Array<{ email: string; provider: string; isExternalSeed: boolean; hasCreds: boolean }> =
+        externalSeedCandidates.length > 0
+          ? externalSeedCandidates
+              .filter((p) => String(p.email).toLowerCase() !== cfg.email.toLowerCase())
+              .map((p) => ({
+                email: String(p.email).toLowerCase(),
+                provider: p.provider || 'Seed',
+                isExternalSeed: true,
+                hasCreds: Boolean(p.pass_encrypted)
+              }))
+          : configs
+              .filter((c) => c.email.toLowerCase() !== cfg.email.toLowerCase())
+              .map((c) => ({
+                email: c.email.toLowerCase(),
+                provider: 'Internal Peer',
+                isExternalSeed: false,
+                hasCreds: true
+              }));
+
+      if (recipientPool.length === 0) {
         summary.skipped++;
-        summary.details.push({ email: cfg.email, status: 'skipped', reason: 'Add at least 2 mailboxes or an external seed peer to exchange warmup mail.' });
+        summary.details.push({ email: cfg.email, status: 'skipped', reason: 'Add Gmail/Outlook/Yahoo accounts in the Warmup Seed Pool tab first.' });
         continue;
       }
 
       for (let i = 0; i < sendsPerInbox; i++) {
-        const recipient = eligibleRecipients[(cfg.sent_today + i) % eligibleRecipients.length];
+        const picked = recipientPool[(Math.floor(Math.random() * recipientPool.length) + cfg.sent_today + i) % recipientPool.length];
+        const recipient = picked.email;
         const tpl = templates[Math.floor(Math.random() * templates.length)] || DEFAULT_WARMUP_TEMPLATES[0];
         const parsedSubject = parseSpintax(tpl.subject_template);
         const parsedBody = parseSpintax(tpl.body_template);
@@ -4146,8 +5452,7 @@ async function executeWarmupBatch(options: {
             fromEmail: cfg.email,
             toEmail: recipient,
             subject: parsedSubject,
-            bodyText: parsedBody,
-            warmupTag: cfg.warmup_tag || 'OSW'
+            bodyText: parsedBody
           });
 
           summary.sent++;
@@ -4174,8 +5479,40 @@ async function executeWarmupBatch(options: {
               memCfg.consecutive_failures = 0;
               memCfg.last_run_at = new Date().toISOString();
             }
-            const recCfg = memoryWarmupConfigs.find((c) => c.email.toLowerCase() === recipient.toLowerCase());
-            if (recCfg) recCfg.received_today = (recCfg.received_today || 0) + 1;
+          }
+
+          // Schedule human-delayed engagement (15–90 minutes by default, or immediate if requested)
+          const delayMinutes = options.immediateEngage ? 0 : 15 + Math.floor(Math.random() * 76);
+          const dueAtIso = new Date(Date.now() + delayMinutes * 60_000).toISOString();
+          const shouldReply =
+            options.includeAutoReply !== false &&
+            isRuleEnabled('positive_auto_reply') &&
+            picked.hasCreds &&
+            Math.random() * 100 <= (Number(cfg.reply_rate_pct) || 40);
+
+          if (picked.hasCreds) {
+            if (dbConnected) {
+              await pool.query(
+                `INSERT INTO warmup_dispatches (message_id, from_email, to_email, provider, subject, reply_template, should_reply, due_at, status)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')`,
+                [sentRes.messageId, cfg.email, recipient, picked.provider, sentRes.subject, tpl.reply_template, shouldReply, dueAtIso]
+              );
+            } else {
+              memoryWarmupDispatches.unshift({
+                id: memoryWarmupDispatches.length + 1,
+                message_id: sentRes.messageId,
+                from_email: cfg.email,
+                to_email: recipient,
+                provider: picked.provider,
+                subject: sentRes.subject,
+                reply_template: tpl.reply_template,
+                should_reply: shouldReply,
+                due_at: dueAtIso,
+                status: 'pending',
+                created_at: new Date().toISOString()
+              });
+            }
+            summary.queuedEngagements++;
           }
 
           await recordWarmupLog({
@@ -4186,61 +5523,18 @@ async function executeWarmupBatch(options: {
             status: 'success',
             folder_placement: 'sent',
             message_id: sentRes.messageId,
-            detail: `Sent via ${STALWART_HOST}:${STALWART_SMTP_PORT} (Tag: ${cfg.warmup_tag || 'OSW'})`
+            detail: `Stealth plain-text sent to ${picked.provider} (${picked.hasCreds ? `IMAP check + ${shouldReply ? 'reply' : 'read/flag'} scheduled in ~${delayMinutes}m` : 'add seed App Password for auto-rescue & reply'})`
           });
 
-          summary.details.push({ from: cfg.email, to: recipient, action: 'warmup_send', status: 'success', messageId: sentRes.messageId });
-
-          // Optional Positive Auto-Reply from recipient if recipient is also a connected mailbox
-          const shouldReply =
-            options.includeAutoReply !== false &&
-            isRuleEnabled('positive_auto_reply') &&
-            configs.some((c) => c.email.toLowerCase() === recipient.toLowerCase()) &&
-            Math.random() * 100 <= (cfg.reply_rate_pct || 35);
-
-          if (shouldReply) {
-            try {
-              const replyBody = parseSpintax(tpl.reply_template);
-              const replyRes = await sendWarmupSmtpEmail({
-                fromEmail: recipient,
-                toEmail: cfg.email,
-                subject: sentRes.subject,
-                bodyText: replyBody,
-                warmupTag: cfg.warmup_tag || 'OSW',
-                inReplyTo: sentRes.messageId
-              });
-              summary.replied++;
-              await markRuleTriggered('positive_auto_reply');
-
-              if (dbConnected) {
-                await pool.query('UPDATE warmup_configs SET replied_today = replied_today + 1 WHERE LOWER(email) = LOWER($1)', [recipient]);
-              } else {
-                const recCfg = memoryWarmupConfigs.find((c) => c.email.toLowerCase() === recipient.toLowerCase());
-                if (recCfg) recCfg.replied_today = (recCfg.replied_today || 0) + 1;
-              }
-
-              await recordWarmupLog({
-                from_email: recipient,
-                to_email: cfg.email,
-                action_type: 'warmup_reply',
-                subject: replyRes.subject,
-                status: 'success',
-                folder_placement: 'inbox',
-                message_id: replyRes.messageId,
-                detail: `Auto-replied (target rate ${cfg.reply_rate_pct || 35}%)`
-              });
-              summary.details.push({ from: recipient, to: cfg.email, action: 'warmup_reply', status: 'success', messageId: replyRes.messageId });
-            } catch (repErr: any) {
-              await recordWarmupLog({
-                from_email: recipient,
-                to_email: cfg.email,
-                action_type: 'warmup_reply',
-                subject: `Re: ${sentRes.subject}`,
-                status: 'failed',
-                detail: repErr.message
-              });
-            }
-          }
+          summary.details.push({
+            from: cfg.email,
+            to: recipient,
+            provider: picked.provider,
+            action: 'warmup_send',
+            status: 'success',
+            messageId: sentRes.messageId,
+            engagementDueMinutes: delayMinutes
+          });
         } catch (sendErr: any) {
           summary.failed++;
           const nextFailures = (cfg.consecutive_failures || 0) + 1;
@@ -4258,7 +5552,6 @@ async function executeWarmupBatch(options: {
 
           summary.details.push({ from: cfg.email, to: recipient, action: 'warmup_send', status: 'failed', error: sendErr.message });
 
-          // Bounce/Failure Circuit-Breaker Rule
           if (isRuleEnabled('bounce_circuit_breaker') && nextFailures >= maxFailures) {
             await markRuleTriggered('bounce_circuit_breaker');
             if (dbConnected) {
@@ -4290,28 +5583,29 @@ async function executeWarmupBatch(options: {
           }
         }
       }
+    }
 
-      // Optional Spam Rescue scan on this inbox
-      if (options.includeSpamRescue !== false && cfg.move_from_spam && isRuleEnabled('spam_rescue')) {
-        const rescueRes = await scanAndRescueSpamForInbox(cfg.email, cfg.warmup_tag || 'OSW', Boolean(cfg.mark_important));
-        summary.rescued += rescueRes.rescued;
-      }
+    // Also process any already-due delayed engagements from previous batches
+    if (options.includeSpamRescue !== false) {
+      const engageRes = await processDueWarmupDispatches({ forceAll: Boolean(options.immediateEngage), maxItems: 8 });
+      summary.replied += engageRes.replied;
+      summary.rescued += engageRes.rescued;
     }
 
     return {
-      success: summary.sent > 0 || summary.rescued > 0 || summary.failed === 0,
+      success: summary.sent > 0 || summary.rescued > 0 || summary.replied > 0 || summary.failed === 0,
       ...summary,
       message:
         summary.failed > 0 && summary.sent === 0
           ? `Warmup batch failed (${summary.failed} error${summary.failed > 1 ? 's' : ''}). Check activity logs for SMTP credentials or server status.`
-          : `Warmup batch finished: ${summary.sent} sent, ${summary.replied} auto-replied, ${summary.rescued} rescued from spam${summary.failed > 0 ? `, ${summary.failed} failed` : ''}.`
+          : `Stealth warmup batch finished: ${summary.sent} sent (${summary.queuedEngagements} delayed IMAP engagements scheduled), ${summary.replied} replied, ${summary.rescued} rescued from spam${summary.failed > 0 ? `, ${summary.failed} failed` : ''}.`
     };
   } finally {
     isWarmupBatchRunning = false;
   }
 }
 
-// Auto-Scheduler state for background warmup
+// Auto-Scheduler state for background warmup + 2-minute delayed engagement worker
 const warmupSchedulerState: {
   running: boolean;
   intervalMinutes: number;
@@ -4326,6 +5620,18 @@ const warmupSchedulerState: {
   timer: null
 };
 
+let delayedEngagementTimer: ReturnType<typeof setInterval> | null = null;
+function startDelayedEngagementWorker() {
+  if (delayedEngagementTimer) return;
+  delayedEngagementTimer = setInterval(async () => {
+    try {
+      await processDueWarmupDispatches({ maxItems: 10 });
+    } catch (err: any) {
+      console.warn('[Warmup Engagement Worker Warning]:', err?.message);
+    }
+  }, 120_000);
+}
+
 function startWarmupScheduler(intervalMinutes = 30) {
   if (warmupSchedulerState.timer) {
     clearInterval(warmupSchedulerState.timer);
@@ -4335,6 +5641,7 @@ function startWarmupScheduler(intervalMinutes = 30) {
   warmupSchedulerState.running = true;
   warmupSchedulerState.intervalMinutes = safeInterval;
   warmupSchedulerState.nextRunAt = new Date(Date.now() + safeInterval * 60_000).toISOString();
+  startDelayedEngagementWorker();
 
   warmupSchedulerState.timer = setInterval(async () => {
     warmupSchedulerState.lastRunAt = new Date().toISOString();
@@ -4437,13 +5744,19 @@ async function startServer() {
       const folderById = new Map(memoryInboxFolders.map((f) => [f.id, f]));
       const safeAccounts = memoryInboxes.map(({ pass_encrypted, ...rest }) => {
         const f = rest.folder_id ? folderById.get(Number(rest.folder_id)) : null;
+        const wCfg = memoryWarmupConfigs.find((c) => c.email.toLowerCase() === String(rest.email || '').toLowerCase());
+        const readiness = computeWarmupReadiness(wCfg);
         return {
           ...rest,
           security_mode: rest.security_mode || (Number(rest.port) === 465 ? 'SSL/TLS' : 'STARTTLS'),
           has_password: Boolean(pass_encrypted && String(pass_encrypted).length > 0),
           folder_id: f ? f.id : null,
           folder_name: f ? f.name : null,
-          folder_color: f ? f.color : null
+          folder_color: f ? f.color : null,
+          warmup_readiness: readiness.readiness_status,
+          warmup_inbox_rate_pct: readiness.placement_score,
+          warmup_day: Number(wCfg?.warmup_day) || 1,
+          auto_shield_paused: Boolean(wCfg?.auto_shield_paused)
         };
       });
       return res.json({ accounts: safeAccounts, todayDateUtc: todayUtc });
@@ -4467,12 +5780,27 @@ async function startServer() {
           s.folder_id,
           f.name AS folder_name,
           f.color AS folder_color,
-          (s.pass_encrypted IS NOT NULL AND LENGTH(s.pass_encrypted) > 0) AS has_password
+          (s.pass_encrypted IS NOT NULL AND LENGTH(s.pass_encrypted) > 0) AS has_password,
+          COALESCE(w.warmup_day, 1) AS warmup_day,
+          COALESCE(w.inbox_landed, 0) AS inbox_landed,
+          COALESCE(w.promotions_landed, 0) AS promotions_landed,
+          COALESCE(w.spam_landed, 0) AS spam_landed,
+          COALESCE(w.auto_shield_paused, FALSE) AS auto_shield_paused,
+          COALESCE(w.readiness_status, 'warming_up') AS readiness_status
         FROM sending_inboxes s
         LEFT JOIN inbox_folders f ON f.id = s.folder_id
+        LEFT JOIN warmup_configs w ON LOWER(w.email) = LOWER(s.email)
         ORDER BY s.id ASC
       `);
-      res.json({ accounts: rows, todayDateUtc: todayUtc });
+      const enriched = rows.map((r: any) => {
+        const readiness = computeWarmupReadiness(r);
+        return {
+          ...r,
+          warmup_readiness: readiness.readiness_status,
+          warmup_inbox_rate_pct: readiness.placement_score
+        };
+      });
+      res.json({ accounts: enriched, todayDateUtc: todayUtc });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -4480,7 +5808,7 @@ async function startServer() {
 
   app.post('/api/accounts', requireApiKey, async (req, res) => {
     try {
-      const { senderName, email, host, port, securityMode, user, pass, imapHost, imapPort, dailyLimit } = req.body;
+      const { senderName, email, host, port, securityMode, user, pass, imapHost, imapPort, dailyLimit, folderId } = req.body;
       if (!email || !user || !pass) {
         return res.status(400).json({ error: 'Email, user, and password are required.' });
       }
@@ -4492,6 +5820,10 @@ async function startServer() {
       const iHost = imapHost ? String(imapHost).trim() : sHost;
       const iPort = Number(imapPort) || STALWART_IMAP_PORT;
       const encPass = encrypt(String(pass));
+      const parsedFolderId =
+        folderId !== undefined && folderId !== null && folderId !== '' && Number.isFinite(Number(folderId)) && Number(folderId) > 0
+          ? Number(folderId)
+          : null;
 
       if (!dbConnected) {
         const newInbox = {
@@ -4509,19 +5841,20 @@ async function startServer() {
           daily_limit: parsePositiveInt(dailyLimit) ?? 50,
           sent_today: 0,
           last_reset_date: getUtcDateKey(),
-          warmup_active: true
+          warmup_active: true,
+          folder_id: parsedFolderId
         };
         memoryInboxes.push(newInbox);
-        return res.json({ success: true, id: newInbox.id, email: newInbox.email });
+        return res.json({ success: true, id: newInbox.id, email: newInbox.email, folderId: parsedFolderId });
       }
 
       const { rows } = await pool.query(
-        `INSERT INTO sending_inboxes (sender_name, email, host, port, security_mode, user_name, pass_encrypted, imap_host, imap_port, daily_limit, sent_today, last_reset_date)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11)
-         RETURNING id, email`,
-        [senderName || 'Outreach Studio', String(email).trim(), sHost, sPort, sMode, String(user).trim(), encPass, iHost, iPort, parsePositiveInt(dailyLimit) ?? 50, getUtcDateKey()]
+        `INSERT INTO sending_inboxes (sender_name, email, host, port, security_mode, user_name, pass_encrypted, imap_host, imap_port, daily_limit, sent_today, last_reset_date, folder_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11, $12)
+         RETURNING id, email, folder_id`,
+        [senderName || 'Outreach Studio', String(email).trim(), sHost, sPort, sMode, String(user).trim(), encPass, iHost, iPort, parsePositiveInt(dailyLimit) ?? 50, getUtcDateKey(), parsedFolderId]
       );
-      res.json({ success: true, id: rows[0].id, email: rows[0].email });
+      res.json({ success: true, id: rows[0].id, email: rows[0].email, folderId: rows[0].folder_id ?? null });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -5345,13 +6678,180 @@ async function startServer() {
     });
   };
 
-  // Unibox Endpoints
-  app.get('/api/unibox/messages', async (req, res) => {
+  // Unibox Endpoints (eM Client–style Multi-Account Unified Inbox)
+  app.get('/api/unibox/summary', requireApiKey, async (_req, res) => {
+    try {
+      let inboxes: any[] = [];
+      if (dbConnected) {
+        const { rows } = await pool.query('SELECT id, sender_name, email, host, imap_host, folder_id FROM sending_inboxes ORDER BY id ASC');
+        inboxes = rows;
+      } else {
+        inboxes = memoryInboxes;
+      }
+
+      const nowIso = new Date().toISOString();
+      const emptyAccountStats = () => ({
+        inbox: 0,
+        inboxUnread: 0,
+        sent: 0,
+        drafts: 0,
+        spam: 0,
+        trash: 0,
+        archive: 0,
+        allMail: 0,
+        totalUnread: 0
+      });
+
+      const byAccount = new Map<string, ReturnType<typeof emptyAccountStats>>();
+      for (const ibx of inboxes) {
+        byAccount.set(String(ibx.email || '').trim().toLowerCase(), emptyAccountStats());
+      }
+
+      let favorites = {
+        allInboxes: 0,
+        allInboxesUnread: 0,
+        flagged: 0,
+        unread: 0,
+        unreplied: 0,
+        snoozed: 0
+      };
+
+      if (dbConnected) {
+        const { rows: favRows } = await pool.query(
+          `SELECT
+             COUNT(*) FILTER (WHERE folder = 'inbox' AND (snoozed_until IS NULL OR snoozed_until <= NOW()))::int AS all_inboxes,
+             COUNT(*) FILTER (WHERE folder = 'inbox' AND unread = TRUE AND (snoozed_until IS NULL OR snoozed_until <= NOW()))::int AS all_inboxes_unread,
+             COUNT(*) FILTER (WHERE flagged = TRUE AND folder NOT IN ('trash', 'spam'))::int AS flagged,
+             COUNT(*) FILTER (WHERE unread = TRUE AND folder NOT IN ('trash', 'spam', 'sent', 'drafts'))::int AS unread,
+             COUNT(*) FILTER (WHERE folder = 'inbox' AND direction = 'inbound' AND COALESCE(replied, FALSE) = FALSE AND (snoozed_until IS NULL OR snoozed_until <= NOW()))::int AS unreplied,
+             COUNT(*) FILTER (WHERE snoozed_until IS NOT NULL AND snoozed_until > NOW())::int AS snoozed
+           FROM unibox_messages`
+        );
+        const f = favRows[0] || {};
+        favorites = {
+          allInboxes: Number(f.all_inboxes) || 0,
+          allInboxesUnread: Number(f.all_inboxes_unread) || 0,
+          flagged: Number(f.flagged) || 0,
+          unread: Number(f.unread) || 0,
+          unreplied: Number(f.unreplied) || 0,
+          snoozed: Number(f.snoozed) || 0
+        };
+
+        const { rows: acctRows } = await pool.query(
+          `SELECT
+             LOWER(account_email) AS acct,
+             COUNT(*) FILTER (WHERE folder = 'inbox' AND (snoozed_until IS NULL OR snoozed_until <= NOW()))::int AS inbox,
+             COUNT(*) FILTER (WHERE folder = 'inbox' AND unread = TRUE AND (snoozed_until IS NULL OR snoozed_until <= NOW()))::int AS inbox_unread,
+             COUNT(*) FILTER (WHERE folder = 'sent')::int AS sent,
+             COUNT(*) FILTER (WHERE folder = 'drafts')::int AS drafts,
+             COUNT(*) FILTER (WHERE folder = 'spam')::int AS spam,
+             COUNT(*) FILTER (WHERE folder = 'trash')::int AS trash,
+             COUNT(*) FILTER (WHERE folder = 'archive')::int AS archive,
+             COUNT(*) FILTER (WHERE folder NOT IN ('spam', 'trash'))::int AS all_mail,
+             COUNT(*) FILTER (WHERE unread = TRUE AND folder NOT IN ('spam', 'trash', 'sent', 'drafts'))::int AS total_unread
+           FROM unibox_messages
+           GROUP BY LOWER(account_email)`
+        );
+        for (const r of acctRows) {
+          const key = String(r.acct || '').trim().toLowerCase();
+          if (!key) continue;
+          byAccount.set(key, {
+            inbox: Number(r.inbox) || 0,
+            inboxUnread: Number(r.inbox_unread) || 0,
+            sent: Number(r.sent) || 0,
+            drafts: Number(r.drafts) || 0,
+            spam: Number(r.spam) || 0,
+            trash: Number(r.trash) || 0,
+            archive: Number(r.archive) || 0,
+            allMail: Number(r.all_mail) || 0,
+            totalUnread: Number(r.total_unread) || 0
+          });
+        }
+      } else {
+        const nowMs = Date.now();
+        const isSnoozed = (m: any) => Boolean(m.snoozed_until && new Date(m.snoozed_until).getTime() > nowMs);
+        favorites = {
+          allInboxes: memoryUniboxMessages.filter((m) => m.folder === 'inbox' && !isSnoozed(m)).length,
+          allInboxesUnread: memoryUniboxMessages.filter((m) => m.folder === 'inbox' && m.unread && !isSnoozed(m)).length,
+          flagged: memoryUniboxMessages.filter((m) => m.flagged && m.folder !== 'trash' && m.folder !== 'spam').length,
+          unread: memoryUniboxMessages.filter((m) => m.unread && !['trash', 'spam', 'sent', 'drafts'].includes(m.folder)).length,
+          unreplied: memoryUniboxMessages.filter((m) => m.folder === 'inbox' && m.direction === 'inbound' && !m.replied && !isSnoozed(m)).length,
+          snoozed: memoryUniboxMessages.filter((m) => isSnoozed(m)).length
+        };
+        for (const m of memoryUniboxMessages) {
+          const key = String(m.account_email || '').trim().toLowerCase();
+          if (!key) continue;
+          if (!byAccount.has(key)) byAccount.set(key, emptyAccountStats());
+          const st = byAccount.get(key)!;
+          if (m.folder === 'inbox' && !isSnoozed(m)) {
+            st.inbox++;
+            if (m.unread) st.inboxUnread++;
+          } else if (m.folder === 'sent') st.sent++;
+          else if (m.folder === 'drafts') st.drafts++;
+          else if (m.folder === 'spam') st.spam++;
+          else if (m.folder === 'trash') st.trash++;
+          else if (m.folder === 'archive') st.archive++;
+          if (m.folder !== 'spam' && m.folder !== 'trash') st.allMail++;
+          if (m.unread && !['spam', 'trash', 'sent', 'drafts'].includes(m.folder)) st.totalUnread++;
+        }
+      }
+
+      const accounts = inboxes.map((ibx: any) => {
+        const emailLower = String(ibx.email || '').trim().toLowerCase();
+        const stats = byAccount.get(emailLower) || emptyAccountStats();
+        const errInfo = imapAccountErrors.get(emailLower) || null;
+        return {
+          id: ibx.id,
+          email: ibx.email,
+          label: ibx.sender_name || ibx.email,
+          provider: inferAccountProvider(ibx.email, ibx.host, ibx.imap_host),
+          counts: stats,
+          syncError: errInfo ? errInfo.error : null
+        };
+      });
+
+      const syncErrors = Array.from(imapAccountErrors.values());
+      res.json({
+        success: true,
+        favorites,
+        accounts,
+        syncErrors,
+        timestamp: nowIso
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get('/api/unibox/messages', requireApiKey, async (req, res) => {
     try {
       const folder = String(req.query.folder || 'inbox');
+      const view = String(req.query.view || '').trim().toLowerCase(); // all_inboxes | flagged | unread | unreplied | snoozed
       const account = String(req.query.account || 'All Mailboxes');
+      const category = String(req.query.category || 'all').trim().toLowerCase(); // primary | other | all
+      const search = String(req.query.search || '').trim();
+      const filterUnread = String(req.query.unreadOnly || '') === 'true';
+      const filterFlagged = String(req.query.flaggedOnly || '') === 'true';
+      const filterAttachments = String(req.query.hasAttachments || '') === 'true';
+
       const configuredAliases = await getConfiguredAliases();
       const aliasEmailSet = new Set(configuredAliases.map((a) => a.alias_email.toLowerCase()));
+
+      let inboxMetaRows: any[] = [];
+      if (dbConnected) {
+        const { rows } = await pool.query('SELECT email, sender_name, host, imap_host FROM sending_inboxes');
+        inboxMetaRows = rows;
+      } else {
+        inboxMetaRows = memoryInboxes;
+      }
+      const inboxMetaMap = new Map<string, { label: string; provider: 'gmail' | 'yahoo' | 'outlook' | 'custom' }>();
+      for (const r of inboxMetaRows) {
+        const key = String(r.email || '').trim().toLowerCase();
+        inboxMetaMap.set(key, {
+          label: r.sender_name || r.email,
+          provider: inferAccountProvider(r.email, r.host, r.imap_host)
+        });
+      }
 
       const isAliasMessage = (m: any) => {
         const acct = String(m.account_email || '').trim().toLowerCase();
@@ -5363,12 +6863,28 @@ async function startServer() {
         return false;
       };
 
-      const decorateMsg = (m: any) => {
+      const decorateMsg = (m: any, threadCountMap: Map<string, number>) => {
         const acct = String(m.account_email || '').trim().toLowerCase();
         const rec = String(m.recipient_email || '').trim().toLowerCase();
         const aliasDetected = m.direction === 'inbound' && rec && acct && rec !== acct ? m.recipient_email : null;
+        const meta = inboxMetaMap.get(acct) || { label: m.account_email, provider: inferAccountProvider(m.account_email) };
+        const attachments = Array.isArray(m.attachments_json)
+          ? m.attachments_json
+          : typeof m.attachments_json === 'string'
+            ? (() => { try { return JSON.parse(m.attachments_json); } catch { return []; } })()
+            : [];
+        const threadKey = String(m.thread_id || m.message_id || m.id);
         return {
           ...m,
+          attachments_json: attachments,
+          flagged: Boolean(m.flagged),
+          pinned: Boolean(m.pinned),
+          important: Boolean(m.important),
+          replied: Boolean(m.replied),
+          category: m.category === 'other' ? 'other' : 'primary',
+          account_label: meta.label,
+          provider: meta.provider,
+          thread_count: threadCountMap.get(threadKey) || 1,
           raw_message_id: extractRawMessageId(m.message_id, m.thread_id),
           is_alias: Boolean(aliasDetected) || isAliasMessage(m),
           alias_email: aliasDetected || (aliasEmailSet.has(rec) ? m.recipient_email : null)
@@ -5378,23 +6894,30 @@ async function startServer() {
       if (!dbConnected) {
         const primarySet = new Set(memoryInboxes.map((i) => String(i.email || '').toLowerCase()));
         const detectedAliasSet = new Set<string>(configuredAliases.map((a) => a.alias_email.toLowerCase()));
+        const nowMs = Date.now();
+        const isSnoozed = (m: any) => Boolean(m.snoozed_until && new Date(m.snoozed_until).getTime() > nowMs);
+
         for (const m of memoryUniboxMessages) {
           const acct = String(m.account_email || '').toLowerCase();
           const rec = String(m.recipient_email || '').toLowerCase();
-          if (m.direction === 'inbound' && rec && acct && rec !== acct) {
-            detectedAliasSet.add(rec);
-          }
+          if (m.direction === 'inbound' && rec && acct && rec !== acct) detectedAliasSet.add(rec);
+        }
+
+        const threadCounts = new Map<string, number>();
+        for (const m of memoryUniboxMessages) {
+          if (m.folder === 'trash') continue;
+          const tk = String(m.thread_id || m.message_id || m.id);
+          threadCounts.set(tk, (threadCounts.get(tk) || 0) + 1);
         }
 
         let base = [...memoryUniboxMessages];
-        if (account && account !== 'All Mailboxes') {
+        if (!view && account && account !== 'All Mailboxes') {
           const accLower = account.toLowerCase();
           if (account === 'Aliases Only') {
             base = base.filter((m) => isAliasMessage(m));
           } else if (primarySet.has(accLower)) {
             base = base.filter((m) => String(m.account_email || '').toLowerCase() === accLower);
           } else {
-            // Filtering by a specific alias address
             base = base.filter(
               (m) =>
                 String(m.recipient_email || '').toLowerCase() === accLower ||
@@ -5405,11 +6928,14 @@ async function startServer() {
         }
 
         const counts = {
-          inbox: base.filter((m) => m.folder === 'inbox').length,
+          inbox: base.filter((m) => m.folder === 'inbox' && !isSnoozed(m)).length,
           sent: base.filter((m) => m.folder === 'sent').length,
+          drafts: base.filter((m) => m.folder === 'drafts').length,
           spam: base.filter((m) => m.folder === 'spam').length,
-          aliases: base.filter((m) => m.folder !== 'spam' && isAliasMessage(m)).length,
-          all: base.filter((m) => m.folder !== 'spam').length
+          trash: base.filter((m) => m.folder === 'trash').length,
+          archive: base.filter((m) => m.folder === 'archive').length,
+          aliases: base.filter((m) => m.folder !== 'spam' && m.folder !== 'trash' && isAliasMessage(m)).length,
+          all: base.filter((m) => m.folder !== 'spam' && m.folder !== 'trash').length
         };
 
         const customFolders = memoryUniboxFolders.map((f) => ({
@@ -5418,29 +6944,69 @@ async function startServer() {
         }));
 
         let filtered = [...base];
-        if (folder === 'all') {
-          filtered = filtered.filter((m) => m.folder !== 'spam');
+        if (view === 'all_inboxes') {
+          filtered = filtered.filter((m) => m.folder === 'inbox' && !isSnoozed(m));
+        } else if (view === 'flagged') {
+          filtered = filtered.filter((m) => m.flagged && m.folder !== 'trash' && m.folder !== 'spam');
+        } else if (view === 'unread') {
+          filtered = filtered.filter((m) => m.unread && !['trash', 'spam', 'sent', 'drafts'].includes(m.folder));
+        } else if (view === 'unreplied') {
+          filtered = filtered.filter((m) => m.folder === 'inbox' && m.direction === 'inbound' && !m.replied && !isSnoozed(m));
+        } else if (view === 'snoozed') {
+          filtered = filtered.filter((m) => isSnoozed(m));
+        } else if (folder === 'all') {
+          filtered = filtered.filter((m) => m.folder !== 'spam' && m.folder !== 'trash');
         } else if (folder === 'aliases') {
-          filtered = filtered.filter((m) => m.folder !== 'spam' && isAliasMessage(m));
+          filtered = filtered.filter((m) => m.folder !== 'spam' && m.folder !== 'trash' && isAliasMessage(m));
+        } else if (folder === 'inbox') {
+          filtered = filtered.filter((m) => m.folder === 'inbox' && !isSnoozed(m));
         } else if (folder && folder !== 'replies') {
           filtered = filtered.filter((m) => m.folder === folder);
         } else if (folder === 'replies') {
-          filtered = filtered.filter((m) => m.folder === 'inbox' || (m.direction === 'inbound' && m.folder !== 'spam'));
+          filtered = filtered.filter((m) => m.folder === 'inbox' || (m.direction === 'inbound' && m.folder !== 'spam' && m.folder !== 'trash'));
         }
-        filtered.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+
+        if (category === 'primary' || category === 'other') {
+          if (view === 'all_inboxes' || (!view && folder === 'inbox')) {
+            filtered = filtered.filter((m) => (m.category === 'other' ? 'other' : 'primary') === category);
+          }
+        }
+        if (filterUnread) filtered = filtered.filter((m) => m.unread);
+        if (filterFlagged) filtered = filtered.filter((m) => m.flagged);
+        if (filterAttachments) filtered = filtered.filter((m) => Array.isArray(m.attachments_json) && m.attachments_json.length > 0);
+        if (search) {
+          const q = search.toLowerCase();
+          filtered = filtered.filter((m) => {
+            const meta = inboxMetaMap.get(String(m.account_email || '').toLowerCase());
+            return (
+              String(m.subject || '').toLowerCase().includes(q) ||
+              String(m.sender_email || '').toLowerCase().includes(q) ||
+              String(m.sender_name || '').toLowerCase().includes(q) ||
+              String(m.recipient_email || '').toLowerCase().includes(q) ||
+              String(m.account_email || '').toLowerCase().includes(q) ||
+              String(meta?.label || '').toLowerCase().includes(q) ||
+              String(m.body_text || '').toLowerCase().includes(q)
+            );
+          });
+        }
+
+        filtered.sort((a, b) => {
+          if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
+          return new Date(b.date).getTime() - new Date(a.date).getTime();
+        });
+
         return res.json({
-          messages: filtered.slice(0, 100).map(decorateMsg),
+          messages: filtered.slice(0, 150).map((m) => decorateMsg(m, threadCounts)),
           counts,
           customFolders,
           detectedAliases: Array.from(detectedAliasSet)
         });
       }
 
-      const { rows: inboxRows } = await pool.query('SELECT LOWER(email) AS email FROM sending_inboxes');
-      const primarySet = new Set(inboxRows.map((r: any) => String(r.email || '').toLowerCase()));
+      const primarySet = new Set(inboxMetaRows.map((r: any) => String(r.email || '').toLowerCase()));
 
       const buildAccountCondition = (startIdx: number): { sql: string; params: any[]; nextIdx: number } => {
-        if (!account || account === 'All Mailboxes') {
+        if (view || !account || account === 'All Mailboxes') {
           return { sql: '', params: [], nextIdx: startIdx };
         }
         const accLower = account.toLowerCase();
@@ -5468,38 +7034,80 @@ async function startServer() {
       const countAcc = buildAccountCondition(1);
       const countQuery = `
         SELECT
-          COUNT(*) FILTER (WHERE folder = 'inbox')::int AS inbox,
+          COUNT(*) FILTER (WHERE folder = 'inbox' AND (snoozed_until IS NULL OR snoozed_until <= NOW()))::int AS inbox,
           COUNT(*) FILTER (WHERE folder = 'sent')::int AS sent,
+          COUNT(*) FILTER (WHERE folder = 'drafts')::int AS drafts,
           COUNT(*) FILTER (WHERE folder = 'spam')::int AS spam,
-          COUNT(*) FILTER (WHERE folder <> 'spam' AND direction = 'inbound' AND LOWER(recipient_email) <> LOWER(account_email))::int AS aliases,
-          COUNT(*) FILTER (WHERE folder <> 'spam')::int AS all
+          COUNT(*) FILTER (WHERE folder = 'trash')::int AS trash,
+          COUNT(*) FILTER (WHERE folder = 'archive')::int AS archive,
+          COUNT(*) FILTER (WHERE folder NOT IN ('spam', 'trash') AND direction = 'inbound' AND LOWER(recipient_email) <> LOWER(account_email))::int AS aliases,
+          COUNT(*) FILTER (WHERE folder NOT IN ('spam', 'trash'))::int AS all
         FROM unibox_messages
         WHERE 1=1 ${countAcc.sql}
       `;
       const { rows: countRows } = await pool.query(countQuery, countAcc.params);
-      const counts = countRows[0] || { inbox: 0, sent: 0, spam: 0, aliases: 0, all: 0 };
+      const counts = countRows[0] || { inbox: 0, sent: 0, drafts: 0, spam: 0, trash: 0, archive: 0, aliases: 0, all: 0 };
 
       let query = 'SELECT * FROM unibox_messages WHERE 1=1';
       const params: any[] = [];
       let idx = 1;
 
-      if (folder === 'all') {
-        query += ` AND folder <> 'spam'`;
+      if (view === 'all_inboxes') {
+        query += ` AND folder = 'inbox' AND (snoozed_until IS NULL OR snoozed_until <= NOW())`;
+      } else if (view === 'flagged') {
+        query += ` AND flagged = TRUE AND folder NOT IN ('trash', 'spam')`;
+      } else if (view === 'unread') {
+        query += ` AND unread = TRUE AND folder NOT IN ('trash', 'spam', 'sent', 'drafts')`;
+      } else if (view === 'unreplied') {
+        query += ` AND folder = 'inbox' AND direction = 'inbound' AND COALESCE(replied, FALSE) = FALSE AND (snoozed_until IS NULL OR snoozed_until <= NOW())`;
+      } else if (view === 'snoozed') {
+        query += ` AND snoozed_until IS NOT NULL AND snoozed_until > NOW()`;
+      } else if (folder === 'all') {
+        query += ` AND folder NOT IN ('spam', 'trash')`;
       } else if (folder === 'aliases') {
-        query += ` AND folder <> 'spam' AND direction = 'inbound' AND LOWER(recipient_email) <> LOWER(account_email)`;
+        query += ` AND folder NOT IN ('spam', 'trash') AND direction = 'inbound' AND LOWER(recipient_email) <> LOWER(account_email)`;
+      } else if (folder === 'inbox') {
+        query += ` AND folder = 'inbox' AND (snoozed_until IS NULL OR snoozed_until <= NOW())`;
       } else if (folder && folder !== 'replies') {
         query += ` AND folder = $${idx++}`;
         params.push(folder);
       } else if (folder === 'replies') {
-        query += ` AND (folder = 'inbox' OR (direction = 'inbound' AND folder <> 'spam'))`;
+        query += ` AND (folder = 'inbox' OR (direction = 'inbound' AND folder NOT IN ('spam', 'trash')))`;
       }
 
       const msgAcc = buildAccountCondition(idx);
       query += msgAcc.sql;
       params.push(...msgAcc.params);
+      idx = msgAcc.nextIdx;
 
-      query += ' ORDER BY date DESC LIMIT 100';
+      if ((category === 'primary' || category === 'other') && (view === 'all_inboxes' || (!view && folder === 'inbox'))) {
+        query += ` AND COALESCE(category, 'primary') = $${idx++}`;
+        params.push(category);
+      }
+      if (filterUnread) query += ` AND unread = TRUE`;
+      if (filterFlagged) query += ` AND flagged = TRUE`;
+      if (filterAttachments) query += ` AND jsonb_array_length(COALESCE(attachments_json, '[]'::jsonb)) > 0`;
+
+      if (search) {
+        const likeVal = `%${search}%`;
+        query += ` AND (subject ILIKE $${idx} OR sender_email ILIKE $${idx} OR COALESCE(sender_name, '') ILIKE $${idx} OR recipient_email ILIKE $${idx} OR account_email ILIKE $${idx} OR COALESCE(body_text, '') ILIKE $${idx})`;
+        params.push(likeVal);
+        idx++;
+      }
+
+      query += ' ORDER BY COALESCE(pinned, FALSE) DESC, date DESC LIMIT 150';
       const { rows } = await pool.query(query, params);
+
+      // Compute thread message counts for the returned rows
+      const threadIds = Array.from(new Set(rows.map((r: any) => String(r.thread_id || '')).filter(Boolean)));
+      const threadCountMap = new Map<string, number>();
+      if (threadIds.length > 0) {
+        const { rows: tcRows } = await pool.query(
+          `SELECT thread_id, COUNT(*)::int AS cnt FROM unibox_messages WHERE thread_id = ANY($1::text[]) AND folder <> 'trash' GROUP BY thread_id`,
+          [threadIds]
+        );
+        for (const r of tcRows) threadCountMap.set(String(r.thread_id), Number(r.cnt) || 1);
+      }
 
       const { rows: aliasRows } = await pool.query(
         `SELECT DISTINCT LOWER(recipient_email) AS alias_email
@@ -5535,20 +7143,72 @@ async function startServer() {
       }
 
       res.json({
-        messages: rows.map(decorateMsg),
+        messages: rows.map((r: any) => decorateMsg(r, threadCountMap)),
         counts,
         customFolders,
         detectedAliases: Array.from(detectedAliasSet)
       });
     } catch (err: any) {
-      res.status(500).json({ error: err.message, messages: [], counts: { inbox: 0, sent: 0, spam: 0, aliases: 0, all: 0 }, customFolders: [], detectedAliases: [] });
+      res.status(500).json({ error: err.message, messages: [], counts: { inbox: 0, sent: 0, drafts: 0, spam: 0, trash: 0, archive: 0, aliases: 0, all: 0 }, customFolders: [], detectedAliases: [] });
+    }
+  });
+
+  // Fetch full thread history for a selected message
+  app.get('/api/unibox/thread', requireApiKey, async (req, res) => {
+    try {
+      const threadId = String(req.query.threadId || '').trim();
+      const accountEmail = String(req.query.accountEmail || '').trim();
+      const messageId = Number(req.query.messageId) || 0;
+      if (!threadId && !messageId) {
+        return res.status(400).json({ success: false, error: 'threadId or messageId is required.' });
+      }
+
+      let rows: any[] = [];
+      if (dbConnected) {
+        if (threadId && accountEmail) {
+          const r = await pool.query(
+            `SELECT * FROM unibox_messages WHERE thread_id = $1 AND LOWER(account_email) = LOWER($2) AND folder <> 'trash' ORDER BY date ASC LIMIT 50`,
+            [threadId, accountEmail]
+          );
+          rows = r.rows;
+        }
+        if (rows.length === 0 && messageId) {
+          const r = await pool.query('SELECT * FROM unibox_messages WHERE id = $1', [messageId]);
+          rows = r.rows;
+        }
+      } else {
+        rows = memoryUniboxMessages
+          .filter((m) =>
+            threadId && accountEmail
+              ? String(m.thread_id) === threadId && String(m.account_email || '').toLowerCase() === accountEmail.toLowerCase() && m.folder !== 'trash'
+              : Number(m.id) === messageId
+          )
+          .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+      }
+
+      const messages = rows.map((m: any) => ({
+        ...m,
+        attachments_json: Array.isArray(m.attachments_json)
+          ? m.attachments_json
+          : typeof m.attachments_json === 'string'
+            ? (() => { try { return JSON.parse(m.attachments_json); } catch { return []; } })()
+            : [],
+        flagged: Boolean(m.flagged),
+        pinned: Boolean(m.pinned),
+        important: Boolean(m.important),
+        replied: Boolean(m.replied),
+        raw_message_id: extractRawMessageId(m.message_id, m.thread_id)
+      }));
+      res.json({ success: true, messages });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message, messages: [] });
     }
   });
 
   // Unibox Custom Folders CRUD
   const RESERVED_UNIBOX_FOLDERS = new Set(['inbox', 'sent', 'spam', 'aliases', 'all', 'replies', 'trash', 'junk']);
 
-  app.get('/api/unibox/folders', async (_req, res) => {
+  app.get('/api/unibox/folders', requireApiKey, async (_req, res) => {
     try {
       if (dbConnected) {
         const { rows } = await pool.query('SELECT id, slug, name, color, created_at FROM unibox_folders ORDER BY id ASC');
@@ -5575,7 +7235,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/unibox/folders', async (req, res) => {
+  app.post('/api/unibox/folders', requireApiKey, async (req, res) => {
     try {
       const name = String(req.body?.name || '').trim();
       const allowedColors = new Set(['blue', 'emerald', 'amber', 'rose', 'violet', 'slate']);
@@ -5626,7 +7286,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/unibox/folders/:id', async (req, res) => {
+  app.delete('/api/unibox/folders/:id', requireApiKey, async (req, res) => {
     try {
       const id = Number(req.params.id);
       if (!Number.isFinite(id) || id <= 0) {
@@ -5680,7 +7340,7 @@ async function startServer() {
   });
 
   // Alias Management & Live Delivery Diagnostics
-  app.get('/api/unibox/aliases', async (_req, res) => {
+  app.get('/api/unibox/aliases', requireApiKey, async (_req, res) => {
     try {
       const aliases = await getConfiguredAliases();
       let accounts: string[] = [];
@@ -5696,7 +7356,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/unibox/aliases', async (req, res) => {
+  app.post('/api/unibox/aliases', requireApiKey, async (req, res) => {
     try {
       const aliasEmail = String(req.body?.aliasEmail || '').trim().toLowerCase();
       const targetAccountEmail = String(req.body?.targetAccountEmail || '').trim().toLowerCase();
@@ -5738,7 +7398,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/unibox/aliases/:id', async (req, res) => {
+  app.delete('/api/unibox/aliases/:id', requireApiKey, async (req, res) => {
     try {
       const id = Number(req.params.id);
       if (dbConnected) {
@@ -5753,7 +7413,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/unibox/aliases/test', async (req, res) => {
+  app.post('/api/unibox/aliases/test', requireApiKey, async (req, res) => {
     try {
       const aliasEmail = String(req.body?.aliasEmail || '').trim().toLowerCase();
       if (!aliasEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(aliasEmail)) {
@@ -5844,16 +7504,142 @@ async function startServer() {
     }
   });
 
-  app.post('/api/unibox/move', async (req, res) => {
+  // Update message flags (unread, flagged, pinned, important, snoozedUntil, category) — single or bulk
+  app.post('/api/unibox/flags', requireApiKey, async (req, res) => {
     try {
-      const { id, messageId, accountEmail, targetFolder } = req.body || {};
+      const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : req.body?.id ? [req.body.id] : [];
+      const ids = rawIds.map((v: any) => Number(v)).filter((n: number) => Number.isFinite(n) && n > 0);
+      if (ids.length === 0) {
+        return res.status(400).json({ success: false, error: 'At least one message id is required.' });
+      }
+
+      const updates: {
+        unread?: boolean;
+        flagged?: boolean;
+        pinned?: boolean;
+        important?: boolean;
+        snoozed_until?: string | null;
+        category?: 'primary' | 'other';
+      } = {};
+      if (typeof req.body?.unread === 'boolean') updates.unread = req.body.unread;
+      if (typeof req.body?.flagged === 'boolean') updates.flagged = req.body.flagged;
+      if (typeof req.body?.pinned === 'boolean') updates.pinned = req.body.pinned;
+      if (typeof req.body?.important === 'boolean') updates.important = req.body.important;
+      if ('snoozedUntil' in (req.body || {})) {
+        updates.snoozed_until = req.body.snoozedUntil ? new Date(req.body.snoozedUntil).toISOString() : null;
+      }
+      if (req.body?.category === 'primary' || req.body?.category === 'other') {
+        updates.category = req.body.category;
+      }
+
+      if (Object.keys(updates).length === 0) {
+        return res.status(400).json({ success: false, error: 'No valid flag fields supplied.' });
+      }
+
+      let affectedRows: any[] = [];
+      if (dbConnected) {
+        const setParts: string[] = [];
+        const params: any[] = [];
+        let pIdx = 1;
+        if (typeof updates.unread === 'boolean') { setParts.push(`unread = $${pIdx++}`); params.push(updates.unread); }
+        if (typeof updates.flagged === 'boolean') { setParts.push(`flagged = $${pIdx++}`); params.push(updates.flagged); }
+        if (typeof updates.pinned === 'boolean') { setParts.push(`pinned = $${pIdx++}`); params.push(updates.pinned); }
+        if (typeof updates.important === 'boolean') { setParts.push(`important = $${pIdx++}`); params.push(updates.important); }
+        if ('snoozed_until' in updates) { setParts.push(`snoozed_until = $${pIdx++}`); params.push(updates.snoozed_until); }
+        if (updates.category) { setParts.push(`category = $${pIdx++}`); params.push(updates.category); }
+        params.push(ids);
+        const { rows } = await pool.query(
+          `UPDATE unibox_messages SET ${setParts.join(', ')} WHERE id = ANY($${pIdx}::int[]) RETURNING id, account_email, imap_folder, imap_uid, message_id, thread_id`,
+          params
+        );
+        affectedRows = rows;
+      } else {
+        const idSet = new Set(ids);
+        for (const m of memoryUniboxMessages) {
+          if (idSet.has(Number(m.id))) {
+            if (typeof updates.unread === 'boolean') m.unread = updates.unread;
+            if (typeof updates.flagged === 'boolean') m.flagged = updates.flagged;
+            if (typeof updates.pinned === 'boolean') m.pinned = updates.pinned;
+            if (typeof updates.important === 'boolean') m.important = updates.important;
+            if ('snoozed_until' in updates) m.snoozed_until = updates.snoozed_until;
+            if (updates.category) m.category = updates.category;
+            affectedRows.push(m);
+          }
+        }
+      }
+
+      // Best-effort live IMAP flag sync (\Seen / \Flagged) in background without blocking UX
+      if ((typeof updates.unread === 'boolean' || typeof updates.flagged === 'boolean') && affectedRows.length > 0 && affectedRows.length <= 15) {
+        const byAcct = new Map<string, any[]>();
+        for (const r of affectedRows) {
+          const acct = String(r.account_email || '').trim();
+          if (!acct) continue;
+          if (!byAcct.has(acct)) byAcct.set(acct, []);
+          byAcct.get(acct)!.push(r);
+        }
+        (async () => {
+          for (const [acct, list] of byAcct.entries()) {
+            try {
+              const creds = await resolveInboxCredentials(acct);
+              if (!creds.pass) continue;
+              const client = await connectImapClient(creds.imapHost, creds.imapPort, creds.userName || creds.email, creds.pass);
+              for (const item of list) {
+                const folderPath = item.imap_folder || 'INBOX';
+                try {
+                  const lock = await client.getMailboxLock(folderPath);
+                  try {
+                    let uids: number[] = [];
+                    if (item.imap_uid) {
+                      uids = [Number(item.imap_uid)];
+                    } else {
+                      const rawId = extractRawMessageId(item.message_id, item.thread_id);
+                      if (rawId) {
+                        const found = await client.search({ header: { 'message-id': rawId } }, { uid: true });
+                        if (Array.isArray(found)) uids = found;
+                      }
+                    }
+                    if (uids.length > 0) {
+                      if (typeof updates.unread === 'boolean') {
+                        if (updates.unread) await client.messageFlagsRemove(uids, ['\\Seen'], { uid: true });
+                        else await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
+                      }
+                      if (typeof updates.flagged === 'boolean') {
+                        if (updates.flagged) await client.messageFlagsAdd(uids, ['\\Flagged'], { uid: true });
+                        else await client.messageFlagsRemove(uids, ['\\Flagged'], { uid: true });
+                      }
+                    }
+                  } finally {
+                    lock.release();
+                  }
+                } catch {
+                  // non-fatal per message
+                }
+              }
+              await client.logout();
+            } catch {
+              // non-fatal
+            }
+          }
+        })();
+      }
+
+      res.json({ success: true, updated: affectedRows.length });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to update message flags' });
+    }
+  });
+
+  app.post('/api/unibox/move', requireApiKey, async (req, res) => {
+    try {
+      const { id, ids, messageId, accountEmail, targetFolder } = req.body || {};
       const folderKey = String(targetFolder || '').trim();
       if (!folderKey) {
         return res.status(400).json({ success: false, error: 'targetFolder is required.' });
       }
 
+      const systemFolders = new Set(['inbox', 'spam', 'sent', 'drafts', 'trash', 'archive']);
       let customFolderName: string | null = null;
-      if (!['inbox', 'spam', 'sent'].includes(folderKey)) {
+      if (!systemFolders.has(folderKey)) {
         if (dbConnected) {
           const { rows } = await pool.query('SELECT name FROM unibox_folders WHERE slug = $1', [folderKey]);
           if (rows.length === 0) {
@@ -5869,53 +7655,64 @@ async function startServer() {
         }
       }
 
-      let msg: any = null;
+      const bulkIds: number[] = Array.isArray(ids)
+        ? ids.map((v: any) => Number(v)).filter((n: number) => Number.isFinite(n) && n > 0)
+        : id
+          ? [Number(id)].filter((n) => Number.isFinite(n) && n > 0)
+          : [];
+
+      let msgs: any[] = [];
       if (dbConnected) {
-        const { rows } = id
-          ? await pool.query('SELECT * FROM unibox_messages WHERE id = $1', [id])
-          : await pool.query('SELECT * FROM unibox_messages WHERE message_id = $1', [messageId]);
-        msg = rows[0] || null;
+        if (bulkIds.length > 0) {
+          const { rows } = await pool.query('SELECT * FROM unibox_messages WHERE id = ANY($1::int[])', [bulkIds]);
+          msgs = rows;
+        } else if (messageId) {
+          const { rows } = await pool.query('SELECT * FROM unibox_messages WHERE message_id = $1', [messageId]);
+          msgs = rows;
+        }
       } else {
-        msg = memoryUniboxMessages.find((m) => (id ? String(m.id) === String(id) : m.message_id === messageId)) || null;
+        const idSet = new Set(bulkIds);
+        msgs = memoryUniboxMessages.filter((m) => (bulkIds.length > 0 ? idSet.has(Number(m.id)) : m.message_id === messageId));
       }
 
-      const acct = msg?.account_email || accountEmail;
-      const msgId = msg?.message_id || messageId;
-      const rawImapMsgId = extractRawMessageId(msgId, msg?.thread_id);
-      const sourceFolderKey = msg?.folder || (folderKey === 'inbox' ? 'spam' : 'inbox');
-
-      // Best-effort real IMAP move on Stalwart when moving between Primary Inbox and Spam/Junk
+      // Best-effort real IMAP move when moving between Inbox / Spam / Trash / Archive
       let imapMoved = false;
-      if ((folderKey === 'inbox' || folderKey === 'spam') && acct && rawImapMsgId) {
-        try {
-          const creds = await resolveInboxCredentials(acct);
-          if (creds.pass) {
-            const client = new ImapFlow({
-              host: creds.imapHost,
-              port: creds.imapPort,
-              secure: true,
-              auth: { user: creds.email, pass: creds.pass },
-              tls: { rejectUnauthorized: false },
-              logger: false
-            });
-            await client.connect();
+      if (['inbox', 'spam', 'trash', 'archive'].includes(folderKey) && msgs.length > 0 && msgs.length <= 10) {
+        for (const msg of msgs) {
+          const acct = msg?.account_email || accountEmail;
+          const rawImapMsgId = extractRawMessageId(msg?.message_id || messageId, msg?.thread_id);
+          const sourceFolderKey = msg?.folder || 'inbox';
+          if (!acct || !rawImapMsgId) continue;
+          try {
+            const creds = await resolveInboxCredentials(acct);
+            if (!creds.pass) continue;
+            const client = await connectImapClient(creds.imapHost, creds.imapPort, creds.userName || creds.email, creds.pass);
             const boxes = await client.list();
             const inboxBox = boxes.find((m: any) => m.specialUse === '\\Inbox' || /^inbox$/i.test(m.name));
             const spamBox = boxes.find((m: any) => m.specialUse === '\\Junk' || /(junk|spam|bulk)/i.test(m.name || m.path));
+            const trashBox = boxes.find((m: any) => m.specialUse === '\\Trash' || /^(trash|deleted|bin)$/i.test(m.name || ''));
+            const archiveBox = boxes.find((m: any) => m.specialUse === '\\Archive' || /^archive$/i.test(m.name || ''));
             const inboxPath = inboxBox?.path || inboxBox?.name || 'INBOX';
             const spamPath = spamBox?.path || spamBox?.name || 'Junk';
+            const trashPath = trashBox?.path || trashBox?.name || 'Trash';
+            const archivePath = archiveBox?.path || archiveBox?.name || '';
 
-            const fromPath = sourceFolderKey === 'spam' ? spamPath : inboxPath;
-            const toPath = folderKey === 'spam' ? spamPath : inboxPath;
+            const fromPath = msg.imap_folder || (sourceFolderKey === 'spam' ? spamPath : sourceFolderKey === 'trash' ? trashPath : inboxPath);
+            const toPath =
+              folderKey === 'spam'
+                ? spamPath
+                : folderKey === 'trash'
+                  ? trashPath
+                  : folderKey === 'archive'
+                    ? archivePath
+                    : inboxPath;
 
-            if (fromPath !== toPath) {
+            if (toPath && fromPath !== toPath) {
               const lock = await client.getMailboxLock(fromPath);
               try {
                 const uids = await client.search({ header: { 'message-id': rawImapMsgId } }, { uid: true });
                 if (Array.isArray(uids) && uids.length > 0) {
-                  if (folderKey === 'inbox') {
-                    await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
-                  }
+                  if (folderKey === 'inbox') await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
                   await client.messageMove(uids, toPath, { uid: true });
                   imapMoved = true;
                 }
@@ -5924,47 +7721,226 @@ async function startServer() {
               }
             }
             await client.logout();
+          } catch (imapErr: any) {
+            console.warn('[Unibox IMAP Move Warning]:', imapErr.message);
           }
-        } catch (imapErr: any) {
-          console.warn('[Unibox IMAP Move Warning]:', imapErr.message);
         }
       }
 
       if (dbConnected) {
-        if (id) {
-          await pool.query('UPDATE unibox_messages SET folder = $1 WHERE id = $2', [folderKey, id]);
-        } else if (msgId) {
-          await pool.query('UPDATE unibox_messages SET folder = $1 WHERE message_id = $2', [folderKey, msgId]);
+        if (bulkIds.length > 0) {
+          await pool.query('UPDATE unibox_messages SET folder = $1, snoozed_until = NULL WHERE id = ANY($2::int[])', [folderKey, bulkIds]);
+        } else if (messageId) {
+          await pool.query('UPDATE unibox_messages SET folder = $1, snoozed_until = NULL WHERE message_id = $2', [folderKey, messageId]);
         }
-      } else if (msg) {
-        msg.folder = folderKey;
+      } else {
+        for (const m of msgs) {
+          m.folder = folderKey;
+          m.snoozed_until = null;
+        }
       }
+
+      const labelMap: Record<string, string> = {
+        inbox: 'Primary Inbox',
+        spam: 'Junk Email',
+        trash: 'Trash',
+        archive: 'Archive',
+        sent: 'Sent',
+        drafts: 'Drafts'
+      };
 
       res.json({
         success: true,
         targetFolder: folderKey,
+        movedCount: msgs.length || bulkIds.length || 1,
         imapMoved,
         message: customFolderName
-          ? `Message moved to "${customFolderName}".`
-          : folderKey === 'inbox'
-            ? 'Message moved to Primary Inbox.'
-            : folderKey === 'spam'
-              ? 'Message moved to Spam.'
-              : `Message moved to ${folderKey}.`
+          ? `Moved to "${customFolderName}".`
+          : `Moved to ${labelMap[folderKey] || folderKey}.`
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message || 'Failed to move message' });
     }
   });
 
-  app.delete('/api/unibox/messages/:id', async (req, res) => {
+  // Save or update a Unibox draft
+  app.post('/api/unibox/drafts', requireApiKey, async (req, res) => {
+    try {
+      const draftId = Number(req.body?.id) || 0;
+      const accountEmail = String(req.body?.senderEmail || '').trim();
+      const recipientEmail = String(req.body?.recipientEmail || '').trim();
+      const ccEmails = String(req.body?.cc || '').trim();
+      const subject = String(req.body?.subject || '(No Subject)').trim();
+      const bodyText = String(req.body?.body || '');
+      if (!accountEmail) {
+        return res.status(400).json({ success: false, error: 'senderEmail is required to save a draft.' });
+      }
+      const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const bodyHtml = bodyText
+        .split(/\r?\n\r?\n/)
+        .map((p) => `<p>${esc(p).replace(/\r?\n/g, '<br/>')}</p>`)
+        .join('');
+
+      if (draftId > 0) {
+        if (dbConnected) {
+          const { rows } = await pool.query(
+            `UPDATE unibox_messages
+             SET sender_email = $1, recipient_email = $2, cc_emails = $3, subject = $4, body_html = $5, body_text = $6, account_email = $1, date = CURRENT_TIMESTAMP
+             WHERE id = $7 AND folder = 'drafts'
+             RETURNING *`,
+            [accountEmail, recipientEmail, ccEmails || null, subject, bodyHtml, bodyText, draftId]
+          );
+          if (rows.length > 0) return res.json({ success: true, draft: rows[0] });
+        } else {
+          const found = memoryUniboxMessages.find((m) => Number(m.id) === draftId && m.folder === 'drafts');
+          if (found) {
+            found.sender_email = accountEmail;
+            found.account_email = accountEmail;
+            found.recipient_email = recipientEmail;
+            found.cc_emails = ccEmails || null;
+            found.subject = subject;
+            found.body_html = bodyHtml;
+            found.body_text = bodyText;
+            found.date = new Date().toISOString();
+            return res.json({ success: true, draft: found });
+          }
+        }
+      }
+
+      const msgId = `<draft-${crypto.randomUUID()}@${accountEmail.split('@')[1] || 'local'}>`;
+      await upsertUniboxMessage({
+        message_id: msgId,
+        thread_id: msgId,
+        sender_email: accountEmail,
+        recipient_email: recipientEmail || '(Draft recipient)',
+        cc_emails: ccEmails || null,
+        subject,
+        body_html: bodyHtml,
+        body_text: bodyText,
+        direction: 'outbound',
+        folder: 'drafts',
+        account_email: accountEmail,
+        date: new Date(),
+        unread: false
+      }, false);
+
+      res.json({ success: true, messageId: msgId, message: 'Draft saved.' });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to save draft' });
+    }
+  });
+
+  // Download an email attachment live from IMAP with strict security headers
+  app.get('/api/unibox/messages/:id/attachment/:index', requireApiKey, async (req, res) => {
     try {
       const id = Number(req.params.id);
+      const attIndex = Number(req.params.index);
+      if (!Number.isFinite(id) || id <= 0 || !Number.isFinite(attIndex) || attIndex < 0) {
+        return res.status(400).json({ success: false, error: 'Invalid message or attachment index.' });
+      }
+      let msg: any = null;
       if (dbConnected) {
-        await pool.query('DELETE FROM unibox_messages WHERE id = $1', [id]);
+        const { rows } = await pool.query('SELECT * FROM unibox_messages WHERE id = $1', [id]);
+        msg = rows[0] || null;
+      } else {
+        msg = memoryUniboxMessages.find((m) => Number(m.id) === id) || null;
+      }
+      if (!msg) return res.status(404).json({ success: false, error: 'Message not found.' });
+
+      const creds = await resolveInboxCredentials(msg.account_email);
+      if (!creds.pass) {
+        return res.status(400).json({ success: false, error: 'Mailbox IMAP credentials are not configured.' });
+      }
+
+      const client = await connectImapClient(creds.imapHost, creds.imapPort, creds.userName || creds.email, creds.pass);
+      try {
+        const folderPath = msg.imap_folder || 'INBOX';
+        const lock = await client.getMailboxLock(folderPath);
+        try {
+          let uid = Number(msg.imap_uid) || 0;
+          if (!uid) {
+            const rawId = extractRawMessageId(msg.message_id, msg.thread_id);
+            if (rawId) {
+              const found = await client.search({ header: { 'message-id': rawId } }, { uid: true });
+              if (Array.isArray(found) && found.length > 0) uid = found[0];
+            }
+          }
+          if (!uid) return res.status(404).json({ success: false, error: 'Original message not found on IMAP server.' });
+          const fetched = await client.fetchOne(String(uid), { source: true }, { uid: true });
+          if (!fetched || !fetched.source) {
+            return res.status(404).json({ success: false, error: 'Unable to fetch raw email from IMAP.' });
+          }
+          const parsed: any = await simpleParser(fetched.source as any);
+          const att = Array.isArray(parsed.attachments) ? parsed.attachments[attIndex] : null;
+          if (!att || !att.content) {
+            return res.status(404).json({ success: false, error: 'Attachment not found on message.' });
+          }
+          const safeFilename = String(att.filename || `attachment-${attIndex + 1}`).replace(/[^\w.\- ()]/g, '_').slice(0, 140);
+          res.setHeader('Content-Type', String(att.contentType || 'application/octet-stream'));
+          res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          return res.send(att.content);
+        } finally {
+          lock.release();
+        }
+      } finally {
+        await client.logout().catch(() => {});
+      }
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to download attachment' });
+    }
+  });
+
+  // Update a mailbox display label inline from Unibox sidebar
+  app.patch('/api/accounts/:email/label', requireApiKey, async (req, res) => {
+    try {
+      const targetEmail = decodeURIComponent(String(req.params.email || '')).trim();
+      const label = String(req.body?.label || '').trim().slice(0, 120);
+      if (!targetEmail || !label) {
+        return res.status(400).json({ success: false, error: 'Email and non-empty label are required.' });
+      }
+      if (dbConnected) {
+        const { rows } = await pool.query(
+          'UPDATE sending_inboxes SET sender_name = $1 WHERE LOWER(email) = LOWER($2) RETURNING id, email, sender_name',
+          [label, targetEmail]
+        );
+        if (rows.length === 0) return res.status(404).json({ success: false, error: 'Mailbox not found.' });
+        return res.json({ success: true, account: rows[0] });
+      }
+      const found = memoryInboxes.find((i) => String(i.email || '').toLowerCase() === targetEmail.toLowerCase());
+      if (!found) return res.status(404).json({ success: false, error: 'Mailbox not found.' });
+      found.sender_name = label;
+      res.json({ success: true, account: { id: found.id, email: found.email, sender_name: found.sender_name } });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to update mailbox label' });
+    }
+  });
+
+  app.delete('/api/unibox/messages/:id', requireApiKey, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const permanent = String(req.query.permanent || '') === 'true';
+      if (dbConnected) {
+        if (permanent) {
+          await pool.query('DELETE FROM unibox_messages WHERE id = $1', [id]);
+        } else {
+          const { rows } = await pool.query('SELECT folder FROM unibox_messages WHERE id = $1', [id]);
+          if (rows[0]?.folder === 'trash') {
+            await pool.query('DELETE FROM unibox_messages WHERE id = $1', [id]);
+          } else {
+            await pool.query(`UPDATE unibox_messages SET folder = 'trash', snoozed_until = NULL WHERE id = $1`, [id]);
+          }
+        }
       } else {
         const idx = memoryUniboxMessages.findIndex((m) => Number(m.id) === id);
-        if (idx >= 0) memoryUniboxMessages.splice(idx, 1);
+        if (idx >= 0) {
+          if (permanent || memoryUniboxMessages[idx].folder === 'trash') {
+            memoryUniboxMessages.splice(idx, 1);
+          } else {
+            memoryUniboxMessages[idx].folder = 'trash';
+            memoryUniboxMessages[idx].snoozed_until = null;
+          }
+        }
       }
       res.json({ success: true });
     } catch (err: any) {
@@ -5972,33 +7948,57 @@ async function startServer() {
     }
   });
 
-  app.post('/api/unibox/sync', async (_req, res) => {
+  app.post('/api/unibox/sync', requireApiKey, async (req, res) => {
     try {
-      const result = await syncAllInboxes(true);
+      const accountEmail = typeof req.body?.accountEmail === 'string' && req.body.accountEmail.trim()
+        ? req.body.accountEmail.trim()
+        : undefined;
+      if (accountEmail) clearImapBackoff(accountEmail);
+      const result = await syncAllInboxes(true, accountEmail);
       if (result.skipped) {
         return res.json({
           success: true,
           syncedAccounts: 0,
+          errors: 0,
           message: result.reason || 'Sync skipped (no configured mailboxes).'
         });
       }
       res.json({
         success: true,
         syncedAccounts: result.syncedAccounts,
-        message: `Unibox synced successfully from ${result.syncedAccounts} IMAP mailbox(es) (all folders & aliases).`
+        errors: result.errors || 0,
+        message: accountEmail
+          ? `Synced ${accountEmail} (Inbox, Sent, Drafts, Junk & Trash).`
+          : `Synced ${result.syncedAccounts} IMAP mailbox(es)${result.errors ? ` (${result.errors} connection error(s))` : ''}.`
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message || 'IMAP sync failed' });
     }
   });
 
-  app.post('/api/unibox/reply', async (req, res) => {
+  app.post('/api/unibox/reply', requireApiKey, async (req, res) => {
     try {
-      const { senderEmail, recipientEmail, subject, body, fromAliasEmail } = req.body;
+      const { senderEmail, recipientEmail, subject, body, fromAliasEmail, cc, bcc, inReplyTo, references, threadId, originalMessageId, attachments } = req.body;
       if (!senderEmail || !recipientEmail || !subject || !body) {
         return res.status(400).json({ success: false, error: 'senderEmail, recipientEmail, subject, and body are required' });
       }
-      const result = await sendAndLogEmail(senderEmail, recipientEmail, subject, body, {}, fromAliasEmail);
+      const result = await sendAndLogEmail(senderEmail, recipientEmail, subject, body, {}, fromAliasEmail, {
+        cc,
+        bcc,
+        inReplyTo,
+        references,
+        threadId,
+        attachments: Array.isArray(attachments) ? attachments : undefined
+      });
+      // Mark original inbound message as replied
+      if (originalMessageId) {
+        if (dbConnected) {
+          await pool.query('UPDATE unibox_messages SET replied = TRUE, unread = FALSE WHERE id = $1', [Number(originalMessageId)]).catch(() => {});
+        } else {
+          const orig = memoryUniboxMessages.find((m) => Number(m.id) === Number(originalMessageId));
+          if (orig) { orig.replied = true; orig.unread = false; }
+        }
+      }
       res.json(result);
     } catch (err: any) {
       console.error('[Unibox Reply Error]:', err.message);
@@ -6006,15 +8006,19 @@ async function startServer() {
     }
   });
 
-  // Send a single standalone email from any configured sending inbox (with optional alias)
-  app.post('/api/unibox/send', async (req, res) => {
+  // Send a single standalone email from any configured sending inbox (with optional alias, CC/BCC, attachments)
+  app.post('/api/unibox/send', requireApiKey, async (req, res) => {
     try {
       const senderEmail = String(req.body?.senderEmail || '').trim();
       const fromAliasEmail = String(req.body?.fromAliasEmail || '').trim() || undefined;
       const recipientEmail = String(req.body?.recipientEmail || '').trim();
+      const cc = typeof req.body?.cc === 'string' ? req.body.cc.trim() : undefined;
+      const bcc = typeof req.body?.bcc === 'string' ? req.body.bcc.trim() : undefined;
       const subject = String(req.body?.subject || '').trim();
       const rawBody = String(req.body?.body || '');
       const isHtml = Boolean(req.body?.isHtml);
+      const draftId = Number(req.body?.draftId) || 0;
+      const attachments = Array.isArray(req.body?.attachments) ? req.body.attachments : undefined;
 
       if (!senderEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(senderEmail)) {
         return res.status(400).json({ success: false, error: 'Please select a valid sending inbox.' });
@@ -6038,7 +8042,21 @@ async function startServer() {
             .map((para) => `<p>${escapeHtml(para).replace(/\r?\n/g, '<br/>')}</p>`)
             .join('');
 
-      const result = await sendAndLogEmail(senderEmail, recipientEmail, subject, htmlBody, {}, fromAliasEmail);
+      const result = await sendAndLogEmail(senderEmail, recipientEmail, subject, htmlBody, {}, fromAliasEmail, {
+        cc,
+        bcc,
+        attachments
+      });
+
+      // Remove draft if sent from Drafts
+      if (draftId > 0) {
+        if (dbConnected) {
+          await pool.query(`DELETE FROM unibox_messages WHERE id = $1 AND folder = 'drafts'`, [draftId]).catch(() => {});
+        } else {
+          const dIdx = memoryUniboxMessages.findIndex((m) => Number(m.id) === draftId && m.folder === 'drafts');
+          if (dIdx >= 0) memoryUniboxMessages.splice(dIdx, 1);
+        }
+      }
 
       // Update sending_inboxes.sent_today (with UTC date rollover protection)
       const todayUtc = new Date().toISOString().slice(0, 10);
@@ -7467,15 +9485,79 @@ async function startServer() {
   // EMAIL WARMUP REST APIs
   // =========================================================================
 
-  app.get('/api/warmup/overview', async (_req, res) => {
+  app.get('/api/warmup/overview', requireApiKey, async (_req, res) => {
     try {
-      const [inboxes, rules, templates, peers, logs] = await Promise.all([
+      const [rawInboxes, rules, templates, peers, logs] = await Promise.all([
         ensureWarmupConfigsForInboxes(),
         getWarmupRules(),
         getWarmupTemplates(),
-        getWarmupPeers(),
+        getWarmupPeers(false),
         getWarmupLogs(150)
       ]);
+
+      const inboxes = rawInboxes.map((cfg) => {
+        const readiness = computeWarmupReadiness(cfg);
+        return {
+          ...cfg,
+          readiness_status: readiness.readiness_status,
+          placement_score: readiness.placement_score,
+          total_checked: readiness.total_checked
+        };
+      });
+
+      let pendingDispatchesCount = 0;
+      let providerStats = { gmailTotal: 0, gmailInbox: 0, outlookTotal: 0, outlookInbox: 0, overallTotal: 0, overallInbox: 0 };
+      let recentPlacementTests: any[] = [];
+
+      if (dbConnected) {
+        try {
+          const { rows: pendRows } = await pool.query(`SELECT COUNT(*)::int AS cnt FROM warmup_dispatches WHERE status = 'pending'`);
+          pendingDispatchesCount = Number(pendRows[0]?.cnt) || 0;
+
+          const { rows: pRows } = await pool.query(`
+            SELECT LOWER(COALESCE(provider, '')) AS provider, placement, COUNT(*)::int AS cnt
+            FROM warmup_dispatches
+            WHERE status = 'completed' AND placement IN ('primary', 'promotions', 'spam')
+              AND created_at >= NOW() - INTERVAL '14 days'
+            GROUP BY LOWER(COALESCE(provider, '')), placement
+          `);
+          for (const r of pRows) {
+            const cnt = Number(r.cnt) || 0;
+            const isInbox = r.placement === 'primary' || r.placement === 'promotions';
+            providerStats.overallTotal += cnt;
+            if (isInbox) providerStats.overallInbox += cnt;
+            if (r.provider.includes('gmail')) {
+              providerStats.gmailTotal += cnt;
+              if (isInbox) providerStats.gmailInbox += cnt;
+            } else if (r.provider.includes('outlook') || r.provider.includes('microsoft')) {
+              providerStats.outlookTotal += cnt;
+              if (isInbox) providerStats.outlookInbox += cnt;
+            }
+          }
+
+          const { rows: tRows } = await pool.query(`SELECT * FROM warmup_placement_tests ORDER BY created_at DESC LIMIT 8`);
+          recentPlacementTests = tRows;
+        } catch {
+          // non-fatal
+        }
+      } else {
+        pendingDispatchesCount = memoryWarmupDispatches.filter((d) => d.status === 'pending').length;
+        for (const d of memoryWarmupDispatches) {
+          if (d.status !== 'completed' || !['primary', 'promotions', 'spam'].includes(d.placement)) continue;
+          const isInbox = d.placement === 'primary' || d.placement === 'promotions';
+          providerStats.overallTotal++;
+          if (isInbox) providerStats.overallInbox++;
+          const prov = String(d.provider || '').toLowerCase();
+          if (prov.includes('gmail')) {
+            providerStats.gmailTotal++;
+            if (isInbox) providerStats.gmailInbox++;
+          } else if (prov.includes('outlook')) {
+            providerStats.outlookTotal++;
+            if (isInbox) providerStats.outlookInbox++;
+          }
+        }
+        recentPlacementTests = memoryPlacementTests.slice(0, 8);
+      }
 
       // Build 14-day chart series from real warmup_logs
       const days: { date: string; label: string; sent: number; replied: number; rescued: number; failed: number; projectedTarget: number }[] = [];
@@ -7508,6 +9590,12 @@ async function startServer() {
       const totalRescued = inboxes.reduce((sum, i) => sum + (Number(i.rescued_from_spam) || 0), 0);
       const enabledRules = rules.filter((r) => r.enabled).length;
 
+      const enabledPeers = peers.filter((p) => p.enabled !== false);
+      const credentialedSeeds = enabledPeers.filter((p) => p.has_password).length;
+      const gmailSeeds = enabledPeers.filter((p) => String(p.provider || '').toLowerCase().includes('gmail')).length;
+      const outlookSeeds = enabledPeers.filter((p) => String(p.provider || '').toLowerCase().includes('outlook')).length;
+      const yahooSeeds = enabledPeers.filter((p) => String(p.provider || '').toLowerCase().includes('yahoo')).length;
+
       res.json({
         success: true,
         summary: {
@@ -7521,7 +9609,17 @@ async function startServer() {
           totalRules: rules.length,
           smtpHost: STALWART_HOST,
           smtpPort: STALWART_SMTP_PORT,
-          imapPort: STALWART_IMAP_PORT
+          imapPort: STALWART_IMAP_PORT,
+          stealthMode: true,
+          connectedSeeds: enabledPeers.length,
+          credentialedSeeds,
+          gmailSeeds,
+          outlookSeeds,
+          yahooSeeds,
+          pendingDispatches: pendingDispatchesCount,
+          overallInboxRatePct: providerStats.overallTotal > 0 ? Math.round((providerStats.overallInbox / providerStats.overallTotal) * 100) : null,
+          gmailInboxRatePct: providerStats.gmailTotal > 0 ? Math.round((providerStats.gmailInbox / providerStats.gmailTotal) * 100) : null,
+          outlookInboxRatePct: providerStats.outlookTotal > 0 ? Math.round((providerStats.outlookInbox / providerStats.outlookTotal) * 100) : null
         },
         scheduler: {
           running: warmupSchedulerState.running,
@@ -7534,6 +9632,7 @@ async function startServer() {
         templates,
         peers,
         logs,
+        placementTests: recentPlacementTests,
         dailySeries: days
       });
     } catch (err: any) {
@@ -7541,7 +9640,7 @@ async function startServer() {
     }
   });
 
-  app.put('/api/warmup/inboxes/:email', async (req, res) => {
+  app.put('/api/warmup/inboxes/:email', requireApiKey, async (req, res) => {
     try {
       const targetEmail = decodeURIComponent(req.params.email).trim().toLowerCase();
       await ensureWarmupConfigsForInboxes();
@@ -7563,8 +9662,9 @@ async function startServer() {
       const sendWindowEnd = typeof body.send_window_end === 'string' ? body.send_window_end.slice(0, 10) : undefined;
       const timezone = typeof body.timezone === 'string' ? body.timezone.slice(0, 64) : undefined;
       const weekdaysOnly = body.weekdays_only !== undefined ? Boolean(body.weekdays_only) : undefined;
-      const warmupTag = typeof body.warmup_tag === 'string' ? body.warmup_tag.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 20) || 'OSW' : undefined;
+      const warmupTag = typeof body.warmup_tag === 'string' ? body.warmup_tag.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 20) || 'STEALTH' : undefined;
       const resetFailures = body.reset_failures === true;
+      const clearAutoShield = body.clear_auto_shield === true;
 
       if (dbConnected) {
         const { rows: existingRows } = await pool.query('SELECT * FROM warmup_configs WHERE LOWER(email) = LOWER($1)', [targetEmail]);
@@ -7595,8 +9695,10 @@ async function startServer() {
             weekdays_only = $17,
             warmup_tag = $18,
             consecutive_failures = $19,
+            auto_shield_paused = $20,
+            readiness_status = CASE WHEN $20 = FALSE AND readiness_status = 'needs_recovery' THEN 'warming_up' ELSE readiness_status END,
             updated_at = CURRENT_TIMESTAMP
-           WHERE LOWER(email) = LOWER($20)
+           WHERE LOWER(email) = LOWER($21)
            RETURNING *`,
           [
             nextEnabled,
@@ -7618,6 +9720,7 @@ async function startServer() {
             weekdaysOnly ?? cur.weekdays_only,
             warmupTag ?? cur.warmup_tag,
             resetFailures ? 0 : cur.consecutive_failures,
+            clearAutoShield ? false : Boolean(cur.auto_shield_paused),
             targetEmail
           ]
         );
@@ -7650,6 +9753,10 @@ async function startServer() {
       if (weekdaysOnly !== undefined) cfg.weekdays_only = weekdaysOnly;
       if (warmupTag !== undefined) cfg.warmup_tag = warmupTag;
       if (resetFailures) cfg.consecutive_failures = 0;
+      if (clearAutoShield) {
+        cfg.auto_shield_paused = false;
+        if (cfg.readiness_status === 'needs_recovery') cfg.readiness_status = 'warming_up';
+      }
       cfg.updated_at = new Date().toISOString();
 
       const memIb = memoryInboxes.find((i) => i.email.toLowerCase() === targetEmail);
@@ -7661,7 +9768,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/warmup/inboxes/bulk-toggle', async (req, res) => {
+  app.post('/api/warmup/inboxes/bulk-toggle', requireApiKey, async (req, res) => {
     try {
       const enabled = Boolean(req.body?.enabled);
       await ensureWarmupConfigsForInboxes();
@@ -7681,14 +9788,15 @@ async function startServer() {
     }
   });
 
-  app.post('/api/warmup/run-batch', async (req, res) => {
+  app.post('/api/warmup/run-batch', requireApiKey, async (req, res) => {
     try {
-      const { inboxEmail, count, includeSpamRescue, includeAutoReply } = req.body || {};
+      const { inboxEmail, count, includeSpamRescue, includeAutoReply, immediateEngage } = req.body || {};
       const result = await executeWarmupBatch({
         inboxEmail,
         count,
         includeSpamRescue,
-        includeAutoReply
+        includeAutoReply,
+        immediateEngage
       });
       res.json(result);
     } catch (err: any) {
@@ -7696,7 +9804,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/warmup/spam-rescue', async (req, res) => {
+  app.post('/api/warmup/spam-rescue', requireApiKey, async (req, res) => {
     try {
       const { inboxEmail } = req.body || {};
       const configs = await ensureWarmupConfigsForInboxes();
@@ -7913,61 +10021,286 @@ async function startServer() {
     }
   });
 
-  // Warmup External Seed Peers CRUD
-  app.get('/api/warmup/peers', async (_req, res) => {
+  // Warmup Seed Pool CRUD, Bulk Import & SMTP/IMAP Verification
+  app.get('/api/warmup/peers', requireApiKey, async (_req, res) => {
     try {
-      const peers = await getWarmupPeers();
+      const peers = await getWarmupPeers(false);
       res.json({ success: true, peers });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  app.post('/api/warmup/peers', async (req, res) => {
+  app.post('/api/warmup/peers', requireApiKey, async (req, res) => {
     try {
       const email = String(req.body?.email || '').trim().toLowerCase();
       if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-        return res.status(400).json({ success: false, error: 'Enter a valid peer email address.' });
+        return res.status(400).json({ success: false, error: 'Enter a valid seed email address.' });
       }
-      const domain = email.split('@')[1] || '';
-      const inferredProvider =
-        req.body?.provider ||
-        (/gmail|googlemail/i.test(domain) ? 'Gmail' : /outlook|hotmail|live|office365/i.test(domain) ? 'Outlook' : /yahoo/i.test(domain) ? 'Yahoo' : 'Custom SMTP');
-      const label = String(req.body?.label || email.split('@')[0]).trim();
+      const preset = inferSeedProviderPreset(email, req.body?.provider);
+      const label = String(req.body?.label || email.split('@')[0]).trim().slice(0, 120);
+      const smtpHost = String(req.body?.smtpHost || req.body?.smtp_host || preset.smtpHost).trim();
+      const imapHost = String(req.body?.imapHost || req.body?.imap_host || preset.imapHost).trim();
+      if (!isSafeExternalMailHost(smtpHost) || !isSafeExternalMailHost(imapHost)) {
+        return res.status(400).json({ success: false, error: 'Invalid or disallowed SMTP/IMAP hostname.' });
+      }
+      const smtpPort = Math.max(1, Math.min(65535, Number(req.body?.smtpPort || req.body?.smtp_port) || preset.smtpPort));
+      const imapPort = Math.max(1, Math.min(65535, Number(req.body?.imapPort || req.body?.imap_port) || preset.imapPort));
+      const securityMode = String(req.body?.securityMode || req.body?.security_mode || preset.securityMode).toUpperCase() === 'STARTTLS' ? 'STARTTLS' : 'SSL/TLS';
+      const dailyReplyLimit = Math.max(1, Math.min(100, Number(req.body?.dailyReplyLimit || req.body?.daily_reply_limit) || 15));
+      const rawPassword = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+      const passEncrypted = rawPassword ? encrypt(rawPassword) : null;
+      const today = new Date().toISOString().slice(0, 10);
 
       if (dbConnected) {
         const { rows } = await pool.query(
-          `INSERT INTO warmup_seed_peers (email, provider, label, enabled)
-           VALUES ($1, $2, $3, TRUE)
-           ON CONFLICT (email) DO UPDATE SET provider = EXCLUDED.provider, label = EXCLUDED.label, enabled = TRUE
+          `INSERT INTO warmup_seed_peers (email, provider, label, enabled, smtp_host, smtp_port, security_mode, imap_host, imap_port, pass_encrypted, daily_reply_limit, last_reset_date)
+           VALUES ($1, $2, $3, TRUE, $4, $5, $6, $7, $8, $9, $10, $11)
+           ON CONFLICT (email) DO UPDATE SET
+             provider = EXCLUDED.provider,
+             label = EXCLUDED.label,
+             enabled = TRUE,
+             smtp_host = EXCLUDED.smtp_host,
+             smtp_port = EXCLUDED.smtp_port,
+             security_mode = EXCLUDED.security_mode,
+             imap_host = EXCLUDED.imap_host,
+             imap_port = EXCLUDED.imap_port,
+             pass_encrypted = COALESCE(EXCLUDED.pass_encrypted, warmup_seed_peers.pass_encrypted),
+             daily_reply_limit = EXCLUDED.daily_reply_limit
            RETURNING *`,
-          [email, inferredProvider, label]
+          [email, preset.provider, label, smtpHost, smtpPort, securityMode, imapHost, imapPort, passEncrypted, dailyReplyLimit, today]
         );
-        return res.json({ success: true, peer: rows[0] });
+        return res.json({ success: true, peer: sanitizeSeedPeer(rows[0]) });
       }
+
       const existing = memoryWarmupPeers.find((p) => p.email === email);
       if (existing) {
-        existing.provider = inferredProvider;
+        existing.provider = preset.provider;
         existing.label = label;
         existing.enabled = true;
-        return res.json({ success: true, peer: existing });
+        existing.smtp_host = smtpHost;
+        existing.smtp_port = smtpPort;
+        existing.security_mode = securityMode;
+        existing.imap_host = imapHost;
+        existing.imap_port = imapPort;
+        existing.daily_reply_limit = dailyReplyLimit;
+        if (passEncrypted) existing.pass_encrypted = passEncrypted;
+        return res.json({ success: true, peer: sanitizeSeedPeer(existing) });
       }
       const peer = {
         id: memoryWarmupPeers.length + 1,
         email,
-        provider: inferredProvider,
+        provider: preset.provider,
         label,
         enabled: true,
+        smtp_host: smtpHost,
+        smtp_port: smtpPort,
+        security_mode: securityMode,
+        imap_host: imapHost,
+        imap_port: imapPort,
+        pass_encrypted: passEncrypted,
+        daily_reply_limit: dailyReplyLimit,
+        replies_today: 0,
+        last_reset_date: today,
+        last_test_ok: null,
+        last_test_message: null,
         created_at: new Date().toISOString()
       };
       memoryWarmupPeers.unshift(peer);
-      res.json({ success: true, peer });
+      res.json({ success: true, peer: sanitizeSeedPeer(peer) });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  app.delete('/api/warmup/peers/:id', async (req, res) => {
+  app.post('/api/warmup/peers/bulk', requireApiKey, async (req, res) => {
+    try {
+      const providerHint = String(req.body?.provider || '').trim();
+      const dailyReplyLimit = Math.max(1, Math.min(100, Number(req.body?.dailyReplyLimit) || 15));
+      const customSmtpHost = typeof req.body?.smtpHost === 'string' ? req.body.smtpHost.trim() : '';
+      const customImapHost = typeof req.body?.imapHost === 'string' ? req.body.imapHost.trim() : '';
+      const customSmtpPort = Number(req.body?.smtpPort) || 0;
+      const customImapPort = Number(req.body?.imapPort) || 0;
+      const customSecurityMode = typeof req.body?.securityMode === 'string' ? req.body.securityMode.trim().toUpperCase() : '';
+
+      let items: Array<{ email: string; password?: string; label?: string; provider?: string }> = [];
+      if (Array.isArray(req.body?.seeds)) {
+        items = req.body.seeds;
+      } else if (typeof req.body?.rawText === 'string') {
+        const lines = req.body.rawText.split(/\r?\n/).map((l: string) => l.trim()).filter(Boolean);
+        for (const line of lines) {
+          if (/^email[\s,;|]/i.test(line)) continue; // skip CSV header
+          // Support email,app_password or email:app_password or email;app_password or email\tapp_password
+          const parts = line.includes(',')
+            ? line.split(',')
+            : line.includes(';')
+              ? line.split(';')
+              : line.includes('\t')
+                ? line.split('\t')
+                : line.includes(':')
+                  ? [line.slice(0, line.indexOf(':')), line.slice(line.indexOf(':') + 1)]
+                  : [line];
+          const email = String(parts[0] || '').trim().toLowerCase();
+          const password = parts[1] ? String(parts[1]).trim() : '';
+          const label = parts[2] ? String(parts[2]).trim() : '';
+          if (email) items.push({ email, password, label });
+        }
+      }
+
+      if (items.length === 0) {
+        return res.status(400).json({ success: false, error: 'Paste at least one seed account (format: email,app_password).' });
+      }
+      if (items.length > 200) {
+        items = items.slice(0, 200);
+      }
+
+      const today = new Date().toISOString().slice(0, 10);
+      let imported = 0;
+      const errors: Array<{ email: string; error: string }> = [];
+      const savedPeers: any[] = [];
+
+      for (const item of items) {
+        const email = String(item.email || '').trim().toLowerCase();
+        if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          errors.push({ email: email || '(blank)', error: 'Invalid email address' });
+          continue;
+        }
+        const preset = inferSeedProviderPreset(email, item.provider || providerHint);
+        const smtpHost = customSmtpHost || preset.smtpHost;
+        const imapHost = customImapHost || preset.imapHost;
+        if (!isSafeExternalMailHost(smtpHost) || !isSafeExternalMailHost(imapHost)) {
+          errors.push({ email, error: 'Disallowed SMTP/IMAP hostname' });
+          continue;
+        }
+        const smtpPort = customSmtpPort > 0 ? Math.min(65535, customSmtpPort) : preset.smtpPort;
+        const imapPort = customImapPort > 0 ? Math.min(65535, customImapPort) : preset.imapPort;
+        const securityMode = customSecurityMode === 'STARTTLS' ? 'STARTTLS' : customSecurityMode === 'SSL/TLS' ? 'SSL/TLS' : preset.securityMode;
+        const label = String(item.label || email.split('@')[0]).trim().slice(0, 120);
+        const rawPassword = String(item.password || '').trim();
+        const passEncrypted = rawPassword ? encrypt(rawPassword) : null;
+
+        if (dbConnected) {
+          const { rows } = await pool.query(
+            `INSERT INTO warmup_seed_peers (email, provider, label, enabled, smtp_host, smtp_port, security_mode, imap_host, imap_port, pass_encrypted, daily_reply_limit, last_reset_date)
+             VALUES ($1, $2, $3, TRUE, $4, $5, $6, $7, $8, $9, $10, $11)
+             ON CONFLICT (email) DO UPDATE SET
+               provider = EXCLUDED.provider,
+               label = EXCLUDED.label,
+               enabled = TRUE,
+               smtp_host = EXCLUDED.smtp_host,
+               smtp_port = EXCLUDED.smtp_port,
+               security_mode = EXCLUDED.security_mode,
+               imap_host = EXCLUDED.imap_host,
+               imap_port = EXCLUDED.imap_port,
+               pass_encrypted = COALESCE(EXCLUDED.pass_encrypted, warmup_seed_peers.pass_encrypted),
+               daily_reply_limit = EXCLUDED.daily_reply_limit
+             RETURNING *`,
+            [email, preset.provider, label, smtpHost, smtpPort, securityMode, imapHost, imapPort, passEncrypted, dailyReplyLimit, today]
+          );
+          savedPeers.push(sanitizeSeedPeer(rows[0]));
+        } else {
+          const existing = memoryWarmupPeers.find((p) => p.email === email);
+          if (existing) {
+            existing.provider = preset.provider;
+            existing.label = label;
+            existing.enabled = true;
+            existing.smtp_host = smtpHost;
+            existing.smtp_port = smtpPort;
+            existing.security_mode = securityMode;
+            existing.imap_host = imapHost;
+            existing.imap_port = imapPort;
+            existing.daily_reply_limit = dailyReplyLimit;
+            if (passEncrypted) existing.pass_encrypted = passEncrypted;
+            savedPeers.push(sanitizeSeedPeer(existing));
+          } else {
+            const peer = {
+              id: memoryWarmupPeers.length + 1,
+              email,
+              provider: preset.provider,
+              label,
+              enabled: true,
+              smtp_host: smtpHost,
+              smtp_port: smtpPort,
+              security_mode: securityMode,
+              imap_host: imapHost,
+              imap_port: imapPort,
+              pass_encrypted: passEncrypted,
+              daily_reply_limit: dailyReplyLimit,
+              replies_today: 0,
+              last_reset_date: today,
+              last_test_ok: null,
+              last_test_message: null,
+              created_at: new Date().toISOString()
+            };
+            memoryWarmupPeers.unshift(peer);
+            savedPeers.push(sanitizeSeedPeer(peer));
+          }
+        }
+        imported++;
+      }
+
+      res.json({
+        success: imported > 0,
+        imported,
+        errors,
+        peers: savedPeers,
+        message: `Imported ${imported} warmup seed account(s)${errors.length > 0 ? ` (${errors.length} skipped)` : ''}.`
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.put('/api/warmup/peers/:id', requireApiKey, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isFinite(id) || id <= 0) {
+        return res.status(400).json({ success: false, error: 'Invalid seed ID.' });
+      }
+      const enabled = req.body?.enabled !== undefined ? Boolean(req.body.enabled) : undefined;
+      const dailyReplyLimit = req.body?.dailyReplyLimit !== undefined
+        ? Math.max(1, Math.min(100, Number(req.body.dailyReplyLimit)))
+        : undefined;
+      const rawPassword = typeof req.body?.password === 'string' && req.body.password.trim() ? req.body.password.trim() : null;
+      const passEncrypted = rawPassword ? encrypt(rawPassword) : null;
+
+      if (dbConnected) {
+        const { rows: existing } = await pool.query('SELECT * FROM warmup_seed_peers WHERE id = $1', [id]);
+        if (existing.length === 0) return res.status(404).json({ success: false, error: 'Seed not found.' });
+        const cur = existing[0];
+        const { rows } = await pool.query(
+          `UPDATE warmup_seed_peers
+           SET enabled = $1, daily_reply_limit = $2, pass_encrypted = COALESCE($3, pass_encrypted)
+           WHERE id = $4 RETURNING *`,
+          [enabled ?? cur.enabled, dailyReplyLimit ?? cur.daily_reply_limit ?? 15, passEncrypted, id]
+        );
+        return res.json({ success: true, peer: sanitizeSeedPeer(rows[0]) });
+      }
+      const peer = memoryWarmupPeers.find((p) => p.id === id);
+      if (!peer) return res.status(404).json({ success: false, error: 'Seed not found.' });
+      if (enabled !== undefined) peer.enabled = enabled;
+      if (dailyReplyLimit !== undefined) peer.daily_reply_limit = dailyReplyLimit;
+      if (passEncrypted) peer.pass_encrypted = passEncrypted;
+      res.json({ success: true, peer: sanitizeSeedPeer(peer) });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/warmup/peers/:id/test', requireApiKey, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const peers = await getWarmupPeers(true);
+      const peer = peers.find((p) => Number(p.id) === id);
+      if (!peer) return res.status(404).json({ success: false, error: 'Seed account not found.' });
+      const result = await testSeedPeerConnection(peer);
+      res.json({ success: result.ok, ...result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/warmup/peers/:id', requireApiKey, async (req, res) => {
     try {
       const id = Number(req.params.id);
       if (dbConnected) {
@@ -7982,8 +10315,173 @@ async function startServer() {
     }
   });
 
+  // Trigger Delayed Engagement Worker (check seed IMAP for Primary/Promotions/Spam, rescue Spam, send delayed replies)
+  app.post('/api/warmup/process-engagements', requireApiKey, async (req, res) => {
+    try {
+      const forceAll = Boolean(req.body?.forceAll);
+      const summary = await processDueWarmupDispatches({ forceAll, maxItems: 15 });
+      res.json({
+        success: true,
+        ...summary,
+        message: summary.busy
+          ? 'Engagement worker is currently busy; try again in a few seconds.'
+          : `Processed ${summary.processed} seed engagement(s): ${summary.primary} Primary, ${summary.promotions} Promotions, ${summary.spam} Spam (${summary.rescued} rescued), ${summary.replied} natural replies sent.`
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // Pre-Campaign Live Placement Test & Copy Spam-Risk Audit
+  app.post('/api/warmup/placement-test', requireApiKey, async (req, res) => {
+    try {
+      const senderEmail = String(req.body?.senderEmail || '').trim();
+      const subjectRaw = String(req.body?.subject || '').trim();
+      const bodyRaw = String(req.body?.body || '').trim();
+      const campaignId = req.body?.campaignId ? String(req.body.campaignId) : null;
+      const plainTextOnly = Boolean(req.body?.plainTextOnly);
+      const trackOpens = Boolean(req.body?.trackOpens);
+      const sendLiveSeedTest = req.body?.sendLiveSeedTest !== false;
+
+      const audit = auditCampaignCopy(subjectRaw, bodyRaw, { plainTextOnly, trackOpens });
+      const seedResults: any[] = [];
+
+      if (sendLiveSeedTest && senderEmail) {
+        const allPeers = (await getWarmupPeers(true)).filter((p) => p.enabled !== false && Boolean(p.pass_encrypted));
+        // Pick up to 5 diverse seeds (prefer Gmail + Outlook + Yahoo mix)
+        const picked: any[] = [];
+        const byProvider = (kw: string) => allPeers.filter((p) => String(p.provider || '').toLowerCase().includes(kw));
+        const pools = [byProvider('gmail'), byProvider('outlook'), byProvider('yahoo'), allPeers];
+        for (const poolList of pools) {
+          for (const candidate of poolList) {
+            if (picked.length >= 5) break;
+            if (!picked.some((x) => x.email === candidate.email)) picked.push(candidate);
+          }
+        }
+
+        const sampleData = { firstName: 'Alex', lastName: 'Morgan', company: 'Northstar', jobTitle: 'Director', email: 'alex@example.com' };
+        const renderedSubject = applyMergeTags(subjectRaw || 'Quick question', sampleData);
+        const renderedHtml = applyMergeTags(formatBodyToHtml(bodyRaw || 'Hi Alex, wanted to share a quick note.'), sampleData);
+
+        for (const seed of picked) {
+          try {
+            const sent = await sendAndLogEmail(
+              senderEmail,
+              seed.email,
+              renderedSubject,
+              renderedHtml,
+              sampleData,
+              undefined,
+              { plainTextOnly, trackOpens }
+            );
+            seedResults.push({
+              seedEmail: seed.email,
+              provider: seed.provider || 'Seed',
+              subject: renderedSubject,
+              messageId: sent.messageId,
+              status: 'sent',
+              placement: 'pending',
+              detail: 'Dispatched — click Re-check IMAP in ~20s to inspect Primary vs. Promotions vs. Spam'
+            });
+          } catch (sendErr: any) {
+            seedResults.push({
+              seedEmail: seed.email,
+              provider: seed.provider || 'Seed',
+              subject: renderedSubject,
+              messageId: null,
+              status: 'failed',
+              placement: 'failed',
+              detail: sendErr?.message || 'SMTP send failed'
+            });
+          }
+        }
+      }
+
+      const initialStatus = seedResults.some((s) => s.placement === 'pending') ? 'checking' : 'completed';
+      let savedTest: any = null;
+      if (dbConnected) {
+        const { rows } = await pool.query(
+          `INSERT INTO warmup_placement_tests (campaign_id, sender_email, subject, copy_score, copy_warnings, seed_results, status)
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7) RETURNING *`,
+          [campaignId, senderEmail || '(copy-only)', subjectRaw, audit.copyScore, JSON.stringify(audit.warnings), JSON.stringify(seedResults), initialStatus]
+        );
+        savedTest = rows[0];
+      } else {
+        savedTest = {
+          id: memoryPlacementTests.length + 1,
+          campaign_id: campaignId,
+          sender_email: senderEmail || '(copy-only)',
+          subject: subjectRaw,
+          copy_score: audit.copyScore,
+          copy_warnings: audit.warnings,
+          seed_results: seedResults,
+          status: initialStatus,
+          created_at: new Date().toISOString()
+        };
+        memoryPlacementTests.unshift(savedTest);
+      }
+
+      // Schedule an automatic non-blocking IMAP placement check 20s later if live seeds were sent
+      if (initialStatus === 'checking' && savedTest?.id) {
+        const testId = Number(savedTest.id);
+        setTimeout(() => {
+          checkPlacementTestImap(testId).catch(() => {});
+        }, 20_000);
+      }
+
+      res.json({
+        success: true,
+        test: savedTest,
+        copyScore: audit.copyScore,
+        warnings: audit.warnings,
+        seedsDispatched: seedResults.filter((s) => s.status === 'sent').length
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get('/api/warmup/placement-tests', requireApiKey, async (_req, res) => {
+    try {
+      if (dbConnected) {
+        const { rows } = await pool.query('SELECT * FROM warmup_placement_tests ORDER BY created_at DESC LIMIT 15');
+        return res.json({ success: true, tests: rows });
+      }
+      res.json({ success: true, tests: memoryPlacementTests.slice(0, 15) });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get('/api/warmup/placement-test/:id', requireApiKey, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (dbConnected) {
+        const { rows } = await pool.query('SELECT * FROM warmup_placement_tests WHERE id = $1', [id]);
+        if (rows.length === 0) return res.status(404).json({ success: false, error: 'Placement test not found.' });
+        return res.json({ success: true, test: rows[0] });
+      }
+      const found = memoryPlacementTests.find((t) => Number(t.id) === id);
+      if (!found) return res.status(404).json({ success: false, error: 'Placement test not found.' });
+      res.json({ success: true, test: found });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/warmup/placement-test/:id/check', requireApiKey, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const updated = await checkPlacementTestImap(id);
+      if (!updated) return res.status(404).json({ success: false, error: 'Placement test not found.' });
+      res.json({ success: true, test: updated });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
   // Live DNS Deliverability Audit (MX / SPF / DMARC / DKIM)
-  app.post('/api/warmup/dns-check', async (req, res) => {
+  app.post('/api/warmup/dns-check', requireApiKey, async (req, res) => {
     try {
       const raw = String(req.body?.domain || '').trim();
       const domain = raw.includes('@') ? raw.split('@')[1] : raw;
@@ -7997,7 +10495,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/warmup/logs', async (_req, res) => {
+  app.delete('/api/warmup/logs', requireApiKey, async (_req, res) => {
     try {
       if (dbConnected) {
         await pool.query('DELETE FROM warmup_logs');
@@ -8020,6 +10518,7 @@ async function startServer() {
   app.listen(Number(PORT), '0.0.0.0', () => {
     console.log(`[Startup] SMTP Transport Configured -> Host: ${STALWART_HOST}, Port: ${STALWART_SMTP_PORT}, Secure: ${SMTP_SECURE}`);
     console.log(`University-Tutors Studio running on http://0.0.0.0:${PORT}`);
+    startDelayedEngagementWorker();
   });
 
   // Auto-provision any mailboxes defined in Dokploy .env (BULK_MAILBOXES) non-blockingly on startup

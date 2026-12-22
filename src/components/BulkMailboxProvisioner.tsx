@@ -6,6 +6,8 @@ import {
   Download,
   Eye,
   EyeOff,
+  Folder,
+  FolderPlus,
   RefreshCw,
   Rocket,
   Server,
@@ -70,6 +72,7 @@ interface BulkMailboxProvisionerProps {
   onToast: (message: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
   defaultSmtpHost?: string;
   inboxFolders?: Array<{ id: number; name: string; color: string; inboxCount: number }>;
+  onCreateFolder?: (name: string) => Promise<number | null>;
 }
 
 const REALISTIC_FIRST_NAMES = [
@@ -147,7 +150,8 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
   onProvisionComplete,
   onToast,
   defaultSmtpHost = 'mail.myclass.website',
-  inboxFolders = []
+  inboxFolders = [],
+  onCreateFolder
 }) => {
   const [activeTab, setActiveTab] = useState<'csv' | 'generate' | 'env'>('csv');
   const [status, setStatus] = useState<StalwartStatusResponse | null>(null);
@@ -167,6 +171,10 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
   const [createInStalwart, setCreateInStalwart] = useState(true);
   const [autoCreateDomains, setAutoCreateDomains] = useState(true);
   const [targetFolderId, setTargetFolderId] = useState<string>('');
+  const [showQuickFolderInput, setShowQuickFolderInput] = useState(false);
+  const [quickFolderName, setQuickFolderName] = useState('');
+  const [creatingQuickFolder, setCreatingQuickFolder] = useState(false);
+  const [movingResultsToFolder, setMovingResultsToFolder] = useState(false);
 
   // Auto-generator state
   const [genDomain, setGenDomain] = useState('myclass.website');
@@ -179,6 +187,65 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
   // Provisioning execution state
   const [isProvisioning, setIsProvisioning] = useState(false);
   const [provisionSummary, setProvisionSummary] = useState<BulkProvisionSummary | null>(null);
+
+  const handleQuickCreateFolder = async () => {
+    const trimmed = quickFolderName.trim();
+    if (!trimmed) {
+      onToast('Enter a folder name first (e.g. Campaign A - 15 Inboxes).', 'warning');
+      return;
+    }
+    setCreatingQuickFolder(true);
+    try {
+      let newId: number | null = null;
+      if (onCreateFolder) {
+        newId = await onCreateFolder(trimmed);
+      } else {
+        const res = await fetch('/api/inbox-folders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: trimmed, color: 'blue' })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) throw new Error(data.error || 'Could not create folder');
+        newId = Number(data.folder?.id) || null;
+        await onProvisionComplete();
+      }
+      if (newId) {
+        setTargetFolderId(String(newId));
+        setQuickFolderName('');
+        setShowQuickFolderInput(false);
+      }
+    } catch (err: any) {
+      onToast(err.message || 'Could not create folder', 'error');
+    } finally {
+      setCreatingQuickFolder(false);
+    }
+  };
+
+  const handleMoveResultsToFolder = async (folderIdStr: string) => {
+    if (!provisionSummary || provisionSummary.results.length === 0) return;
+    const emails = provisionSummary.results.filter((r) => r.appStatus !== 'error').map((r) => r.email);
+    if (emails.length === 0) return;
+    setMovingResultsToFolder(true);
+    try {
+      const res = await fetch('/api/accounts/assign-folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          emails,
+          folderId: folderIdStr ? Number(folderIdStr) : null
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to move mailboxes');
+      await onProvisionComplete();
+      onToast(data.message || `Moved ${emails.length} mailbox(es) to folder.`, 'success');
+    } catch (err: any) {
+      onToast(err.message || 'Could not move mailboxes to folder', 'error');
+    } finally {
+      setMovingResultsToFolder(false);
+    }
+  };
 
   const fetchStalwartStatus = async () => {
     setLoadingStatus(true);
@@ -593,23 +660,67 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
             </label>
           </div>
 
-          {inboxFolders.length > 0 && (
-            <div className="flex flex-wrap items-center gap-3 text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
-              <span className="text-[11px] font-semibold text-slate-700">Assign Created Mailboxes to Folder (Optional):</span>
-              <select
-                value={targetFolderId}
-                onChange={(e) => setTargetFolderId(e.target.value)}
-                className="px-2.5 py-1 border border-slate-300 rounded-lg bg-white text-slate-900 text-xs font-medium"
+          <div className="flex flex-wrap items-center gap-2.5 text-xs bg-indigo-50/70 border border-indigo-200 rounded-xl px-3.5 py-2.5">
+            <span className="text-xs font-bold text-slate-800 inline-flex items-center gap-1.5">
+              <Folder className="w-3.5 h-3.5 text-indigo-600" />
+              Save Created Mailboxes Into Folder:
+            </span>
+            <select
+              value={targetFolderId}
+              onChange={(e) => setTargetFolderId(e.target.value)}
+              className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-900 text-xs font-semibold min-w-[200px]"
+            >
+              <option value="">Unassigned (No folder yet)</option>
+              {inboxFolders.map((f) => (
+                <option key={f.id} value={String(f.id)}>
+                  {f.name} ({f.inboxCount} existing)
+                </option>
+              ))}
+            </select>
+            {showQuickFolderInput ? (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={quickFolderName}
+                  onChange={(e) => setQuickFolderName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleQuickCreateFolder();
+                    }
+                  }}
+                  placeholder="New folder name..."
+                  className="px-2.5 py-1 border border-slate-300 rounded-lg bg-white text-xs text-slate-900 w-44"
+                />
+                <button
+                  type="button"
+                  disabled={creatingQuickFolder}
+                  onClick={handleQuickCreateFolder}
+                  className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {creatingQuickFolder ? 'Creating...' : 'Create'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowQuickFolderInput(false);
+                    setQuickFolderName('');
+                  }}
+                  className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-slate-600 text-xs cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowQuickFolderInput(true)}
+                className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-indigo-100 border border-indigo-200 text-indigo-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
               >
-                <option value="">Unassigned (No folder)</option>
-                {inboxFolders.map((f) => (
-                  <option key={f.id} value={String(f.id)}>
-                    {f.name} ({f.inboxCount} existing)
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+                <FolderPlus className="w-3.5 h-3.5" /> + New Folder
+              </button>
+            )}
+          </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
             <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700">
@@ -760,7 +871,34 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
             </div>
           )}
 
-          <div className="flex justify-end">
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-[11px] font-bold text-slate-700 inline-flex items-center gap-1">
+                <Folder className="w-3.5 h-3.5 text-indigo-600" /> Target Folder:
+              </span>
+              <select
+                value={targetFolderId}
+                onChange={(e) => setTargetFolderId(e.target.value)}
+                className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-900 text-xs font-semibold"
+              >
+                <option value="">Unassigned (No folder yet)</option>
+                {inboxFolders.map((f) => (
+                  <option key={f.id} value={String(f.id)}>
+                    {f.name} ({f.inboxCount} existing)
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('csv');
+                  setShowQuickFolderInput(true);
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <FolderPlus className="w-3.5 h-3.5" /> + New Folder
+              </button>
+            </div>
             <button
               type="button"
               onClick={handleGenerateMailboxes}
@@ -833,6 +971,38 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
               )}
             </div>
           </div>
+
+          {/* 1-Click Move Created/Synced Mailboxes to a Folder */}
+          {provisionSummary.results.some((r) => r.appStatus !== 'error') && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-blue-50/70 border border-blue-200 text-xs">
+              <span className="font-semibold text-slate-800 inline-flex items-center gap-1.5">
+                <Folder className="w-3.5 h-3.5 text-blue-600" />
+                Move these {provisionSummary.results.filter((r) => r.appStatus !== 'error').length} mailbox(es) to a campaign folder:
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={targetFolderId}
+                  onChange={(e) => setTargetFolderId(e.target.value)}
+                  className="px-2.5 py-1 border border-slate-300 rounded-lg bg-white text-slate-900 text-xs font-semibold"
+                >
+                  <option value="">Unassigned</option>
+                  {inboxFolders.map((f) => (
+                    <option key={f.id} value={String(f.id)}>
+                      {f.name} ({f.inboxCount})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={movingResultsToFolder}
+                  onClick={() => handleMoveResultsToFolder(targetFolderId)}
+                  className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {movingResultsToFolder ? 'Moving...' : 'Move to Folder'}
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="max-h-56 overflow-y-auto border border-slate-100 rounded-lg divide-y divide-slate-100 text-xs">
             {provisionSummary.results.map((r) => (

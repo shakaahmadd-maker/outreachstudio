@@ -81,6 +81,7 @@ import {
 } from 'recharts';
 import { EmailWarmupView } from './components/EmailWarmupView';
 import { BulkMailboxProvisioner } from './components/BulkMailboxProvisioner';
+import { UniboxWorkspace } from './components/UniboxWorkspace';
 
 export interface Recipient {
   id: string;
@@ -268,7 +269,10 @@ export default function App() {
     dailyLimit: 150,
     delaySeconds: 20,
     stopOnReply: true,
-    trackOpens: true,
+    trackOpens: false,
+    plainTextOnly: true,
+    maxPerDomainPerHour: 3,
+    skipUnhealthyInboxes: true,
     skipAlreadySent: true,
     scheduleDays: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
     startHour: '09:00',
@@ -283,6 +287,16 @@ export default function App() {
   const [campaignStatus, setCampaignStatus] = useState('Draft'); // 'Draft' | 'Active' | 'Paused' | 'Completed'
   const [campaignSettings, setCampaignSettings] = useState(DEFAULT_CAMPAIGN_SETTINGS);
   const [isLaunching, setIsLaunching] = useState(false);
+  const [runningPlacementTest, setRunningPlacementTest] = useState(false);
+  const [recheckingPlacementTest, setRecheckingPlacementTest] = useState(false);
+  const [placementTestResult, setPlacementTestResult] = useState<{
+    id: number;
+    sender_email: string;
+    copy_score: number;
+    copy_warnings: Array<{ severity: 'high' | 'medium' | 'low'; title: string; detail: string }>;
+    seed_results: Array<{ seedEmail: string; provider: string; status: string; placement: string; detail: string }>;
+    status: string;
+  } | null>(null);
   const [campaignRunStatus, setCampaignRunStatus] = useState<{
     exists: boolean;
     status: string;
@@ -596,6 +610,9 @@ export default function App() {
   const [newInboxSecurity, setNewInboxSecurity] = useState<'STARTTLS' | 'SSL/TLS'>('STARTTLS');
   const [newInboxPass, setNewInboxPass] = useState<string>('');
   const [newInboxDailyLimit, setNewInboxDailyLimit] = useState<number>(200);
+  const [newInboxFolderId, setNewInboxFolderId] = useState<string>('');
+  const [showFloatingQuickFolder, setShowFloatingQuickFolder] = useState<boolean>(false);
+  const [floatingQuickFolderName, setFloatingQuickFolderName] = useState<string>('');
 
   const INBOX_FOLDER_COLOR_STYLES: Record<string, { dot: string; badge: string; active: string }> = {
     blue: { dot: 'bg-blue-500', badge: 'bg-blue-50 text-blue-700 border-blue-200', active: 'bg-blue-600 text-white border-blue-600' },
@@ -630,9 +647,67 @@ export default function App() {
         dailyLimit: Math.max(1, Number(acc.daily_limit) || 0),
         folderId: acc.folder_id != null ? Number(acc.folder_id) : null,
         folderName: acc.folder_name || null,
-        folderColor: acc.folder_color || null
+        folderColor: acc.folder_color || null,
+        warmupReadiness: acc.warmup_readiness || 'warming_up',
+        warmupInboxRatePct: acc.warmup_inbox_rate_pct ?? null,
+        warmupDay: Number(acc.warmup_day) || 1,
+        autoShieldPaused: Boolean(acc.auto_shield_paused)
       };
     });
+
+  const handleRunCampaignPlacementTest = async () => {
+    const firstVariant = steps[0]?.variants?.find((v) => v.enabled !== false && (v.subject.trim() || v.body.trim())) || steps[0]?.variants?.[0];
+    const senderEmail = campaignSettings.senderEmails[0] || inboxes[0]?.email || '';
+    if (!firstVariant) {
+      triggerToast('Add a subject and body in Step 1 of the Sequence first.', 'warning');
+      return;
+    }
+    setRunningPlacementTest(true);
+    try {
+      const res = await fetch('/api/warmup/placement-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          campaignId: activeCampaignId,
+          senderEmail,
+          subject: firstVariant.subject || '',
+          body: firstVariant.body || '',
+          plainTextOnly: Boolean((campaignSettings as any).plainTextOnly),
+          trackOpens: Boolean(campaignSettings.trackOpens),
+          sendLiveSeedTest: Boolean(senderEmail)
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Placement test failed');
+      setPlacementTestResult(data.test);
+      triggerToast(
+        data.seedsDispatched > 0
+          ? `Copy score ${data.copyScore}/100 · Dispatched to ${data.seedsDispatched} seed inbox(es). Click Re-check IMAP in ~20s.`
+          : `Copy spam-risk score: ${data.copyScore}/100. Connect Gmail/Outlook seeds in Email Warmup for live inbox placement checks.`,
+        data.copyScore >= 80 ? 'success' : 'warning'
+      );
+    } catch (err: any) {
+      triggerToast(err.message || 'Placement test failed', 'error');
+    } finally {
+      setRunningPlacementTest(false);
+    }
+  };
+
+  const handleRecheckPlacementTest = async () => {
+    if (!placementTestResult?.id) return;
+    setRecheckingPlacementTest(true);
+    try {
+      const res = await fetch(`/api/warmup/placement-test/${placementTestResult.id}/check`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'IMAP re-check failed');
+      setPlacementTestResult(data.test);
+      triggerToast('Updated live seed folder placement from IMAP.', 'info');
+    } catch (err: any) {
+      triggerToast(err.message || 'IMAP check failed', 'error');
+    } finally {
+      setRecheckingPlacementTest(false);
+    }
+  };
 
   const fetchInboxFolders = async () => {
     try {
@@ -640,6 +715,9 @@ export default function App() {
       const data = await res.json();
       if (data.success && Array.isArray(data.folders)) {
         setInboxFolders(data.folders);
+        if (data.folders.length > 0) {
+          setBulkAssignTargetFolderId((prev) => prev || String(data.folders[0].id));
+        }
       }
     } catch {
       // keep existing folders state
@@ -663,6 +741,30 @@ export default function App() {
     loadAccountsFromBackend();
   }, []);
 
+  const handleQuickCreateInboxFolder = async (name: string): Promise<number | null> => {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      triggerToast('Enter a folder name first.', 'warning');
+      return null;
+    }
+    const res = await fetch('/api/inbox-folders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: trimmed, color: 'blue' })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Could not create folder');
+    }
+    await fetchInboxFolders();
+    const createdId = data.folder?.id ? Number(data.folder.id) : null;
+    if (createdId) {
+      setBulkAssignTargetFolderId(String(createdId));
+    }
+    triggerToast(`Created mailbox folder "${trimmed}".`, 'success');
+    return createdId;
+  };
+
   const handleCreateInboxFolder = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newInboxFolderName.trim();
@@ -685,7 +787,9 @@ export default function App() {
       setShowCreateInboxFolderForm(false);
       await fetchInboxFolders();
       if (data.folder?.id) {
-        setSelectedInboxFolderFilter(Number(data.folder.id));
+        const fid = Number(data.folder.id);
+        setSelectedInboxFolderFilter(fid);
+        setBulkAssignTargetFolderId(String(fid));
       }
       triggerToast(`Created mailbox folder "${trimmed}".`, 'success');
     } catch (err: any) {
@@ -977,7 +1081,8 @@ export default function App() {
           imapPort: 993,
           user: email,
           pass: newInboxPass,
-          dailyLimit: Math.max(1, Math.min(50000, Number(newInboxDailyLimit) || 100))
+          dailyLimit: Math.max(1, Math.min(50000, Number(newInboxDailyLimit) || 100)),
+          folderId: newInboxFolderId ? Number(newInboxFolderId) : null
         })
       });
       const data = await res.json();
@@ -991,6 +1096,7 @@ export default function App() {
       setNewInboxSecurity('STARTTLS');
       setNewInboxPass('');
       setNewInboxDailyLimit(200);
+      setNewInboxFolderId('');
       setShowAddInboxForm(false);
       await loadAccountsFromBackend();
       triggerToast(`Connected ${email} with ${newInboxDailyLimit} emails/day limit!`, 'success');
@@ -3515,6 +3621,22 @@ export default function App() {
                                                 {acc.folderName}
                                               </span>
                                             )}
+                                            <span
+                                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-md border ${
+                                                acc.warmupReadiness === 'ready'
+                                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                                  : acc.warmupReadiness === 'needs_recovery'
+                                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                                    : 'bg-amber-50 text-amber-700 border-amber-200'
+                                              }`}
+                                              title={`Warmup Day ${acc.warmupDay || 1}${acc.warmupInboxRatePct != null ? ` · ${acc.warmupInboxRatePct}% seed inbox placement` : ''}`}
+                                            >
+                                              {acc.warmupReadiness === 'ready'
+                                                ? 'Ready'
+                                                : acc.warmupReadiness === 'needs_recovery'
+                                                  ? 'Needs Recovery'
+                                                  : `Warming Up (D${acc.warmupDay || 1})`}
+                                            </span>
                                           </div>
                                           <div className="text-xs text-slate-500">{acc.senderName} · {acc.host}:{acc.port}</div>
                                         </div>
@@ -3747,11 +3869,58 @@ export default function App() {
                         </div>
                       </div>
 
-                      <div className="flex flex-col gap-3 pt-2 border-t border-slate-100">
+                      {/* Anti-Spam Deliverability Guardrails */}
+                      <div className="flex flex-col gap-3.5 pt-3 border-t border-slate-100">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="text-sm font-bold text-slate-900">Anti-Spam Deliverability Guardrails</div>
+                            <div className="text-xs text-slate-500">Protects Primary Inbox placement across Gmail, Outlook, and university (.edu) filters.</div>
+                          </div>
+                        </div>
+
+                        {/* Per-Recipient-Domain Hourly Cap */}
+                        <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div>
+                            <div className="text-xs font-bold text-slate-900">Max Emails / Hour per Recipient Domain (e.g. @university.edu)</div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              Automatically spaces out leads sharing the same university or corporate domain so Proofpoint/Mimecast never see a burst.
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {[
+                              { val: 0, label: 'Off' },
+                              { val: 2, label: '2/hr' },
+                              { val: 3, label: '3/hr (.edu)' },
+                              { val: 5, label: '5/hr' }
+                            ].map((p) => {
+                              const cur = Number((campaignSettings as any).maxPerDomainPerHour ?? 3);
+                              return (
+                                <button
+                                  key={p.val}
+                                  type="button"
+                                  onClick={() => {
+                                    setCampaignSettings((prev) => ({ ...prev, maxPerDomainPerHour: p.val }));
+                                    setSaveState('Unsaved changes — click Save Settings');
+                                  }}
+                                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border cursor-pointer ${
+                                    cur === p.val
+                                      ? 'bg-blue-600 text-white border-blue-600'
+                                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  {p.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
                         {[
+                          { key: 'plainTextOnly', label: 'Plain-Text First Mode (Recommended for Primary Inbox)', desc: 'Sends clean text/plain emails with zero HTML wrappers, tables, or marketing headers.' },
+                          { key: 'skipUnhealthyInboxes', label: 'Auto-Shield: Skip "Needs Recovery" mailboxes', desc: 'Automatically skips any mailbox flagged >15% Spam during seed warmup checks.' },
                           { key: 'stopOnReply', label: 'Stop sequence automatically when lead replies', desc: 'Prevents follow-ups once a prospect responds in Unibox.' },
                           { key: 'skipAlreadySent', label: 'Skip already-sent leads on relaunch', desc: 'Avoids sending duplicate emails to leads already contacted in this run.' },
-                          { key: 'trackOpens', label: 'Track campaign analytics & Unibox Sent logging', desc: 'Saves every dispatched email to IMAP Sent and Unibox.' }
+                          { key: 'trackOpens', label: 'Enable Open-Tracking Pixel (Leave OFF for cold outreach)', desc: 'Unibox Sent logging always stays ON; keep tracking pixels OFF to avoid Proofpoint/Gmail spam flags.' }
                         ].map((opt) => (
                           <label key={opt.key} className="flex items-start justify-between gap-4 cursor-pointer">
                             <div>
@@ -3763,7 +3932,7 @@ export default function App() {
                               checked={Boolean((campaignSettings as any)[opt.key])}
                               onChange={(e) => {
                                 setCampaignSettings((prev) => ({ ...prev, [opt.key]: e.target.checked }));
-                                setSaveState('Saved just now');
+                                setSaveState('Unsaved changes — click Save Settings');
                               }}
                               className="w-4 h-4 mt-1 accent-blue-600 cursor-pointer shrink-0"
                             />
@@ -3773,7 +3942,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Right Column: Launch Readiness Checklist */}
+                  {/* Right Column: Launch Readiness Checklist + Pre-Campaign Placement Test */}
                   <div className="lg:col-span-4 flex flex-col gap-4">
                     <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4 sticky top-6">
                       <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
@@ -3801,6 +3970,111 @@ export default function App() {
                               </div>
                             </div>
 
+                            {/* Pre-Campaign Spam & Seed Placement Test */}
+                            <div className="border-t border-slate-100 pt-4 flex flex-col gap-3">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-bold text-slate-900">Pre-Launch Spam &amp; Placement Test</span>
+                                {placementTestResult && (
+                                  <span
+                                    className={`text-[11px] font-bold px-2 py-0.5 rounded-md border tabular-nums ${
+                                      placementTestResult.copy_score >= 85
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                        : placementTestResult.copy_score >= 65
+                                          ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                          : 'bg-rose-50 text-rose-700 border-rose-200'
+                                    }`}
+                                  >
+                                    Score: {placementTestResult.copy_score}/100
+                                  </span>
+                                )}
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={handleRunCampaignPlacementTest}
+                                disabled={runningPlacementTest || !step1Valid}
+                                className="w-full py-2 px-3 rounded-xl text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white cursor-pointer disabled:opacity-50"
+                              >
+                                {runningPlacementTest ? 'Testing Copy & Seeds...' : 'Test Before Launch (Copy + Seeds)'}
+                              </button>
+
+                              {placementTestResult && (
+                                <div className="flex flex-col gap-2 text-xs">
+                                  {placementTestResult.copy_warnings.length === 0 ? (
+                                    <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 font-medium">
+                                      Clean copy — zero spam triggers detected.
+                                    </div>
+                                  ) : (
+                                    <div className="flex flex-col gap-1.5 max-h-40 overflow-y-auto">
+                                      {placementTestResult.copy_warnings.map((w, idx) => (
+                                        <div
+                                          key={idx}
+                                          className={`p-2 rounded-lg border text-[11px] ${
+                                            w.severity === 'high'
+                                              ? 'bg-rose-50 border-rose-200 text-rose-800'
+                                              : w.severity === 'medium'
+                                                ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                                : 'bg-slate-50 border-slate-200 text-slate-700'
+                                          }`}
+                                        >
+                                          <div className="font-bold">{w.title}</div>
+                                          <div className="opacity-90 mt-0.5">{w.detail}</div>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+
+                                  {placementTestResult.seed_results.length > 0 ? (
+                                    <div className="border border-slate-200 rounded-xl p-2.5 bg-slate-50/70 flex flex-col gap-1.5">
+                                      <div className="flex items-center justify-between">
+                                        <span className="text-[11px] font-bold text-slate-700">Live Seed Placement</span>
+                                        <button
+                                          type="button"
+                                          onClick={handleRecheckPlacementTest}
+                                          disabled={recheckingPlacementTest}
+                                          className="text-[11px] font-semibold text-blue-600 hover:underline cursor-pointer disabled:opacity-50"
+                                        >
+                                          {recheckingPlacementTest ? 'Checking...' : 'Re-check IMAP'}
+                                        </button>
+                                      </div>
+                                      {placementTestResult.seed_results.map((sr, idx) => (
+                                        <div key={idx} className="flex items-center justify-between text-[11px] py-1 border-t border-slate-200/70 first:border-0">
+                                          <span className="font-mono text-slate-700 truncate max-w-[155px]" title={sr.seedEmail}>
+                                            {sr.provider}: {sr.seedEmail}
+                                          </span>
+                                          <span
+                                            className={`font-bold uppercase text-[10px] px-1.5 py-0.5 rounded ${
+                                              sr.placement === 'primary'
+                                                ? 'bg-emerald-100 text-emerald-800'
+                                                : sr.placement === 'promotions'
+                                                  ? 'bg-amber-100 text-amber-800'
+                                                  : sr.placement === 'spam' || sr.placement === 'failed'
+                                                    ? 'bg-rose-100 text-rose-800'
+                                                    : 'bg-slate-200 text-slate-700'
+                                            }`}
+                                          >
+                                            {sr.placement}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    <div className="text-[11px] text-slate-500">
+                                      Add Gmail/Outlook seeds in{' '}
+                                      <button
+                                        type="button"
+                                        onClick={() => navigateTo('/email-warmup')}
+                                        className="text-blue-600 font-semibold hover:underline cursor-pointer"
+                                      >
+                                        Email Warmup &rarr; Seed Pool
+                                      </button>{' '}
+                                      to test real Inbox vs. Spam placement before launching.
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
                             <button
                               onClick={handleLaunchToggle}
                               disabled={isLaunching}
@@ -3825,7 +4099,7 @@ export default function App() {
                             </button>
 
                             <p className="text-[11px] text-slate-500 leading-relaxed">
-                              Launching dispatches personalized emails with Spintax &amp; Merge Tags via each inbox&apos;s saved Stalwart SMTP settings, appends sent copies to IMAP Sent, and logs live progress in Analytics &amp; Unibox.
+                              Launching dispatches personalized emails with Spintax &amp; Merge Tags via each inbox&apos;s saved Stalwart SMTP settings, enforces domain hourly caps &amp; Plain-Text mode, and logs live progress in Analytics &amp; Unibox.
                             </p>
                           </>
                         );
@@ -4459,20 +4733,28 @@ export default function App() {
           {/* ROUTE: /unibox */}
           {/* ======================================================== */}
           {currentPath === '/unibox' && (
-            <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-white border border-slate-200 rounded-2xl shadow-xs">
-              {/* Optional Alias Manager & Live Stalwart Delivery Test Drawer */}
-              {showAliasManager && (
-                <div className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-4">
+            <UniboxWorkspace
+              accounts={inboxes.map((ibx) => ({ email: ibx.email, name: ibx.name }))}
+              aliases={uniboxAliases}
+              detectedAliases={detectedUniboxAliases}
+              showAliasManager={showAliasManager}
+              onToggleAliasManager={() => setShowAliasManager((v) => !v)}
+              initialFolder={uniboxFolder}
+              initialAccount={uniboxAccount}
+              onToast={triggerToast}
+              onAccountsUpdated={loadAccountsFromBackend}
+              aliasManagerDrawer={
+                <div className="border-b border-slate-200 dark:border-[#2c2c34] bg-slate-50 dark:bg-[#19191f] px-5 py-4 space-y-4">
                   <div className="flex items-center justify-between gap-3">
                     <div>
-                      <h3 className="text-sm font-bold text-slate-900">Email Aliases & Live Delivery Diagnostic</h3>
-                      <p className="text-xs text-slate-500">
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-zinc-100">Email Aliases &amp; Live Delivery Diagnostic</h3>
+                      <p className="text-xs text-slate-500 dark:text-zinc-400">
                         Map aliases to their primary mailbox, filter alias mail, reply directly from an alias, and test whether Stalwart Mail Server accepts incoming mail for any alias.
                       </p>
                     </div>
                     <button
                       onClick={() => setShowAliasManager(false)}
-                      className="p-1.5 rounded-lg hover:bg-slate-200/70 text-slate-500 cursor-pointer"
+                      className="p-1.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-[#2a2a33] text-slate-500 dark:text-zinc-400 cursor-pointer"
                       title="Close Alias Manager"
                     >
                       <X className="w-4 h-4" />
@@ -4481,21 +4763,21 @@ export default function App() {
 
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                     {/* Left: Map an Alias */}
-                    <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-3">
-                      <div className="text-xs font-bold text-slate-800">1. Add Email Alias Mapping</div>
+                    <div className="bg-white dark:bg-[#141418] border border-slate-200 dark:border-[#2c2c34] rounded-xl p-3.5 space-y-3">
+                      <div className="text-xs font-bold text-slate-800 dark:text-zinc-100">1. Add Email Alias Mapping</div>
                       <form onSubmit={handleSaveAlias} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                         <input
                           type="email"
                           value={newAliasEmail}
                           onChange={(e) => setNewAliasEmail(e.target.value)}
                           placeholder="alias@myclass.website"
-                          className="sm:col-span-5 text-xs border border-slate-200 rounded-lg px-2.5 py-2 outline-none focus:border-blue-500"
+                          className="sm:col-span-5 text-xs border border-slate-200 dark:border-[#30303b] rounded-lg px-2.5 py-2 bg-white dark:bg-[#1d1d24] text-slate-900 dark:text-zinc-100 outline-none focus:border-amber-500"
                           required
                         />
                         <select
                           value={newAliasTarget}
                           onChange={(e) => setNewAliasTarget(e.target.value)}
-                          className="sm:col-span-5 text-xs border border-slate-200 rounded-lg px-2 py-2 bg-white text-slate-700 outline-none"
+                          className="sm:col-span-5 text-xs border border-slate-200 dark:border-[#30303b] rounded-lg px-2 py-2 bg-white dark:bg-[#1d1d24] text-slate-700 dark:text-zinc-200 outline-none"
                         >
                           {inboxes.map((ibx) => (
                             <option key={ibx.email} value={ibx.email}>
@@ -4506,37 +4788,37 @@ export default function App() {
                         <button
                           type="submit"
                           disabled={isSavingAlias}
-                          className="sm:col-span-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg px-3 py-2 cursor-pointer disabled:opacity-50"
+                          className="sm:col-span-2 bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-semibold rounded-lg px-3 py-2 cursor-pointer disabled:opacity-50"
                         >
                           {isSavingAlias ? '...' : 'Add'}
                         </button>
                       </form>
 
                       {uniboxAliases.length === 0 ? (
-                        <p className="text-[11px] text-slate-400">
+                        <p className="text-[11px] text-slate-400 dark:text-zinc-500">
                           No custom aliases mapped yet. Any alias received via Delivered-To / X-Original-To / To headers is also detected automatically on Sync.
                         </p>
                       ) : (
                         <div className="space-y-1.5 max-h-28 overflow-y-auto">
                           {uniboxAliases.map((al) => (
-                            <div key={al.id} className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs">
+                            <div key={al.id} className="flex items-center justify-between gap-2 bg-slate-50 dark:bg-[#1d1d24] border border-slate-200 dark:border-[#2e2e38] rounded-lg px-2.5 py-1.5 text-xs">
                               <div className="truncate">
-                                <span className="font-semibold text-slate-800">{al.alias_email}</span>
+                                <span className="font-semibold text-slate-800 dark:text-zinc-100">{al.alias_email}</span>
                                 <span className="text-slate-400 mx-1.5">→</span>
-                                <span className="text-slate-600">{al.target_account_email}</span>
+                                <span className="text-slate-600 dark:text-zinc-400">{al.target_account_email}</span>
                               </div>
                               <div className="flex items-center gap-1.5 shrink-0">
                                 <button
                                   type="button"
                                   onClick={() => handleTestAliasDelivery(al.alias_email)}
-                                  className="text-[11px] font-semibold text-blue-600 hover:underline cursor-pointer"
+                                  className="text-[11px] font-semibold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
                                 >
                                   Test
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => handleDeleteAlias(al.id)}
-                                  className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                                  className="text-slate-400 hover:text-rose-500 cursor-pointer"
                                   title="Remove alias"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
@@ -4549,9 +4831,9 @@ export default function App() {
                     </div>
 
                     {/* Right: Live Stalwart Alias Delivery Test */}
-                    <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-2.5">
-                      <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                        <Stethoscope className="w-3.5 h-3.5 text-blue-600" />
+                    <div className="bg-white dark:bg-[#141418] border border-slate-200 dark:border-[#2c2c34] rounded-xl p-3.5 space-y-2.5">
+                      <div className="text-xs font-bold text-slate-800 dark:text-zinc-100 flex items-center gap-1.5">
+                        <Stethoscope className="w-3.5 h-3.5 text-amber-500" />
                         <span>2. Live Alias Delivery Test (Stalwart MX + SMTP RCPT TO)</span>
                       </div>
                       <div className="flex gap-2">
@@ -4560,13 +4842,13 @@ export default function App() {
                           value={aliasTestEmail}
                           onChange={(e) => setAliasTestEmail(e.target.value)}
                           placeholder="Enter alias to test (e.g. info@myclass.website)"
-                          className="flex-1 text-xs border border-slate-200 rounded-lg px-2.5 py-2 outline-none focus:border-blue-500"
+                          className="flex-1 text-xs border border-slate-200 dark:border-[#30303b] rounded-lg px-2.5 py-2 bg-white dark:bg-[#1d1d24] text-slate-900 dark:text-zinc-100 outline-none focus:border-amber-500"
                         />
                         <button
                           type="button"
                           onClick={() => handleTestAliasDelivery()}
                           disabled={isTestingAlias}
-                          className="px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                          className="px-3 py-2 rounded-lg bg-slate-900 dark:bg-zinc-100 hover:bg-slate-800 dark:hover:bg-white text-white dark:text-zinc-950 text-xs font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
                         >
                           {isTestingAlias ? 'Testing...' : 'Test Alias'}
                         </button>
@@ -4576,10 +4858,10 @@ export default function App() {
                         <div
                           className={`rounded-lg border p-2.5 text-xs space-y-1.5 ${
                             aliasTestResult.stalwartAccepts === true
-                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
                               : aliasTestResult.stalwartAccepts === false
-                              ? 'bg-rose-50 border-rose-200 text-rose-900'
-                              : 'bg-amber-50 border-amber-200 text-amber-900'
+                              ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-900 dark:text-rose-200'
+                              : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
                           }`}
                         >
                           <div className="font-bold flex items-center justify-between gap-2">
@@ -4607,502 +4889,8 @@ export default function App() {
                     </div>
                   </div>
                 </div>
-              )}
-
-              <div className="flex-1 flex min-h-0 overflow-hidden">
-                {/* 1. LEFT FOLDER SIDEBAR */}
-                <aside className="w-60 shrink-0 border-r border-slate-200 bg-white flex flex-col">
-                  <div className="h-14 px-4 flex items-center justify-between border-b border-slate-200">
-                    <span className="text-[17px] font-bold tracking-tight text-slate-900">Unibox</span>
-                    <button
-                      onClick={handleSyncUnibox}
-                      disabled={isSyncingUnibox}
-                      className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-600 font-semibold text-xs flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${isSyncingUnibox ? 'animate-spin' : ''}`} />
-                      <span>{isSyncingUnibox ? 'Syncing...' : 'Sync Now'}</span>
-                    </button>
-                  </div>
-
-                  <div className="p-3 border-b border-slate-100 space-y-2">
-                    <button
-                      type="button"
-                      onClick={() => openSendEmailPage()}
-                      className="w-full py-2 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center justify-center gap-2 shadow-xs transition cursor-pointer"
-                    >
-                      <PenSquare className="w-3.5 h-3.5" />
-                      <span>Compose / Send Email</span>
-                    </button>
-                    <div>
-                      <label className="text-[11px] font-semibold text-slate-400 block mb-1">Mailbox or Alias</label>
-                      <select
-                        value={uniboxAccount}
-                        onChange={(e) => setUniboxAccount(e.target.value)}
-                        className="w-full text-xs border border-slate-200 rounded-lg p-1.5 bg-white text-slate-700 outline-none font-medium"
-                      >
-                        <option value="All Mailboxes">All Mailboxes</option>
-                        <option value="Aliases Only">All Alias Emails Only</option>
-                        <optgroup label="Primary Mailboxes">
-                          {inboxes.map((ibx) => (
-                            <option key={ibx.email} value={ibx.email}>
-                              {ibx.email}
-                            </option>
-                          ))}
-                        </optgroup>
-                        {Array.from(new Set([...uniboxAliases.map((a) => a.alias_email), ...detectedUniboxAliases])).length > 0 && (
-                          <optgroup label="Email Aliases">
-                            {Array.from(new Set([...uniboxAliases.map((a) => a.alias_email), ...detectedUniboxAliases])).map((aliasAddr) => (
-                              <option key={aliasAddr} value={aliasAddr}>
-                                Alias: {aliasAddr}
-                              </option>
-                            ))}
-                          </optgroup>
-                        )}
-                      </select>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setShowAliasManager((v) => !v)}
-                      className={`w-full py-1.5 px-2.5 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
-                        showAliasManager
-                          ? 'bg-blue-600 border-blue-600 text-white'
-                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      <Layers className="w-3.5 h-3.5" />
-                      <span>{showAliasManager ? 'Hide Alias Manager' : 'Manage & Test Aliases'}</span>
-                    </button>
-                  </div>
-
-                  <nav className="flex-1 px-2.5 py-2 space-y-1 overflow-y-auto">
-                    <button
-                      onClick={() => setUniboxFolder('inbox')}
-                      className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
-                        uniboxFolder === 'inbox' ? 'bg-blue-50 text-blue-600' : 'text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3">
-                        <Mail className="w-4 h-4" />
-                        <span>Inbox (Received)</span>
-                      </div>
-                      <span className="text-xs font-mono tabular-nums text-slate-400">{uniboxCounts.inbox}</span>
-                    </button>
-                    <button
-                      onClick={() => setUniboxFolder('aliases')}
-                      className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
-                        uniboxFolder === 'aliases' ? 'bg-indigo-50 text-indigo-700' : 'text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3">
-                        <Layers className="w-4 h-4" />
-                        <span>Aliases</span>
-                      </div>
-                      <span className={`text-xs font-mono tabular-nums ${uniboxCounts.aliases > 0 ? 'text-indigo-600 font-bold' : 'text-slate-400'}`}>
-                        {uniboxCounts.aliases}
-                      </span>
-                    </button>
-                    <button
-                      onClick={() => setUniboxFolder('sent')}
-                      className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
-                        uniboxFolder === 'sent' ? 'bg-blue-50 text-blue-600' : 'text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3">
-                        <Send className="w-4 h-4" />
-                        <span>Sent</span>
-                      </div>
-                      <span className="text-xs font-mono tabular-nums text-slate-400">{uniboxCounts.sent}</span>
-                    </button>
-                    <button
-                      onClick={() => setUniboxFolder('spam')}
-                      className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
-                        uniboxFolder === 'spam' ? 'bg-rose-50 text-rose-700' : 'text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3">
-                        <AlertCircle className="w-4 h-4" />
-                        <span>Spam / Junk</span>
-                      </div>
-                      <span className={`text-xs font-mono tabular-nums ${uniboxCounts.spam > 0 ? 'text-rose-600 font-bold' : 'text-slate-400'}`}>
-                        {uniboxCounts.spam}
-                      </span>
-                    </button>
-                    <button
-                      onClick={() => setUniboxFolder('all')}
-                      className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13.5px] font-medium transition cursor-pointer ${
-                        uniboxFolder === 'all' ? 'bg-blue-50 text-blue-600' : 'text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3">
-                        <Inbox className="w-4 h-4" />
-                        <span>All Messages</span>
-                      </div>
-                      <span className="text-xs font-mono tabular-nums text-slate-400">{uniboxCounts.all}</span>
-                    </button>
-
-                    {/* Custom Folders Section */}
-                    <div className="pt-3 mt-2 border-t border-slate-100">
-                      <div className="px-2 pb-1.5 flex items-center justify-between">
-                        <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Folders</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowCreateFolderForm((v) => !v);
-                            setConfirmDeleteFolderId(null);
-                          }}
-                          className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 inline-flex items-center gap-1 cursor-pointer"
-                          title="Create new folder"
-                        >
-                          <FolderPlus className="w-3.5 h-3.5" />
-                          <span>{showCreateFolderForm ? 'Close' : 'New'}</span>
-                        </button>
-                      </div>
-
-                      {showCreateFolderForm && (
-                        <form onSubmit={handleCreateUniboxFolder} className="mb-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
-                          <input
-                            type="text"
-                            value={newFolderName}
-                            onChange={(e) => setNewFolderName(e.target.value)}
-                            placeholder="Folder name (e.g. Interested)"
-                            maxLength={60}
-                            autoFocus
-                            className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-900 outline-none focus:border-blue-500"
-                          />
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5">
-                              {[
-                                { id: 'blue', dot: 'bg-blue-500' },
-                                { id: 'emerald', dot: 'bg-emerald-500' },
-                                { id: 'amber', dot: 'bg-amber-500' },
-                                { id: 'rose', dot: 'bg-rose-500' },
-                                { id: 'violet', dot: 'bg-violet-500' },
-                                { id: 'slate', dot: 'bg-slate-500' }
-                              ].map((c) => (
-                                <button
-                                  key={c.id}
-                                  type="button"
-                                  onClick={() => setNewFolderColor(c.id)}
-                                  aria-label={`Color ${c.id}`}
-                                  className={`w-4 h-4 rounded-full ${c.dot} cursor-pointer transition ${
-                                    newFolderColor === c.id ? 'ring-2 ring-offset-1 ring-slate-900 scale-110' : 'opacity-65 hover:opacity-100'
-                                  }`}
-                                />
-                              ))}
-                            </div>
-                            <button
-                              type="submit"
-                              disabled={isSavingFolder}
-                              className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
-                            >
-                              {isSavingFolder ? 'Adding...' : 'Create'}
-                            </button>
-                          </div>
-                        </form>
-                      )}
-
-                      {uniboxCustomFolders.length === 0 ? (
-                        <p className="px-2 py-1 text-[11px] text-slate-400">
-                          No custom folders yet. Click <strong>New</strong> to organize replies.
-                        </p>
-                      ) : (
-                        <div className="space-y-1">
-                          {uniboxCustomFolders.map((cf) => {
-                            const isActive = uniboxFolder === cf.slug;
-                            const iconColorClass =
-                              cf.color === 'emerald'
-                                ? 'text-emerald-600'
-                                : cf.color === 'amber'
-                                  ? 'text-amber-600'
-                                  : cf.color === 'rose'
-                                    ? 'text-rose-600'
-                                    : cf.color === 'violet'
-                                      ? 'text-violet-600'
-                                      : cf.color === 'slate'
-                                        ? 'text-slate-500'
-                                        : 'text-blue-600';
-                            const isConfirming = confirmDeleteFolderId === cf.id;
-                            return (
-                              <div key={cf.id} className="group flex flex-col">
-                                <div
-                                  className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[13px] font-medium transition ${
-                                    isActive ? 'bg-blue-50 text-blue-700' : 'text-slate-700 hover:bg-slate-100'
-                                  }`}
-                                >
-                                  <button
-                                    type="button"
-                                    onClick={() => setUniboxFolder(cf.slug)}
-                                    className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer"
-                                  >
-                                    <Folder className={`w-4 h-4 shrink-0 ${iconColorClass}`} />
-                                    <span className="truncate">{cf.name}</span>
-                                  </button>
-                                  <div className="flex items-center gap-1.5 shrink-0 ml-1">
-                                    <span className="text-xs font-mono tabular-nums text-slate-400">{cf.count}</span>
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setConfirmDeleteFolderId(isConfirming ? null : cf.id);
-                                      }}
-                                      title={`Delete folder "${cf.name}"`}
-                                      className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
-                                  </div>
-                                </div>
-                                {isConfirming && (
-                                  <div className="mx-1 mt-1 mb-1 p-2 rounded-lg bg-rose-50 border border-rose-200 flex items-center justify-between gap-2 text-[11px]">
-                                    <span className="text-rose-800 font-medium">Delete folder?</span>
-                                    <div className="flex items-center gap-1">
-                                      <button
-                                        type="button"
-                                        onClick={() => setConfirmDeleteFolderId(null)}
-                                        className="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 font-semibold cursor-pointer"
-                                      >
-                                        Cancel
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={deletingFolderId === cf.id}
-                                        onClick={() => handleDeleteUniboxFolder(cf)}
-                                        className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold cursor-pointer disabled:opacity-50"
-                                      >
-                                        {deletingFolderId === cf.id ? '...' : 'Delete'}
-                                      </button>
-                                    </div>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  </nav>
-                </aside>
-
-                {/* 2. MIDDLE PANE - MESSAGE LIST */}
-                <section className="w-80 shrink-0 border-r border-slate-200 flex flex-col bg-white">
-                  <div className="h-14 px-4 border-b border-slate-200 flex items-center justify-between">
-                    <h3 className="font-bold text-sm text-slate-800 truncate">
-                      {(() => {
-                        const matchedCustom = uniboxCustomFolders.find((f) => f.slug === uniboxFolder);
-                        if (matchedCustom) return `${matchedCustom.name} (${uniboxMessages.length})`;
-                        if (uniboxFolder === 'spam') return `Spam / Junk Messages (${uniboxMessages.length})`;
-                        if (uniboxFolder === 'aliases') return `Alias Messages (${uniboxMessages.length})`;
-                        return `${uniboxFolder.charAt(0).toUpperCase() + uniboxFolder.slice(1)} Messages (${uniboxMessages.length})`;
-                      })()}
-                    </h3>
-                  </div>
-                  <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
-                    {uniboxMessages.length === 0 ? (
-                      <div className="p-8 text-center text-slate-400 text-xs space-y-2">
-                        <p>
-                          No messages found in{' '}
-                          {uniboxCustomFolders.find((f) => f.slug === uniboxFolder)?.name ||
-                            (uniboxFolder === 'spam' ? 'Spam / Junk' : uniboxFolder === 'aliases' ? 'Aliases' : uniboxFolder)}
-                          .
-                        </p>
-                        {uniboxFolder === 'aliases' && (
-                          <button
-                            type="button"
-                            onClick={() => setShowAliasManager(true)}
-                            className="text-blue-600 font-semibold hover:underline cursor-pointer"
-                          >
-                            Open Manage & Test Aliases →
-                          </button>
-                        )}
-                      </div>
-                    ) : (
-                      uniboxMessages.map((msg) => {
-                        const isSelected = selectedUniboxMsg?.id === msg.id;
-                        return (
-                          <div
-                            key={msg.id}
-                            onClick={() => setSelectedUniboxMsg(msg)}
-                            className={`p-3.5 cursor-pointer transition hover:bg-slate-50 ${
-                              isSelected ? 'bg-blue-50/60 border-l-4 border-blue-600' : ''
-                            }`}
-                          >
-                            <div className="flex justify-between items-center mb-1 gap-2">
-                              <span className="text-xs font-bold text-slate-900 truncate">
-                                {msg.direction === 'inbound' ? msg.sender_email : `To: ${msg.recipient_email}`}
-                              </span>
-                              <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
-                                {new Date(msg.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                              </span>
-                            </div>
-                            <p className="text-xs font-medium text-slate-800 truncate mb-1">{msg.subject || 'No Subject'}</p>
-                            <div className="flex items-center justify-between gap-2">
-                              <p className="text-[11px] text-slate-500 truncate">{msg.body_text || msg.subject}</p>
-                              {msg.alias_email && (
-                                <span className="shrink-0 text-[10px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.5 truncate max-w-[130px]">
-                                  via {msg.alias_email}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                </section>
-
-                {/* 3. RIGHT PANE - CONVERSATION & REPLY */}
-                <section className="flex-1 flex flex-col bg-slate-50/30 min-w-0">
-                  {selectedUniboxMsg ? (
-                    <div className="flex-1 flex flex-col h-full overflow-hidden">
-                      <div className="p-5 border-b border-slate-200 bg-white flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <h2 className="text-base font-bold text-slate-900 mb-1">{selectedUniboxMsg.subject || 'No Subject'}</h2>
-                          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                            <span>From: <strong className="text-slate-800">{selectedUniboxMsg.sender_email}</strong></span>
-                            <span>·</span>
-                            <span>To: <strong className="text-slate-800">{selectedUniboxMsg.recipient_email}</strong></span>
-                            {selectedUniboxMsg.alias_email && (
-                              <>
-                                <span>·</span>
-                                <span className="font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.5">
-                                  Alias → {selectedUniboxMsg.account_email}
-                                </span>
-                              </>
-                            )}
-                            <span>·</span>
-                            <span className={`font-semibold ${selectedUniboxMsg.folder === 'spam' ? 'text-rose-600' : 'text-slate-600'}`}>
-                              {uniboxCustomFolders.find((f) => f.slug === selectedUniboxMsg.folder)?.name ||
-                                (selectedUniboxMsg.folder === 'spam'
-                                  ? 'Spam / Junk'
-                                  : String(selectedUniboxMsg.folder || 'inbox').charAt(0).toUpperCase() + String(selectedUniboxMsg.folder || 'inbox').slice(1))}
-                            </span>
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          <select
-                            value={selectedUniboxMsg.folder || 'inbox'}
-                            disabled={isMovingUniboxMsg}
-                            onChange={(e) => {
-                              const nextFolder = e.target.value;
-                              if (nextFolder && nextFolder !== selectedUniboxMsg.folder) {
-                                handleMoveUniboxMessage(selectedUniboxMsg, nextFolder);
-                              }
-                            }}
-                            aria-label="Move message to folder"
-                            className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-semibold outline-none hover:border-slate-300 cursor-pointer disabled:opacity-50"
-                          >
-                            <optgroup label="System Folders">
-                              <option value="inbox">Move to: Inbox</option>
-                              <option value="sent">Move to: Sent</option>
-                              <option value="spam">Move to: Spam / Junk</option>
-                            </optgroup>
-                            {uniboxCustomFolders.length > 0 && (
-                              <optgroup label="Custom Folders">
-                                {uniboxCustomFolders.map((cf) => (
-                                  <option key={cf.id} value={cf.slug}>
-                                    Move to: {cf.name}
-                                  </option>
-                                ))}
-                              </optgroup>
-                            )}
-                          </select>
-                          {selectedUniboxMsg.folder === 'spam' ? (
-                            <button
-                              onClick={() => handleMoveUniboxMessage(selectedUniboxMsg, 'inbox')}
-                              disabled={isMovingUniboxMsg}
-                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                            >
-                              <ShieldCheck className="w-3.5 h-3.5" />
-                              Not Spam
-                            </button>
-                          ) : selectedUniboxMsg.folder === 'inbox' ? (
-                            <button
-                              onClick={() => handleMoveUniboxMessage(selectedUniboxMsg, 'spam')}
-                              disabled={isMovingUniboxMsg}
-                              className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                            >
-                              <AlertCircle className="w-3.5 h-3.5" />
-                              Mark as Spam
-                            </button>
-                          ) : null}
-                          <button
-                            onClick={() => handleDeleteUniboxMessage(selectedUniboxMsg)}
-                            disabled={isMovingUniboxMsg}
-                            className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-rose-50 text-rose-600 text-xs font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            Delete
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="flex-1 p-6 overflow-y-auto bg-white mb-3">
-                        <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 text-sm text-slate-800 leading-relaxed">
-                          <div dangerouslySetInnerHTML={{ __html: selectedUniboxMsg.body_html || `<p>${selectedUniboxMsg.body_text}</p>` }} />
-                        </div>
-                      </div>
-
-                      <div className="p-4 border-t border-slate-200 bg-white flex flex-col gap-2.5">
-                        {(() => {
-                          const acct = selectedUniboxMsg.account_email || 'edward@myclass.website';
-                          const accountAliases = Array.from(
-                            new Set([
-                              acct,
-                              ...(selectedUniboxMsg.alias_email ? [selectedUniboxMsg.alias_email] : []),
-                              ...uniboxAliases
-                                .filter((a) => a.target_account_email.toLowerCase() === acct.toLowerCase())
-                                .map((a) => a.alias_email)
-                            ])
-                          );
-                          return accountAliases.length > 1 ? (
-                            <div className="flex items-center gap-2 text-xs text-slate-600">
-                              <span className="font-semibold">Reply From:</span>
-                              <select
-                                value={replyFromAddress || acct}
-                                onChange={(e) => setReplyFromAddress(e.target.value)}
-                                className="text-xs border border-slate-200 rounded-lg px-2 py-1 bg-slate-50 text-slate-800 font-medium outline-none"
-                              >
-                                {accountAliases.map((addr) => (
-                                  <option key={addr} value={addr}>
-                                    {addr}{addr.toLowerCase() !== acct.toLowerCase() ? ' (Alias)' : ' (Primary)'}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                          ) : null;
-                        })()}
-                        <textarea
-                          rows={3}
-                          value={replyText}
-                          onChange={(e) => setReplyText(e.target.value)}
-                          placeholder={`Reply as ${replyFromAddress || selectedUniboxMsg.account_email || 'edward@myclass.website'}...`}
-                          className="w-full border border-slate-200 rounded-xl p-3 text-xs outline-none focus:border-blue-500"
-                        />
-                        <div className="flex justify-end">
-                          <button
-                            onClick={handleSendReply}
-                            className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-5 py-2.5 rounded-xl text-xs flex items-center gap-1.5 cursor-pointer shadow-xs transition"
-                          >
-                            <Send className="w-3.5 h-3.5" /> Send Reply
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
-                      <div className="w-11 h-11 rounded-full bg-slate-100 flex items-center justify-center text-slate-400 mb-3">
-                        <Inbox className="w-5 h-5" />
-                      </div>
-                      <p className="text-[13.5px] font-medium text-slate-600">No conversation selected</p>
-                      <p className="text-xs text-slate-400 mt-1 max-w-xs">
-                        Select a message from the list or click "Sync Now" to load incoming mail (including aliases and subfolders) from Stalwart IMAP.
-                      </p>
-                    </div>
-                  )}
-                </section>
-              </div>
-            </div>
+              }
+            />
           )}
 
           {/* ======================================================== */}
@@ -5472,6 +5260,7 @@ export default function App() {
                     onToast={triggerToast}
                     defaultSmtpHost={inboxes[0]?.host || 'mail.myclass.website'}
                     inboxFolders={inboxFolders}
+                    onCreateFolder={handleQuickCreateInboxFolder}
                   />
                 )}
 
@@ -5543,8 +5332,20 @@ export default function App() {
                           value={newInboxDailyLimit}
                           onChange={(e) => setNewInboxDailyLimit(Math.max(1, Number(e.target.value) || 50))}
                           placeholder="Daily Limit"
-                          className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white tabular-nums text-slate-900"
+                          className="w-24 px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white tabular-nums text-slate-900"
                         />
+                        <select
+                          value={newInboxFolderId}
+                          onChange={(e) => setNewInboxFolderId(e.target.value)}
+                          className="flex-1 px-2.5 py-2 border border-slate-300 rounded-xl text-xs bg-white text-slate-900 font-medium"
+                        >
+                          <option value="">Folder: Unassigned</option>
+                          {inboxFolders.map((f) => (
+                            <option key={f.id} value={String(f.id)}>
+                              Folder: {f.name}
+                            </option>
+                          ))}
+                        </select>
                         <button
                           type="submit"
                           className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold cursor-pointer whitespace-nowrap"
@@ -5932,25 +5733,29 @@ export default function App() {
                                   </div>
 
                                   <div className="flex flex-wrap items-center gap-2">
-                                    {inboxFolders.length > 0 && (
-                                      <select
-                                        value={i.folderId ? String(i.folderId) : ''}
-                                        onChange={(e) => {
-                                          const val = e.target.value;
-                                          handleAssignInboxesToFolder([i.email], val ? Number(val) : null);
-                                        }}
-                                        disabled={assigningInboxFolders}
-                                        title="Assign this mailbox to a campaign folder"
-                                        className="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-slate-50 hover:bg-white text-slate-700 text-xs font-semibold cursor-pointer"
-                                      >
-                                        <option value="">Folder: Unassigned</option>
-                                        {inboxFolders.map((f) => (
-                                          <option key={f.id} value={String(f.id)}>
-                                            Folder: {f.name}
-                                          </option>
-                                        ))}
-                                      </select>
-                                    )}
+                                    <select
+                                      value={i.folderId ? String(i.folderId) : ''}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        if (val === '__create__') {
+                                          setShowCreateInboxFolderForm(true);
+                                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                                          return;
+                                        }
+                                        handleAssignInboxesToFolder([i.email], val ? Number(val) : null);
+                                      }}
+                                      disabled={assigningInboxFolders}
+                                      title="Assign this mailbox to a campaign folder"
+                                      className="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-slate-50 hover:bg-white text-slate-700 text-xs font-semibold cursor-pointer"
+                                    >
+                                      <option value="">Folder: Unassigned</option>
+                                      {inboxFolders.map((f) => (
+                                        <option key={f.id} value={String(f.id)}>
+                                          Folder: {f.name}
+                                        </option>
+                                      ))}
+                                      <option value="__create__">+ Create New Folder...</option>
+                                    </select>
                                     <button
                                       type="button"
                                       onClick={() => openSendEmailPage(i.email)}
@@ -6154,6 +5959,120 @@ export default function App() {
                   );
                 })()}
               </div>
+
+              {/* Sticky Floating Action Bar: Always visible the moment you tick any mailbox checkbox */}
+              {selectedInboxEmailsForBulk.length > 0 && (
+                <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 w-[94vw] max-w-3xl bg-slate-900 text-white rounded-2xl shadow-2xl border border-slate-700 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 text-xs">
+                    <span className="px-2.5 py-1 rounded-lg bg-blue-600 text-white font-bold tabular-nums">
+                      {selectedInboxEmailsForBulk.length} selected
+                    </span>
+                    <span className="text-slate-300 font-medium hidden sm:inline">Move ticked mailbox(es) into folder:</span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {showFloatingQuickFolder ? (
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={floatingQuickFolderName}
+                          onChange={(e) => setFloatingQuickFolderName(e.target.value)}
+                          onKeyDown={async (e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              try {
+                                const newId = await handleQuickCreateInboxFolder(floatingQuickFolderName);
+                                if (newId) {
+                                  setFloatingQuickFolderName('');
+                                  setShowFloatingQuickFolder(false);
+                                  await handleAssignInboxesToFolder(selectedInboxEmailsForBulk, newId);
+                                }
+                              } catch (err: any) {
+                                triggerToast(err.message || 'Could not create folder', 'error');
+                              }
+                            }
+                          }}
+                          placeholder="New folder name..."
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-600 text-white text-xs w-44"
+                        />
+                        <button
+                          type="button"
+                          disabled={assigningInboxFolders}
+                          onClick={async () => {
+                            try {
+                              const newId = await handleQuickCreateInboxFolder(floatingQuickFolderName);
+                              if (newId) {
+                                setFloatingQuickFolderName('');
+                                setShowFloatingQuickFolder(false);
+                                await handleAssignInboxesToFolder(selectedInboxEmailsForBulk, newId);
+                              }
+                            } catch (err: any) {
+                              triggerToast(err.message || 'Could not create folder', 'error');
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          Create &amp; Move
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowFloatingQuickFolder(false);
+                            setFloatingQuickFolderName('');
+                          }}
+                          className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <select
+                          value={bulkAssignTargetFolderId}
+                          onChange={(e) => setBulkAssignTargetFolderId(e.target.value)}
+                          className="px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-600 text-white text-xs font-semibold min-w-[170px]"
+                        >
+                          <option value="">Unassigned (Remove from folder)</option>
+                          {inboxFolders.map((f) => (
+                            <option key={f.id} value={String(f.id)}>
+                              {f.name} ({f.inboxCount})
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={assigningInboxFolders}
+                          onClick={() =>
+                            handleAssignInboxesToFolder(
+                              selectedInboxEmailsForBulk,
+                              bulkAssignTargetFolderId ? Number(bulkAssignTargetFolderId) : null
+                            )
+                          }
+                          className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          <Folder className="w-3.5 h-3.5" />
+                          {assigningInboxFolders ? 'Moving...' : `Move to Folder (${selectedInboxEmailsForBulk.length})`}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowFloatingQuickFolder(true)}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <FolderPlus className="w-3.5 h-3.5" /> New Folder
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedInboxEmailsForBulk([])}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+                      title="Clear selection"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
