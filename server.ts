@@ -96,6 +96,9 @@ let dbLastError: string | null = null;
 // Non-production fallback stores used only when PostgreSQL is unreachable in dev/preview
 const memoryInboxes: any[] = [];
 const memoryUniboxMessages: any[] = [];
+const memoryDeletedUniboxKeys = new Set<string>();
+const memoryDeletedUniboxFingerprints = new Set<string>();
+const UNIBOX_TRASH_RETENTION_DAYS = Math.max(1, Math.min(365, Number(process.env.UNIBOX_TRASH_RETENTION_DAYS) || 30));
 const memoryLeads: any[] = [];
 const memoryWarmupConfigs: any[] = [];
 const memoryWarmupRules: any[] = [];
@@ -2050,9 +2053,34 @@ async function initDatabase() {
         ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS imap_uid INT;
         ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS imap_folder VARCHAR(255);
         ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS replied BOOLEAN DEFAULT FALSE;
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS raw_message_id VARCHAR(255);
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+        ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS fingerprint VARCHAR(64);
+
+        CREATE TABLE IF NOT EXISTS unibox_deleted_messages (
+          id SERIAL PRIMARY KEY,
+          account_email VARCHAR(255) NOT NULL,
+          raw_message_id VARCHAR(255) NOT NULL,
+          fingerprint VARCHAR(64),
+          deleted_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(account_email, raw_message_id)
+        );
 
         CREATE INDEX IF NOT EXISTS idx_unibox_acct_folder_date ON unibox_messages (LOWER(account_email), folder, date DESC);
         CREATE INDEX IF NOT EXISTS idx_unibox_thread_id ON unibox_messages (thread_id);
+        CREATE INDEX IF NOT EXISTS idx_unibox_acct_raw_msg ON unibox_messages (LOWER(account_email), raw_message_id);
+        CREATE INDEX IF NOT EXISTS idx_unibox_acct_fingerprint ON unibox_messages (LOWER(account_email), fingerprint);
+        CREATE INDEX IF NOT EXISTS idx_unibox_trash_deleted_at ON unibox_messages (folder, deleted_at) WHERE folder = 'trash';
+        CREATE INDEX IF NOT EXISTS idx_unibox_deleted_acct_raw ON unibox_deleted_messages (LOWER(account_email), raw_message_id);
+        CREATE INDEX IF NOT EXISTS idx_unibox_deleted_acct_fp ON unibox_deleted_messages (LOWER(account_email), fingerprint);
+
+        UPDATE unibox_messages
+        SET raw_message_id = LEFT(SPLIT_PART(message_id, '::acct::', 1), 250)
+        WHERE raw_message_id IS NULL;
+
+        UPDATE unibox_messages
+        SET deleted_at = COALESCE(date, CURRENT_TIMESTAMP)
+        WHERE folder = 'trash' AND deleted_at IS NULL;
       `);
 
       for (const acc of accountsToSeed) {
@@ -2236,11 +2264,33 @@ function buildScopedUniboxMessageId(rawMessageId: string, accountEmail: string, 
   return `hash-${hash}${suffix}`.slice(0, 250);
 }
 
-function extractRawMessageId(storedMessageId: string, threadId?: string | null): string {
-  if (threadId && !String(threadId).includes('::acct::')) return String(threadId).trim();
+function extractRawMessageId(storedMessageId: string, threadId?: string | null, storedRawMessageId?: string | null): string {
+  const explicitRaw = String(storedRawMessageId || '').trim();
+  if (explicitRaw && !explicitRaw.includes('::acct::')) return explicitRaw;
   const s = String(storedMessageId || '').trim();
-  const idx = s.indexOf('::acct::');
-  return idx >= 0 ? s.slice(0, idx) : s;
+  if (s) {
+    const idx = s.indexOf('::acct::');
+    const stripped = idx >= 0 ? s.slice(0, idx) : s;
+    if (stripped) return stripped;
+  }
+  if (threadId && !String(threadId).includes('::acct::')) return String(threadId).trim();
+  return '';
+}
+
+function computeUniboxFingerprint(
+  accountEmail: string,
+  senderEmail: string,
+  subject: string,
+  date: Date | string | null | undefined,
+  bodyText?: string | null
+): string {
+  const acct = String(accountEmail || '').trim().toLowerCase();
+  const sender = String(senderEmail || '').trim().toLowerCase();
+  const subj = String(subject || '').trim().toLowerCase().slice(0, 200);
+  const ts = date ? new Date(date).getTime() : 0;
+  const secBucket = Number.isFinite(ts) && ts > 0 ? Math.floor(ts / 1000) : 0;
+  const snip = String(bodyText || '').replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 120);
+  return crypto.createHash('sha1').update(`${acct}|${sender}|${subj}|${secBucket}|${snip}`).digest('hex');
 }
 
 function inferAccountProvider(email: string, host?: string | null, imapHost?: string | null): 'gmail' | 'yahoo' | 'outlook' | 'custom' {
@@ -2367,15 +2417,83 @@ async function upsertUniboxMessage(msg: {
   imap_folder?: string | null;
   replied?: boolean;
 }, updateUnreadOnConflict: boolean) {
-  const rawMessageId = extractRawMessageId(msg.message_id, msg.thread_id);
+  const rawMessageId = extractRawMessageId(msg.message_id, msg.thread_id).slice(0, 250);
+  const acctLower = String(msg.account_email || '').trim().toLowerCase();
   const scopedMessageId = buildScopedUniboxMessageId(rawMessageId, msg.account_email, msg.folder);
   const preservedThreadId = (msg.thread_id && !msg.thread_id.includes('::acct::') ? msg.thread_id : rawMessageId).slice(0, 250);
+  const fingerprint = computeUniboxFingerprint(msg.account_email, msg.sender_email, msg.subject, msg.date, msg.body_text);
   const senderName = msg.sender_name ? String(msg.sender_name).trim().slice(0, 250) : null;
   const ccEmails = msg.cc_emails ? String(msg.cc_emails).trim().slice(0, 1000) : null;
   const category = msg.category === 'other' ? 'other' : 'primary';
   const attachmentsJson = Array.isArray(msg.attachments_json) ? msg.attachments_json : [];
+  const deletedAtVal = msg.folder === 'trash' ? new Date() : null;
+  const syncableFolders = new Set(['inbox', 'sent', 'spam', 'drafts']);
 
   if (dbConnected) {
+    // 1. Never re-import permanently deleted messages (tombstone protection)
+    if (acctLower && (rawMessageId || fingerprint)) {
+      const { rows: tombRows } = await pool.query(
+        `SELECT 1 FROM unibox_deleted_messages
+         WHERE LOWER(account_email) = $1
+           AND (($2 <> '' AND raw_message_id = $2) OR ($3 <> '' AND fingerprint = $3))
+         LIMIT 1`,
+        [acctLower, rawMessageId, fingerprint]
+      );
+      if (tombRows.length > 0) return;
+
+      // 2. Check if this email already exists in a user-managed folder (trash, archive, custom folder)
+      //    so Sync NEVER resurrects deleted emails back to Inbox/Spam or duplicates them in Trash.
+      const { rows: existingRows } = await pool.query(
+        `SELECT id, folder, message_id FROM unibox_messages
+         WHERE LOWER(account_email) = $1
+           AND (message_id = $2 OR ($3 <> '' AND raw_message_id = $3) OR ($4 <> '' AND fingerprint = $4))
+         LIMIT 5`,
+        [acctLower, scopedMessageId, rawMessageId, fingerprint]
+      );
+      if (existingRows.length > 0) {
+        const protectedRow = existingRows.find((r: any) => !syncableFolders.has(String(r.folder || '').toLowerCase()));
+        if (protectedRow) {
+          if (String(protectedRow.folder || '').toLowerCase() === msg.folder.toLowerCase()) {
+            await pool.query(
+              `UPDATE unibox_messages
+               SET imap_uid = COALESCE($1, imap_uid),
+                   imap_folder = COALESCE($2, imap_folder),
+                   raw_message_id = COALESCE(NULLIF($3, ''), raw_message_id),
+                   fingerprint = COALESCE(NULLIF($4, ''), fingerprint)
+               WHERE id = $5`,
+              [msg.imap_uid ?? null, msg.imap_folder ? String(msg.imap_folder).slice(0, 250) : null, rawMessageId, fingerprint, protectedRow.id]
+            );
+          }
+          return;
+        }
+        // Prevent duplicate insert when a legacy row with a different scoped message_id already exists in the same folder
+        const sameFolderRow = existingRows.find(
+          (r: any) => String(r.folder || '').toLowerCase() === msg.folder.toLowerCase() && r.message_id !== scopedMessageId
+        );
+        if (sameFolderRow) {
+          await pool.query(
+            `UPDATE unibox_messages
+             SET imap_uid = COALESCE($1, imap_uid),
+                 imap_folder = COALESCE($2, imap_folder),
+                 raw_message_id = COALESCE(NULLIF($3, ''), raw_message_id),
+                 fingerprint = COALESCE(NULLIF($4, ''), fingerprint),
+                 unread = CASE WHEN $5 THEN $6 ELSE unread END
+             WHERE id = $7`,
+            [
+              msg.imap_uid ?? null,
+              msg.imap_folder ? String(msg.imap_folder).slice(0, 250) : null,
+              rawMessageId,
+              fingerprint,
+              updateUnreadOnConflict,
+              msg.unread,
+              sameFolderRow.id
+            ]
+          );
+          return;
+        }
+      }
+    }
+
     const conflictClause = updateUnreadOnConflict
       ? `ON CONFLICT (message_id) DO UPDATE SET
           unread = EXCLUDED.unread,
@@ -2384,12 +2502,15 @@ async function upsertUniboxMessage(msg: {
           cc_emails = COALESCE(NULLIF(EXCLUDED.cc_emails, ''), unibox_messages.cc_emails),
           imap_uid = COALESCE(EXCLUDED.imap_uid, unibox_messages.imap_uid),
           imap_folder = COALESCE(EXCLUDED.imap_folder, unibox_messages.imap_folder),
+          raw_message_id = COALESCE(NULLIF(EXCLUDED.raw_message_id, ''), unibox_messages.raw_message_id),
+          fingerprint = COALESCE(NULLIF(EXCLUDED.fingerprint, ''), unibox_messages.fingerprint),
+          deleted_at = COALESCE(unibox_messages.deleted_at, EXCLUDED.deleted_at),
           attachments_json = CASE
             WHEN jsonb_array_length(COALESCE(EXCLUDED.attachments_json, '[]'::jsonb)) > 0 THEN EXCLUDED.attachments_json
             ELSE unibox_messages.attachments_json
           END,
           folder = CASE
-            WHEN unibox_messages.folder NOT IN ('inbox', 'sent', 'spam', 'drafts', 'trash') THEN unibox_messages.folder
+            WHEN unibox_messages.folder NOT IN ('inbox', 'sent', 'spam', 'drafts') THEN unibox_messages.folder
             ELSE EXCLUDED.folder
           END,
           recipient_email = EXCLUDED.recipient_email,
@@ -2403,12 +2524,15 @@ async function upsertUniboxMessage(msg: {
           cc_emails = COALESCE(NULLIF(EXCLUDED.cc_emails, ''), unibox_messages.cc_emails),
           imap_uid = COALESCE(EXCLUDED.imap_uid, unibox_messages.imap_uid),
           imap_folder = COALESCE(EXCLUDED.imap_folder, unibox_messages.imap_folder),
+          raw_message_id = COALESCE(NULLIF(EXCLUDED.raw_message_id, ''), unibox_messages.raw_message_id),
+          fingerprint = COALESCE(NULLIF(EXCLUDED.fingerprint, ''), unibox_messages.fingerprint),
+          deleted_at = COALESCE(unibox_messages.deleted_at, EXCLUDED.deleted_at),
           attachments_json = CASE
             WHEN jsonb_array_length(COALESCE(EXCLUDED.attachments_json, '[]'::jsonb)) > 0 THEN EXCLUDED.attachments_json
             ELSE unibox_messages.attachments_json
           END,
           folder = CASE
-            WHEN unibox_messages.folder NOT IN ('inbox', 'sent', 'spam', 'drafts', 'trash') THEN unibox_messages.folder
+            WHEN unibox_messages.folder NOT IN ('inbox', 'sent', 'spam', 'drafts') THEN unibox_messages.folder
             ELSE EXCLUDED.folder
           END,
           recipient_email = EXCLUDED.recipient_email,
@@ -2422,9 +2546,9 @@ async function upsertUniboxMessage(msg: {
          message_id, thread_id, sender_email, sender_name, recipient_email, cc_emails,
          subject, body_html, body_text, direction, folder, account_email, date, unread,
          flagged, pinned, important, category, in_reply_to, references_header,
-         attachments_json, imap_uid, imap_folder, replied
+         attachments_json, imap_uid, imap_folder, replied, raw_message_id, deleted_at, fingerprint
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21::jsonb, $22, $23, $24)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21::jsonb, $22, $23, $24, $25, $26, $27)
        ${conflictClause}`,
       [
         scopedMessageId,
@@ -2450,22 +2574,57 @@ async function upsertUniboxMessage(msg: {
         JSON.stringify(attachmentsJson),
         msg.imap_uid ?? null,
         msg.imap_folder ? String(msg.imap_folder).slice(0, 250) : null,
-        Boolean(msg.replied)
+        Boolean(msg.replied),
+        rawMessageId || null,
+        deletedAtVal,
+        fingerprint
       ]
     );
     return;
   }
 
-  const existing = memoryUniboxMessages.find((m) => m.message_id === scopedMessageId);
+  // In-memory fallback (preview/dev when PostgreSQL is unavailable)
+  if (
+    (rawMessageId && memoryDeletedUniboxKeys.has(`${acctLower}::${rawMessageId}`)) ||
+    (fingerprint && memoryDeletedUniboxFingerprints.has(`${acctLower}::${fingerprint}`))
+  ) {
+    return;
+  }
+
+  const matchesMsg = (m: any) => {
+    if (String(m.account_email || '').trim().toLowerCase() !== acctLower) return false;
+    if (m.message_id === scopedMessageId) return true;
+    const mRaw = extractRawMessageId(m.message_id, m.thread_id, m.raw_message_id);
+    if (rawMessageId && mRaw === rawMessageId) return true;
+    if (fingerprint && m.fingerprint && m.fingerprint === fingerprint) return true;
+    return false;
+  };
+
+  const existingMatches = memoryUniboxMessages.filter(matchesMsg);
+  const protectedExisting = existingMatches.find((m) => !syncableFolders.has(String(m.folder || '').toLowerCase()));
+  if (protectedExisting) {
+    if (String(protectedExisting.folder || '').toLowerCase() === msg.folder.toLowerCase()) {
+      if (msg.imap_uid != null) protectedExisting.imap_uid = msg.imap_uid;
+      if (msg.imap_folder) protectedExisting.imap_folder = msg.imap_folder;
+      protectedExisting.raw_message_id = rawMessageId || protectedExisting.raw_message_id;
+      protectedExisting.fingerprint = fingerprint || protectedExisting.fingerprint;
+    }
+    return;
+  }
+
+  const existing = existingMatches[0];
   if (existing) {
-    if (['inbox', 'sent', 'spam', 'drafts', 'trash'].includes(String(existing.folder || '').toLowerCase())) {
+    if (syncableFolders.has(String(existing.folder || '').toLowerCase())) {
       existing.folder = msg.folder;
+      if (msg.folder === 'trash' && !existing.deleted_at) existing.deleted_at = new Date().toISOString();
     }
     if (senderName) existing.sender_name = senderName;
     if (ccEmails) existing.cc_emails = ccEmails;
     if (attachmentsJson.length > 0) existing.attachments_json = attachmentsJson;
     if (msg.imap_uid != null) existing.imap_uid = msg.imap_uid;
     if (msg.imap_folder) existing.imap_folder = msg.imap_folder;
+    existing.raw_message_id = rawMessageId || existing.raw_message_id;
+    existing.fingerprint = fingerprint || existing.fingerprint;
     existing.recipient_email = msg.recipient_email;
     if ((msg.body_text || '').length > (existing.body_text || '').length) {
       existing.body_text = msg.body_text;
@@ -2488,6 +2647,9 @@ async function upsertUniboxMessage(msg: {
       attachments_json: attachmentsJson,
       replied: Boolean(msg.replied),
       message_id: scopedMessageId,
+      raw_message_id: rawMessageId || null,
+      fingerprint,
+      deleted_at: deletedAtVal ? deletedAtVal.toISOString() : null,
       thread_id: preservedThreadId,
       date: msg.date.toISOString()
     });
@@ -3106,7 +3268,7 @@ interface BulkProvisionResultItem {
   senderName: string;
   dailyLimit: number;
   stalwartStatus: 'created' | 'updated' | 'exists' | 'skipped' | 'error';
-  appStatus: 'created' | 'updated' | 'error';
+  appStatus: 'created' | 'updated' | 'skipped' | 'error';
   error?: string;
 }
 
@@ -3425,6 +3587,7 @@ async function provisionMailboxesInStalwartAndApp(
     defaultDailyLimit?: number;
     createInStalwart?: boolean;
     syncExistingPasswords?: boolean;
+    skipExisting?: boolean;
     autoCreateDomains?: boolean;
     smtpHost?: string;
     smtpPort?: number;
@@ -3541,7 +3704,8 @@ async function provisionMailboxesInStalwartAndApp(
       }
 
       // Partition accounts into brand-new vs already-existing in Stalwart
-      const shouldSyncExisting = options.syncExistingPasswords !== false;
+      const shouldSkipExisting = Boolean(options.skipExisting);
+      const shouldSyncExisting = !shouldSkipExisting && options.syncExistingPasswords !== false;
       const toCreate: typeof entries = [];
       const toUpdatePassword: Array<{ entry: (typeof entries)[number]; accountId: string }> = [];
 
@@ -3795,6 +3959,12 @@ async function provisionMailboxesInStalwartAndApp(
       continue;
     }
 
+    // If skipExisting is enabled and the mailbox already exists in Stalwart, skip touching App DB too
+    if (options.skipExisting && resItem.stalwartStatus === 'exists') {
+      resItem.appStatus = 'skipped';
+      continue;
+    }
+
     const preserveExistingDbPass =
       options.createInStalwart !== false &&
       options.syncExistingPasswords === false &&
@@ -3811,6 +3981,10 @@ async function provisionMailboxesInStalwartAndApp(
       if (dbConnected) {
         const { rows: existing } = await pool.query('SELECT id, pass_encrypted FROM sending_inboxes WHERE LOWER(email) = LOWER($1)', [entry.email]);
         if (existing.length > 0) {
+          if (options.skipExisting) {
+            resItem.appStatus = 'skipped';
+            continue;
+          }
           const finalEncPass = preserveExistingDbPass && existing[0].pass_encrypted ? existing[0].pass_encrypted : encPass;
           await pool.query(
             `UPDATE sending_inboxes
@@ -3839,6 +4013,10 @@ async function provisionMailboxesInStalwartAndApp(
       } else {
         const existingIdx = memoryInboxes.findIndex((i) => String(i.email || '').toLowerCase() === entry.email);
         if (existingIdx >= 0) {
+          if (options.skipExisting) {
+            resItem.appStatus = 'skipped';
+            continue;
+          }
           const finalEncPass = preserveExistingDbPass && memoryInboxes[existingIdx].pass_encrypted
             ? memoryInboxes[existingIdx].pass_encrypted
             : encPass;
@@ -3921,9 +4099,250 @@ async function syncBulkMailboxesFromEnv(): Promise<BulkProvisionSummary> {
   return summary;
 }
 
+// Record tombstones so permanently deleted emails NEVER reappear on future IMAP syncs
+async function recordDeletedTombstones(msgs: any[]) {
+  if (!Array.isArray(msgs) || msgs.length === 0) return;
+  for (const m of msgs) {
+    const acctLower = String(m?.account_email || '').trim().toLowerCase();
+    if (!acctLower) continue;
+    const rawId = extractRawMessageId(m.message_id, m.thread_id, m.raw_message_id).slice(0, 250);
+    const fp = String(m.fingerprint || '').trim() || computeUniboxFingerprint(m.account_email, m.sender_email, m.subject, m.date, m.body_text);
+    const tombRawId = rawId || `fp-${fp}`;
+    if (dbConnected) {
+      try {
+        await pool.query(
+          `INSERT INTO unibox_deleted_messages (account_email, raw_message_id, fingerprint, deleted_at)
+           VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+           ON CONFLICT (account_email, raw_message_id)
+           DO UPDATE SET fingerprint = COALESCE(NULLIF(EXCLUDED.fingerprint, ''), unibox_deleted_messages.fingerprint),
+                         deleted_at = CURRENT_TIMESTAMP`,
+          [acctLower, tombRawId, fp || null]
+        );
+      } catch (err: any) {
+        console.warn('[Unibox Tombstone Warning]:', err?.message || err);
+      }
+    } else {
+      memoryDeletedUniboxKeys.add(`${acctLower}::${tombRawId}`);
+      if (fp) memoryDeletedUniboxFingerprints.add(`${acctLower}::${fp}`);
+    }
+  }
+}
+
+// Grouped real IMAP folder move / Trash / Permanent Delete (1 IMAP connection per mailbox)
+async function imapApplyFolderAction(
+  msgs: any[],
+  action: 'trash' | 'permanent_delete' | 'inbox' | 'spam' | 'archive'
+): Promise<{ imapUpdated: number }> {
+  if (!Array.isArray(msgs) || msgs.length === 0) return { imapUpdated: 0 };
+  const byAccount = new Map<string, any[]>();
+  for (const m of msgs.slice(0, 200)) {
+    const acct = String(m?.account_email || '').trim().toLowerCase();
+    if (!acct) continue;
+    if (!byAccount.has(acct)) byAccount.set(acct, []);
+    byAccount.get(acct)!.push(m);
+  }
+
+  let imapUpdated = 0;
+
+  for (const [acct, acctMsgs] of byAccount.entries()) {
+    let client: ImapFlow | null = null;
+    try {
+      const creds = await resolveInboxCredentials(acct);
+      if (!creds.pass) continue;
+      client = await connectImapClient(creds.imapHost, creds.imapPort, creds.userName || creds.email, creds.pass);
+      const boxes = await client.list();
+
+      const inboxBox = boxes.find((b: any) => b.specialUse === '\\Inbox' || /^inbox$/i.test(b.name || ''));
+      const spamBox = boxes.find((b: any) => b.specialUse === '\\Junk' || /(junk|spam|bulk)/i.test(b.name || b.path || ''));
+      const sentBox = boxes.find((b: any) => b.specialUse === '\\Sent' || /(^|[/.])sent( items| messages| mail)?$/i.test(b.path || b.name || ''));
+      const draftsBox = boxes.find((b: any) => b.specialUse === '\\Drafts' || /^drafts?$/i.test(b.name || ''));
+      const trashBox = boxes.find(
+        (b: any) =>
+          b.specialUse === '\\Trash' ||
+          /^(trash|deleted|deleted items|deleted messages|bin)$/i.test(b.name || '') ||
+          /\[gmail\]\/(trash|bin)/i.test(String(b.path || ''))
+      );
+      const archiveBox = boxes.find((b: any) => b.specialUse === '\\Archive' || /^archive$/i.test(b.name || ''));
+
+      const inboxPath = inboxBox?.path || inboxBox?.name || 'INBOX';
+      const spamPath = spamBox?.path || spamBox?.name || 'Junk';
+      const sentPath = sentBox?.path || sentBox?.name || 'Sent';
+      const draftsPath = draftsBox?.path || draftsBox?.name || 'Drafts';
+      const archivePath = archiveBox?.path || archiveBox?.name || '';
+      let trashPath = trashBox?.path || trashBox?.name || '';
+
+      if (!trashPath && action === 'trash') {
+        try {
+          await client.mailboxCreate('Trash');
+          trashPath = 'Trash';
+        } catch {
+          trashPath = 'Trash';
+        }
+      }
+
+      const toPath =
+        action === 'trash'
+          ? trashPath
+          : action === 'inbox'
+            ? inboxPath
+            : action === 'spam'
+              ? spamPath
+              : action === 'archive'
+                ? archivePath
+                : '';
+
+      // Group messages by candidate IMAP source folder(s)
+      const folderBuckets = new Map<string, any[]>();
+      const addToBucket = (fp: string, item: any) => {
+        if (!fp) return;
+        if (!folderBuckets.has(fp)) folderBuckets.set(fp, []);
+        const list = folderBuckets.get(fp)!;
+        if (!list.includes(item)) list.push(item);
+      };
+
+      for (const m of acctMsgs) {
+        const logical = String(m.folder || 'inbox').toLowerCase();
+        const inferred =
+          logical === 'spam'
+            ? spamPath
+            : logical === 'trash'
+              ? trashPath || inboxPath
+              : logical === 'sent'
+                ? sentPath
+                : logical === 'drafts'
+                  ? draftsPath
+                  : logical === 'archive'
+                    ? archivePath || inboxPath
+                    : inboxPath;
+        const primarySource = m.imap_folder || inferred;
+        addToBucket(primarySource, m);
+        if (action === 'permanent_delete') {
+          if (trashPath && trashPath !== primarySource) addToBucket(trashPath, m);
+        } else if (primarySource !== inferred) {
+          addToBucket(inferred, m);
+        }
+      }
+
+      for (const [sourcePath, bucketMsgs] of folderBuckets.entries()) {
+        if (action !== 'permanent_delete' && (!toPath || sourcePath === toPath)) continue;
+        let lock: any = null;
+        try {
+          lock = await client.getMailboxLock(sourcePath);
+          const uids = new Set<number>();
+          for (const m of bucketMsgs) {
+            const rawId = extractRawMessageId(m.message_id, m.thread_id, m.raw_message_id);
+            let foundForMsg = false;
+            if (rawId && rawId.includes('@')) {
+              try {
+                const matched = await client.search({ header: { 'message-id': rawId } }, { uid: true });
+                if (Array.isArray(matched) && matched.length > 0) {
+                  matched.forEach((u: number) => uids.add(u));
+                  foundForMsg = true;
+                }
+              } catch {
+                // fallback to stored imap_uid below
+              }
+            }
+            if (!foundForMsg && Number(m.imap_uid) > 0 && String(m.imap_folder || '') === sourcePath) {
+              uids.add(Number(m.imap_uid));
+            }
+          }
+
+          const uidList = Array.from(uids);
+          if (uidList.length > 0) {
+            if (action === 'permanent_delete') {
+              await client.messageDelete(uidList, { uid: true });
+              imapUpdated += uidList.length;
+            } else if (toPath) {
+              if (action === 'inbox') {
+                await client.messageFlagsAdd(uidList, ['\\Seen'], { uid: true }).catch(() => {});
+              }
+              try {
+                await client.messageMove(uidList, toPath, { uid: true });
+              } catch {
+                // Fallback for IMAP servers without MOVE extension: COPY + DELETE
+                await client.messageCopy(uidList, toPath, { uid: true });
+                await client.messageDelete(uidList, { uid: true });
+              }
+              imapUpdated += uidList.length;
+            }
+          }
+        } catch (folderErr: any) {
+          // Non-fatal: DB + tombstone state remains authoritative so message never reappears
+          console.warn(`[Unibox IMAP ${action} Warning (${acct} / ${sourcePath})]:`, folderErr?.message || folderErr);
+        } finally {
+          if (lock) lock.release();
+        }
+      }
+    } catch (imapErr: any) {
+      console.warn(`[Unibox IMAP ${action} Warning (${acct})]:`, imapErr?.message || imapErr);
+    } finally {
+      if (client) {
+        await client.logout().catch(() => {});
+      }
+    }
+  }
+
+  return { imapUpdated };
+}
+
+// Automatically permanently delete messages that have been in Trash longer than UNIBOX_TRASH_RETENTION_DAYS (default 30 days)
+let lastTrashPurgeAt = 0;
+async function purgeExpiredTrashMessages(force = false): Promise<number> {
+  const now = Date.now();
+  if (!force && now - lastTrashPurgeAt < 60 * 60 * 1000) return 0; // Run at most once per hour
+  lastTrashPurgeAt = now;
+
+  try {
+    if (dbConnected) {
+      const { rows } = await pool.query(
+        `SELECT * FROM unibox_messages
+         WHERE folder = 'trash'
+           AND COALESCE(deleted_at, date) < NOW() - make_interval(days => $1)
+         LIMIT 500`,
+        [UNIBOX_TRASH_RETENTION_DAYS]
+      );
+      if (rows.length === 0) return 0;
+
+      await recordDeletedTombstones(rows);
+      const ids = rows.map((r: any) => Number(r.id)).filter((n: number) => Number.isFinite(n) && n > 0);
+      if (ids.length > 0) {
+        await pool.query('DELETE FROM unibox_messages WHERE id = ANY($1::int[])', [ids]);
+      }
+      await imapApplyFolderAction(rows.slice(0, 100), 'permanent_delete');
+      console.log(`[Unibox Trash Auto-Purge] Permanently deleted ${rows.length} expired message(s) older than ${UNIBOX_TRASH_RETENTION_DAYS} days.`);
+      return rows.length;
+    }
+
+    const cutoffMs = now - UNIBOX_TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+    const expired = memoryUniboxMessages.filter((m) => {
+      if (m.folder !== 'trash') return false;
+      const ts = new Date(m.deleted_at || m.date || 0).getTime();
+      return Number.isFinite(ts) && ts > 0 && ts < cutoffMs;
+    });
+    if (expired.length === 0) return 0;
+    await recordDeletedTombstones(expired);
+    const expiredIdSet = new Set(expired.map((m) => Number(m.id)));
+    for (let i = memoryUniboxMessages.length - 1; i >= 0; i--) {
+      if (expiredIdSet.has(Number(memoryUniboxMessages[i].id))) {
+        memoryUniboxMessages.splice(i, 1);
+      }
+    }
+    return expired.length;
+  } catch (err: any) {
+    console.warn('[Unibox Trash Auto-Purge Warning]:', err?.message || err);
+    return 0;
+  }
+}
+
 // Background Sync Interval with Overlap Lock
 let isSyncing = false;
 function startBackgroundSyncWorker() {
+  // Always run hourly Trash retention purge (permanently deletes Trash older than UNIBOX_TRASH_RETENTION_DAYS)
+  setInterval(() => {
+    purgeExpiredTrashMessages(false).catch(() => {});
+  }, 60 * 60 * 1000);
+
   if (!dbConnected) {
     console.log('[IMAP Sync] Background worker paused (PostgreSQL not connected in preview; use manual Sync Now when ready).');
     return;
@@ -3933,6 +4352,7 @@ function startBackgroundSyncWorker() {
     if (isSyncing) return;
     isSyncing = true;
     try {
+      await purgeExpiredTrashMessages(false);
       await syncAllInboxes(false);
     } catch (err: any) {
       console.log('[IMAP Background Sync]:', err.message);
@@ -6419,6 +6839,7 @@ async function startServer() {
         domainCount: api.domains.length,
         domains: api.domains.map((d) => d.name),
         existingAccountCount: api.existingEmails.size,
+        existingEmails: Array.from(api.existingEmails),
         message: `Connected to Stalwart (${api.mode === 'jmap' ? 'JMAP Management API' : 'REST Admin API'}) — ${api.domains.length} domain(s), ${api.existingEmails.size} existing mailbox(es).`
       });
     } catch (err: any) {
@@ -6456,6 +6877,7 @@ async function startServer() {
         defaultDailyLimit: parsePositiveInt(req.body?.defaultDailyLimit) ?? 30,
         createInStalwart: req.body?.createInStalwart !== false,
         syncExistingPasswords: req.body?.syncExistingPasswords !== false,
+        skipExisting: Boolean(req.body?.skipExisting),
         autoCreateDomains: req.body?.autoCreateDomains !== false,
         smtpHost: typeof req.body?.smtpHost === 'string' && req.body.smtpHost.trim() ? req.body.smtpHost.trim() : undefined,
         smtpPort: parsePositiveInt(req.body?.smtpPort) ?? undefined,
@@ -7022,7 +7444,8 @@ async function startServer() {
         flagged: 0,
         unread: 0,
         unreplied: 0,
-        snoozed: 0
+        snoozed: 0,
+        trash: 0
       };
 
       if (dbConnected) {
@@ -7033,7 +7456,8 @@ async function startServer() {
              COUNT(*) FILTER (WHERE flagged = TRUE AND folder NOT IN ('trash', 'spam'))::int AS flagged,
              COUNT(*) FILTER (WHERE unread = TRUE AND folder NOT IN ('trash', 'spam', 'sent', 'drafts'))::int AS unread,
              COUNT(*) FILTER (WHERE folder = 'inbox' AND direction = 'inbound' AND COALESCE(replied, FALSE) = FALSE AND (snoozed_until IS NULL OR snoozed_until <= NOW()))::int AS unreplied,
-             COUNT(*) FILTER (WHERE snoozed_until IS NOT NULL AND snoozed_until > NOW())::int AS snoozed
+             COUNT(*) FILTER (WHERE snoozed_until IS NOT NULL AND snoozed_until > NOW())::int AS snoozed,
+             COUNT(*) FILTER (WHERE folder = 'trash')::int AS trash
            FROM unibox_messages`
         );
         const f = favRows[0] || {};
@@ -7043,7 +7467,8 @@ async function startServer() {
           flagged: Number(f.flagged) || 0,
           unread: Number(f.unread) || 0,
           unreplied: Number(f.unreplied) || 0,
-          snoozed: Number(f.snoozed) || 0
+          snoozed: Number(f.snoozed) || 0,
+          trash: Number(f.trash) || 0
         };
 
         const { rows: acctRows } = await pool.query(
@@ -7085,7 +7510,8 @@ async function startServer() {
           flagged: memoryUniboxMessages.filter((m) => m.flagged && m.folder !== 'trash' && m.folder !== 'spam').length,
           unread: memoryUniboxMessages.filter((m) => m.unread && !['trash', 'spam', 'sent', 'drafts'].includes(m.folder)).length,
           unreplied: memoryUniboxMessages.filter((m) => m.folder === 'inbox' && m.direction === 'inbound' && !m.replied && !isSnoozed(m)).length,
-          snoozed: memoryUniboxMessages.filter((m) => isSnoozed(m)).length
+          snoozed: memoryUniboxMessages.filter((m) => isSnoozed(m)).length,
+          trash: memoryUniboxMessages.filter((m) => m.folder === 'trash').length
         };
         for (const m of memoryUniboxMessages) {
           const key = String(m.account_email || '').trim().toLowerCase();
@@ -7125,6 +7551,7 @@ async function startServer() {
         favorites,
         accounts,
         syncErrors,
+        trashRetentionDays: UNIBOX_TRASH_RETENTION_DAYS,
         timestamp: nowIso
       });
     } catch (err: any) {
@@ -7194,7 +7621,7 @@ async function startServer() {
           account_label: meta.label,
           provider: meta.provider,
           thread_count: threadCountMap.get(threadKey) || 1,
-          raw_message_id: extractRawMessageId(m.message_id, m.thread_id),
+          raw_message_id: extractRawMessageId(m.message_id, m.thread_id, m.raw_message_id),
           is_alias: Boolean(aliasDetected) || isAliasMessage(m),
           alias_email: aliasDetected || (aliasEmailSet.has(rec) ? m.recipient_email : null)
         };
@@ -7263,6 +7690,8 @@ async function startServer() {
           filtered = filtered.filter((m) => m.folder === 'inbox' && m.direction === 'inbound' && !m.replied && !isSnoozed(m));
         } else if (view === 'snoozed') {
           filtered = filtered.filter((m) => isSnoozed(m));
+        } else if (view === 'trash') {
+          filtered = filtered.filter((m) => m.folder === 'trash');
         } else if (folder === 'all') {
           filtered = filtered.filter((m) => m.folder !== 'spam' && m.folder !== 'trash');
         } else if (folder === 'aliases') {
@@ -7299,9 +7728,12 @@ async function startServer() {
           });
         }
 
+        const isTrashListing = view === 'trash' || (!view && folder === 'trash');
         filtered.sort((a, b) => {
-          if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
-          return new Date(b.date).getTime() - new Date(a.date).getTime();
+          if (!isTrashListing && Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
+          const bTime = new Date(isTrashListing ? (b.deleted_at || b.date) : b.date).getTime();
+          const aTime = new Date(isTrashListing ? (a.deleted_at || a.date) : a.date).getTime();
+          return bTime - aTime;
         });
 
         return res.json({
@@ -7371,6 +7803,8 @@ async function startServer() {
         query += ` AND folder = 'inbox' AND direction = 'inbound' AND COALESCE(replied, FALSE) = FALSE AND (snoozed_until IS NULL OR snoozed_until <= NOW())`;
       } else if (view === 'snoozed') {
         query += ` AND snoozed_until IS NOT NULL AND snoozed_until > NOW()`;
+      } else if (view === 'trash') {
+        query += ` AND folder = 'trash'`;
       } else if (folder === 'all') {
         query += ` AND folder NOT IN ('spam', 'trash')`;
       } else if (folder === 'aliases') {
@@ -7404,7 +7838,10 @@ async function startServer() {
         idx++;
       }
 
-      query += ' ORDER BY COALESCE(pinned, FALSE) DESC, date DESC LIMIT 150';
+      const isTrashListing = view === 'trash' || (!view && folder === 'trash');
+      query += isTrashListing
+        ? ' ORDER BY COALESCE(deleted_at, date) DESC LIMIT 150'
+        : ' ORDER BY COALESCE(pinned, FALSE) DESC, date DESC LIMIT 150';
       const { rows } = await pool.query(query, params);
 
       // Compute thread message counts for the returned rows
@@ -7474,25 +7911,41 @@ async function startServer() {
 
       let rows: any[] = [];
       if (dbConnected) {
-        if (threadId && accountEmail) {
-          const r = await pool.query(
-            `SELECT * FROM unibox_messages WHERE thread_id = $1 AND LOWER(account_email) = LOWER($2) AND folder <> 'trash' ORDER BY date ASC LIMIT 50`,
-            [threadId, accountEmail]
-          );
-          rows = r.rows;
+        let selectedRow: any = null;
+        if (messageId) {
+          const rSel = await pool.query('SELECT * FROM unibox_messages WHERE id = $1', [messageId]);
+          selectedRow = rSel.rows[0] || null;
         }
-        if (rows.length === 0 && messageId) {
-          const r = await pool.query('SELECT * FROM unibox_messages WHERE id = $1', [messageId]);
-          rows = r.rows;
+        if (selectedRow && String(selectedRow.folder || '').toLowerCase() === 'trash') {
+          rows = [selectedRow];
+        } else {
+          if (threadId && accountEmail) {
+            const r = await pool.query(
+              `SELECT * FROM unibox_messages WHERE thread_id = $1 AND LOWER(account_email) = LOWER($2) AND folder <> 'trash' ORDER BY date ASC LIMIT 50`,
+              [threadId, accountEmail]
+            );
+            rows = r.rows;
+          }
+          if (rows.length === 0 && selectedRow) {
+            rows = [selectedRow];
+          }
         }
       } else {
-        rows = memoryUniboxMessages
-          .filter((m) =>
-            threadId && accountEmail
-              ? String(m.thread_id) === threadId && String(m.account_email || '').toLowerCase() === accountEmail.toLowerCase() && m.folder !== 'trash'
-              : Number(m.id) === messageId
-          )
-          .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+        const selectedRow = messageId ? memoryUniboxMessages.find((m) => Number(m.id) === messageId) || null : null;
+        if (selectedRow && String(selectedRow.folder || '').toLowerCase() === 'trash') {
+          rows = [selectedRow];
+        } else {
+          rows = memoryUniboxMessages
+            .filter((m) =>
+              threadId && accountEmail
+                ? String(m.thread_id) === threadId && String(m.account_email || '').toLowerCase() === accountEmail.toLowerCase() && m.folder !== 'trash'
+                : Number(m.id) === messageId
+            )
+            .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+          if (rows.length === 0 && selectedRow) {
+            rows = [selectedRow];
+          }
+        }
       }
 
       const messages = rows.map((m: any) => ({
@@ -7506,7 +7959,7 @@ async function startServer() {
         pinned: Boolean(m.pinned),
         important: Boolean(m.important),
         replied: Boolean(m.replied),
-        raw_message_id: extractRawMessageId(m.message_id, m.thread_id)
+        raw_message_id: extractRawMessageId(m.message_id, m.thread_id, m.raw_message_id)
       }));
       res.json({ success: true, messages });
     } catch (err: any) {
@@ -7901,7 +8354,7 @@ async function startServer() {
                     if (item.imap_uid) {
                       uids = [Number(item.imap_uid)];
                     } else {
-                      const rawId = extractRawMessageId(item.message_id, item.thread_id);
+                      const rawId = extractRawMessageId(item.message_id, item.thread_id, item.raw_message_id);
                       if (rawId) {
                         const found = await client.search({ header: { 'message-id': rawId } }, { uid: true });
                         if (Array.isArray(found)) uids = found;
@@ -7984,68 +8437,52 @@ async function startServer() {
         msgs = memoryUniboxMessages.filter((m) => (bulkIds.length > 0 ? idSet.has(Number(m.id)) : m.message_id === messageId));
       }
 
-      // Best-effort real IMAP move when moving between Inbox / Spam / Trash / Archive
+      // Best-effort grouped real IMAP move when moving between Inbox / Spam / Trash / Archive
       let imapMoved = false;
-      if (['inbox', 'spam', 'trash', 'archive'].includes(folderKey) && msgs.length > 0 && msgs.length <= 10) {
-        for (const msg of msgs) {
-          const acct = msg?.account_email || accountEmail;
-          const rawImapMsgId = extractRawMessageId(msg?.message_id || messageId, msg?.thread_id);
-          const sourceFolderKey = msg?.folder || 'inbox';
-          if (!acct || !rawImapMsgId) continue;
-          try {
-            const creds = await resolveInboxCredentials(acct);
-            if (!creds.pass) continue;
-            const client = await connectImapClient(creds.imapHost, creds.imapPort, creds.userName || creds.email, creds.pass);
-            const boxes = await client.list();
-            const inboxBox = boxes.find((m: any) => m.specialUse === '\\Inbox' || /^inbox$/i.test(m.name));
-            const spamBox = boxes.find((m: any) => m.specialUse === '\\Junk' || /(junk|spam|bulk)/i.test(m.name || m.path));
-            const trashBox = boxes.find((m: any) => m.specialUse === '\\Trash' || /^(trash|deleted|bin)$/i.test(m.name || ''));
-            const archiveBox = boxes.find((m: any) => m.specialUse === '\\Archive' || /^archive$/i.test(m.name || ''));
-            const inboxPath = inboxBox?.path || inboxBox?.name || 'INBOX';
-            const spamPath = spamBox?.path || spamBox?.name || 'Junk';
-            const trashPath = trashBox?.path || trashBox?.name || 'Trash';
-            const archivePath = archiveBox?.path || archiveBox?.name || '';
-
-            const fromPath = msg.imap_folder || (sourceFolderKey === 'spam' ? spamPath : sourceFolderKey === 'trash' ? trashPath : inboxPath);
-            const toPath =
-              folderKey === 'spam'
-                ? spamPath
-                : folderKey === 'trash'
-                  ? trashPath
-                  : folderKey === 'archive'
-                    ? archivePath
-                    : inboxPath;
-
-            if (toPath && fromPath !== toPath) {
-              const lock = await client.getMailboxLock(fromPath);
-              try {
-                const uids = await client.search({ header: { 'message-id': rawImapMsgId } }, { uid: true });
-                if (Array.isArray(uids) && uids.length > 0) {
-                  if (folderKey === 'inbox') await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
-                  await client.messageMove(uids, toPath, { uid: true });
-                  imapMoved = true;
-                }
-              } finally {
-                lock.release();
-              }
-            }
-            await client.logout();
-          } catch (imapErr: any) {
-            console.warn('[Unibox IMAP Move Warning]:', imapErr.message);
-          }
-        }
+      if (['inbox', 'spam', 'trash', 'archive'].includes(folderKey) && msgs.length > 0) {
+        const { imapUpdated } = await imapApplyFolderAction(
+          msgs,
+          folderKey as 'inbox' | 'spam' | 'trash' | 'archive'
+        );
+        imapMoved = imapUpdated > 0;
       }
 
+      const deletedAtIso = folderKey === 'trash' ? new Date().toISOString() : null;
       if (dbConnected) {
-        if (bulkIds.length > 0) {
-          await pool.query('UPDATE unibox_messages SET folder = $1, snoozed_until = NULL WHERE id = ANY($2::int[])', [folderKey, bulkIds]);
+        if (folderKey === 'trash') {
+          for (const m of msgs) {
+            const fp = String(m.fingerprint || '').trim() || computeUniboxFingerprint(m.account_email, m.sender_email, m.subject, m.date, m.body_text);
+            const rawId = extractRawMessageId(m.message_id, m.thread_id, m.raw_message_id).slice(0, 250);
+            await pool.query(
+              `UPDATE unibox_messages
+               SET folder = 'trash',
+                   snoozed_until = NULL,
+                   deleted_at = COALESCE(deleted_at, CURRENT_TIMESTAMP),
+                   raw_message_id = COALESCE(NULLIF(raw_message_id, ''), $1),
+                   fingerprint = COALESCE(NULLIF(fingerprint, ''), $2)
+               WHERE id = $3`,
+              [rawId || null, fp || null, m.id]
+            );
+          }
+        } else if (bulkIds.length > 0) {
+          await pool.query(
+            'UPDATE unibox_messages SET folder = $1, snoozed_until = NULL, deleted_at = NULL WHERE id = ANY($2::int[])',
+            [folderKey, bulkIds]
+          );
         } else if (messageId) {
-          await pool.query('UPDATE unibox_messages SET folder = $1, snoozed_until = NULL WHERE message_id = $2', [folderKey, messageId]);
+          await pool.query(
+            'UPDATE unibox_messages SET folder = $1, snoozed_until = NULL, deleted_at = NULL WHERE message_id = $2',
+            [folderKey, messageId]
+          );
         }
       } else {
         for (const m of msgs) {
           m.folder = folderKey;
           m.snoozed_until = null;
+          m.deleted_at = deletedAtIso;
+          if (!m.fingerprint) {
+            m.fingerprint = computeUniboxFingerprint(m.account_email, m.sender_email, m.subject, m.date, m.body_text);
+          }
         }
       }
 
@@ -8168,7 +8605,7 @@ async function startServer() {
         try {
           let uid = Number(msg.imap_uid) || 0;
           if (!uid) {
-            const rawId = extractRawMessageId(msg.message_id, msg.thread_id);
+            const rawId = extractRawMessageId(msg.message_id, msg.thread_id, msg.raw_message_id);
             if (rawId) {
               const found = await client.search({ header: { 'message-id': rawId } }, { uid: true });
               if (Array.isArray(found) && found.length > 0) uid = found[0];
@@ -8225,35 +8662,167 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/unibox/messages/:id', requireApiKey, async (req, res) => {
-    try {
-      const id = Number(req.params.id);
-      const permanent = String(req.query.permanent || '') === 'true';
+  const executeUniboxDelete = async (ids: number[], forcePermanent: boolean) => {
+    const cleanIds = Array.from(new Set(ids.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0))).slice(0, 500);
+    if (cleanIds.length === 0) {
+      return { movedToTrash: 0, permanentlyDeleted: 0, imapUpdated: 0 };
+    }
+
+    let rows: any[] = [];
+    if (dbConnected) {
+      const result = await pool.query('SELECT * FROM unibox_messages WHERE id = ANY($1::int[])', [cleanIds]);
+      rows = result.rows;
+    } else {
+      const idSet = new Set(cleanIds);
+      rows = memoryUniboxMessages.filter((m) => idSet.has(Number(m.id)));
+    }
+    if (rows.length === 0) {
+      return { movedToTrash: 0, permanentlyDeleted: 0, imapUpdated: 0 };
+    }
+
+    const toPermanent = rows.filter((r) => forcePermanent || String(r.folder || '').toLowerCase() === 'trash');
+    const toTrash = rows.filter((r) => !forcePermanent && String(r.folder || '').toLowerCase() !== 'trash');
+
+    let imapUpdated = 0;
+
+    if (toTrash.length > 0) {
+      const nowIso = new Date().toISOString();
       if (dbConnected) {
-        if (permanent) {
-          await pool.query('DELETE FROM unibox_messages WHERE id = $1', [id]);
-        } else {
-          const { rows } = await pool.query('SELECT folder FROM unibox_messages WHERE id = $1', [id]);
-          if (rows[0]?.folder === 'trash') {
-            await pool.query('DELETE FROM unibox_messages WHERE id = $1', [id]);
-          } else {
-            await pool.query(`UPDATE unibox_messages SET folder = 'trash', snoozed_until = NULL WHERE id = $1`, [id]);
-          }
+        for (const r of toTrash) {
+          const fp = String(r.fingerprint || '').trim() || computeUniboxFingerprint(r.account_email, r.sender_email, r.subject, r.date, r.body_text);
+          const rawId = extractRawMessageId(r.message_id, r.thread_id, r.raw_message_id).slice(0, 250);
+          await pool.query(
+            `UPDATE unibox_messages
+             SET folder = 'trash',
+                 snoozed_until = NULL,
+                 deleted_at = COALESCE(deleted_at, CURRENT_TIMESTAMP),
+                 raw_message_id = COALESCE(NULLIF(raw_message_id, ''), $1),
+                 fingerprint = COALESCE(NULLIF(fingerprint, ''), $2)
+             WHERE id = $3`,
+            [rawId || null, fp || null, r.id]
+          );
         }
       } else {
-        const idx = memoryUniboxMessages.findIndex((m) => Number(m.id) === id);
-        if (idx >= 0) {
-          if (permanent || memoryUniboxMessages[idx].folder === 'trash') {
-            memoryUniboxMessages.splice(idx, 1);
-          } else {
-            memoryUniboxMessages[idx].folder = 'trash';
-            memoryUniboxMessages[idx].snoozed_until = null;
+        for (const r of toTrash) {
+          r.folder = 'trash';
+          r.snoozed_until = null;
+          r.deleted_at = r.deleted_at || nowIso;
+          if (!r.fingerprint) {
+            r.fingerprint = computeUniboxFingerprint(r.account_email, r.sender_email, r.subject, r.date, r.body_text);
           }
         }
       }
-      res.json({ success: true });
+      const resImap = await imapApplyFolderAction(toTrash, 'trash');
+      imapUpdated += resImap.imapUpdated;
+    }
+
+    if (toPermanent.length > 0) {
+      await recordDeletedTombstones(toPermanent);
+      const permIds = toPermanent.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0);
+      if (dbConnected) {
+        await pool.query('DELETE FROM unibox_messages WHERE id = ANY($1::int[])', [permIds]);
+      } else {
+        const permSet = new Set(permIds);
+        for (let i = memoryUniboxMessages.length - 1; i >= 0; i--) {
+          if (permSet.has(Number(memoryUniboxMessages[i].id))) {
+            memoryUniboxMessages.splice(i, 1);
+          }
+        }
+      }
+      const resImap = await imapApplyFolderAction(toPermanent, 'permanent_delete');
+      imapUpdated += resImap.imapUpdated;
+    }
+
+    return {
+      movedToTrash: toTrash.length,
+      permanentlyDeleted: toPermanent.length,
+      imapUpdated
+    };
+  };
+
+  app.delete('/api/unibox/messages/:id', requireApiKey, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isFinite(id) || id <= 0) {
+        return res.status(400).json({ success: false, error: 'Invalid message ID.' });
+      }
+      const permanent = String(req.query.permanent || '') === 'true';
+      const result = await executeUniboxDelete([id], permanent);
+      res.json({ success: true, ...result });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/unibox/delete', requireApiKey, async (req, res) => {
+    try {
+      const ids = Array.isArray(req.body?.ids)
+        ? req.body.ids
+        : req.body?.id
+          ? [req.body.id]
+          : [];
+      const permanent = Boolean(req.body?.permanent);
+      const result = await executeUniboxDelete(ids, permanent);
+      res.json({
+        success: true,
+        ...result,
+        trashRetentionDays: UNIBOX_TRASH_RETENTION_DAYS
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Delete failed' });
+    }
+  });
+
+  app.post('/api/unibox/trash/empty', requireApiKey, async (req, res) => {
+    try {
+      const accountEmail = typeof req.body?.accountEmail === 'string' && req.body.accountEmail.trim() && req.body.accountEmail !== 'All Mailboxes'
+        ? req.body.accountEmail.trim()
+        : null;
+
+      let trashedRows: any[] = [];
+      if (dbConnected) {
+        if (accountEmail) {
+          const { rows } = await pool.query(
+            `SELECT * FROM unibox_messages WHERE folder = 'trash' AND LOWER(account_email) = LOWER($1)`,
+            [accountEmail]
+          );
+          trashedRows = rows;
+        } else {
+          const { rows } = await pool.query(`SELECT * FROM unibox_messages WHERE folder = 'trash'`);
+          trashedRows = rows;
+        }
+      } else {
+        trashedRows = memoryUniboxMessages.filter(
+          (m) => m.folder === 'trash' && (!accountEmail || String(m.account_email || '').toLowerCase() === accountEmail.toLowerCase())
+        );
+      }
+
+      if (trashedRows.length === 0) {
+        return res.json({ success: true, deletedCount: 0, imapUpdated: 0, message: 'Trash is already empty.' });
+      }
+
+      await recordDeletedTombstones(trashedRows);
+      const ids = trashedRows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0);
+      if (dbConnected) {
+        await pool.query('DELETE FROM unibox_messages WHERE id = ANY($1::int[])', [ids]);
+      } else {
+        const idSet = new Set(ids);
+        for (let i = memoryUniboxMessages.length - 1; i >= 0; i--) {
+          if (idSet.has(Number(memoryUniboxMessages[i].id))) {
+            memoryUniboxMessages.splice(i, 1);
+          }
+        }
+      }
+
+      const { imapUpdated } = await imapApplyFolderAction(trashedRows, 'permanent_delete');
+      res.json({
+        success: true,
+        deletedCount: trashedRows.length,
+        imapUpdated,
+        message: `Permanently deleted ${trashedRows.length} message(s) from Trash.`
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to empty Trash' });
     }
   });
 
@@ -10839,7 +11408,12 @@ async function startServer() {
     }
   }, 2500);
 
-  // Start background IMAP sync worker (every 30s)
+  // Run an initial Trash retention sweep non-blockingly on startup
+  setTimeout(() => {
+    purgeExpiredTrashMessages(true).catch(() => {});
+  }, 4000);
+
+  // Start background IMAP sync worker (every 2m) & hourly Trash auto-purge
   startBackgroundSyncWorker();
 }
 

@@ -35,7 +35,8 @@ import {
   ShieldCheck,
   CornerUpLeft,
   CheckSquare,
-  Square
+  Square,
+  RotateCcw
 } from 'lucide-react';
 
 export interface UniboxAttachmentMeta {
@@ -71,6 +72,7 @@ export interface UniboxMessageItem {
   replied?: boolean;
   category?: 'primary' | 'other';
   snoozed_until?: string | null;
+  deleted_at?: string | null;
   in_reply_to?: string | null;
   references_header?: string | null;
   attachments_json?: UniboxAttachmentMeta[];
@@ -125,7 +127,7 @@ interface UniboxWorkspaceProps {
   onAccountsUpdated?: () => void;
 }
 
-type FavoriteView = 'all_inboxes' | 'flagged' | 'unread' | 'unreplied' | 'snoozed';
+type FavoriteView = 'all_inboxes' | 'flagged' | 'unread' | 'unreplied' | 'snoozed' | 'trash';
 
 interface UploadedAttachment {
   filename: string;
@@ -422,8 +424,11 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
     flagged: 0,
     unread: 0,
     unreplied: 0,
-    snoozed: 0
+    snoozed: 0,
+    trash: 0
   });
+  const [trashRetentionDays, setTrashRetentionDays] = useState<number>(30);
+  const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
   const [accountSummaries, setAccountSummaries] = useState<UniboxAccountSummary[]>([]);
   const [syncErrors, setSyncErrors] = useState<Array<{ email: string; error: string; at: string }>>([]);
   const [showSyncErrorsPopover, setShowSyncErrorsPopover] = useState(false);
@@ -507,7 +512,12 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
       const res = await fetch('/api/unibox/summary');
       const data = await res.json();
       if (data.success) {
-        setFavoritesCounts(data.favorites || favoritesCounts);
+        if (data.favorites) {
+          setFavoritesCounts((prev) => ({ ...prev, ...data.favorites }));
+        }
+        if (Number(data.trashRetentionDays) > 0) {
+          setTrashRetentionDays(Number(data.trashRetentionDays));
+        }
         setAccountSummaries(Array.isArray(data.accounts) ? data.accounts : []);
         setSyncErrors(Array.isArray(data.syncErrors) ? data.syncErrors : []);
       }
@@ -563,6 +573,7 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
   }, [fetchSummary]);
 
   useEffect(() => {
+    setConfirmEmptyTrash(false);
     fetchMessages();
   }, [fetchMessages]);
 
@@ -715,19 +726,52 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
     }
   };
 
-  const handleDeleteMessages = async (ids: number[]) => {
+  const isTrashView = activeView === 'trash' || (!activeView && activeFolder === 'trash');
+
+  const handleDeleteMessages = async (ids: number[], forcePermanent = false) => {
     if (ids.length === 0) return;
     setIsMutating(true);
     try {
-      const inTrash = !activeView && activeFolder === 'trash';
-      await Promise.all(
-        ids.map((id) => fetch(`/api/unibox/messages/${id}${inTrash ? '?permanent=true' : ''}`, { method: 'DELETE' }))
-      );
-      onToast(inTrash ? `Permanently deleted ${ids.length} message(s).` : `Moved ${ids.length} message(s) to Trash.`, 'info');
+      const permanent = forcePermanent || isTrashView;
+      const res = await fetch('/api/unibox/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids, permanent })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Delete failed');
+      const days = Number(data.trashRetentionDays) || trashRetentionDays;
+      if (data.permanentlyDeleted > 0 && data.movedToTrash === 0) {
+        onToast(`Permanently deleted ${data.permanentlyDeleted} message(s).`, 'info');
+      } else if (data.movedToTrash > 0) {
+        onToast(`Moved ${data.movedToTrash} message(s) to Trash (auto-deletes after ${days} days).`, 'info');
+      }
       setCheckedIds(new Set());
       await refreshAll();
     } catch (err: any) {
       onToast(err.message || 'Delete failed', 'error');
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleEmptyTrash = async () => {
+    setIsMutating(true);
+    try {
+      const scopeAccount = !activeView && activeAccount && activeAccount !== 'All Mailboxes' ? activeAccount : undefined;
+      const res = await fetch('/api/unibox/trash/empty', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(scopeAccount ? { accountEmail: scopeAccount } : {})
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to empty Trash');
+      onToast(data.message || 'Trash emptied.', 'success');
+      setConfirmEmptyTrash(false);
+      setCheckedIds(new Set());
+      await refreshAll();
+    } catch (err: any) {
+      onToast(err.message || 'Could not empty Trash', 'error');
     } finally {
       setIsMutating(false);
     }
@@ -1315,15 +1359,28 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
             )}
           </div>
 
+          {isTrashView && (
+            <button
+              type="button"
+              disabled={!hasSelection || isMutating}
+              onClick={() => handleMoveMessages(targetIds, 'inbox')}
+              className="h-8 px-2 rounded-md text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/15 disabled:opacity-35 flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+              title="Restore to Inbox"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">Restore</span>
+            </button>
+          )}
+
           <button
             type="button"
             disabled={!hasSelection || isMutating}
-            onClick={() => handleDeleteMessages(targetIds)}
+            onClick={() => handleDeleteMessages(targetIds, isTrashView)}
             className="h-8 px-2 rounded-md text-xs font-medium text-slate-700 dark:text-zinc-200 hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-400 disabled:opacity-35 flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
-            title="Delete"
+            title={isTrashView ? 'Delete Forever' : 'Move to Trash'}
           >
             <Trash2 className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Delete</span>
+            <span className="hidden xl:inline">{isTrashView ? 'Delete Forever' : 'Delete'}</span>
           </button>
         </div>
 
@@ -1441,7 +1498,8 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
                     { id: 'flagged' as FavoriteView, label: 'Flagged', icon: Flag, count: favoritesCounts.flagged, highlightUnread: false },
                     { id: 'unread' as FavoriteView, label: 'Unread', icon: Mail, count: favoritesCounts.unread, highlightUnread: favoritesCounts.unread > 0 },
                     { id: 'unreplied' as FavoriteView, label: 'Unreplied', icon: CornerUpLeft, count: favoritesCounts.unreplied, highlightUnread: false },
-                    { id: 'snoozed' as FavoriteView, label: 'Snoozed', icon: Clock, count: favoritesCounts.snoozed, highlightUnread: false }
+                    { id: 'snoozed' as FavoriteView, label: 'Snoozed', icon: Clock, count: favoritesCounts.snoozed, highlightUnread: false },
+                    { id: 'trash' as FavoriteView, label: 'Trash / Deleted', icon: Trash2, count: favoritesCounts.trash, highlightUnread: false }
                   ].map((item) => {
                     const Icon = item.icon;
                     const isActive = activeView === item.id;
@@ -1816,8 +1874,10 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
                       ? 'Unreplied'
                       : activeView === 'snoozed'
                         ? 'Snoozed'
-                        : customFolders.find((f) => f.slug === activeFolder)?.name ||
-                          (activeFolder === 'spam' ? 'Junk Email' : activeFolder === 'all' ? 'All Mail' : activeFolder.charAt(0).toUpperCase() + activeFolder.slice(1))}
+                        : activeView === 'trash'
+                          ? 'Trash / Deleted'
+                          : customFolders.find((f) => f.slug === activeFolder)?.name ||
+                            (activeFolder === 'spam' ? 'Junk Email' : activeFolder === 'trash' ? 'Trash / Deleted' : activeFolder === 'all' ? 'All Mail' : activeFolder.charAt(0).toUpperCase() + activeFolder.slice(1))}
                 <span className="ml-1.5 text-slate-400 dark:text-zinc-500 font-normal tabular-nums">{messages.length}</span>
               </div>
             )}
@@ -1881,20 +1941,73 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
             </div>
           </div>
 
+          {/* Trash Auto-Purge Notice & Empty Trash Controls */}
+          {isTrashView && (
+            <div className="px-3 py-2 bg-rose-50/80 dark:bg-rose-950/25 border-b border-rose-200/70 dark:border-rose-900/40 flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-slate-600 dark:text-zinc-300 leading-snug">
+                Auto-deletes permanently after <strong className="font-semibold text-slate-900 dark:text-zinc-100">{trashRetentionDays} days</strong>.
+              </span>
+              {messages.length > 0 && (
+                confirmEmptyTrash ? (
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={isMutating}
+                      onClick={() => setConfirmEmptyTrash(false)}
+                      className="px-2 py-0.5 rounded bg-white dark:bg-[#25252d] border border-slate-200 dark:border-[#34343e] text-slate-600 dark:text-zinc-300 hover:bg-slate-100 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isMutating}
+                      onClick={handleEmptyTrash}
+                      className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      Confirm
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isMutating}
+                    onClick={() => setConfirmEmptyTrash(true)}
+                    className="px-2 py-0.5 rounded text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 font-semibold shrink-0 cursor-pointer whitespace-nowrap"
+                  >
+                    Empty Trash
+                  </button>
+                )
+              )}
+            </div>
+          )}
+
           {/* Bulk Selection Banner */}
           {checkedIds.size > 0 && (
             <div className="px-3 py-1.5 bg-amber-500/10 border-b border-amber-500/20 flex items-center justify-between text-[11.5px]">
               <span className="font-semibold text-amber-700 dark:text-amber-300 tabular-nums">{checkedIds.size} selected</span>
               <div className="flex items-center gap-2">
-                <button type="button" onClick={() => handleUpdateFlags(Array.from(checkedIds), { unread: false }, 'Marked read.')} className="hover:underline cursor-pointer">
-                  Mark read
-                </button>
-                <button type="button" onClick={() => handleMoveMessages(Array.from(checkedIds), 'archive')} className="hover:underline cursor-pointer">
-                  Archive
-                </button>
-                <button type="button" onClick={() => handleDeleteMessages(Array.from(checkedIds))} className="text-rose-600 dark:text-rose-400 hover:underline cursor-pointer">
-                  Delete
-                </button>
+                {isTrashView ? (
+                  <>
+                    <button type="button" onClick={() => handleMoveMessages(Array.from(checkedIds), 'inbox')} className="text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer">
+                      Restore
+                    </button>
+                    <button type="button" onClick={() => handleDeleteMessages(Array.from(checkedIds), true)} className="text-rose-600 dark:text-rose-400 hover:underline cursor-pointer">
+                      Delete Forever
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button type="button" onClick={() => handleUpdateFlags(Array.from(checkedIds), { unread: false }, 'Marked read.')} className="hover:underline cursor-pointer">
+                      Mark read
+                    </button>
+                    <button type="button" onClick={() => handleMoveMessages(Array.from(checkedIds), 'archive')} className="hover:underline cursor-pointer">
+                      Archive
+                    </button>
+                    <button type="button" onClick={() => handleDeleteMessages(Array.from(checkedIds))} className="text-rose-600 dark:text-rose-400 hover:underline cursor-pointer">
+                      Delete
+                    </button>
+                  </>
+                )}
                 <button type="button" onClick={() => setCheckedIds(new Set())} className="text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 cursor-pointer">
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -2093,7 +2206,28 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
                     {selectedMessage.important ? 'Important ×' : 'Mark Important'}
                   </button>
 
-                  {selectedMessage.folder === 'spam' ? (
+                  {selectedMessage.folder === 'trash' ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={isMutating}
+                        onClick={() => handleMoveMessages([selectedMessage.id], 'inbox')}
+                        className="h-7 px-2.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Restore
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isMutating}
+                        onClick={() => handleDeleteMessages([selectedMessage.id], true)}
+                        className="h-7 px-2.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Delete Forever
+                      </button>
+                    </>
+                  ) : selectedMessage.folder === 'spam' ? (
                     <button
                       type="button"
                       onClick={() => handleMoveMessages([selectedMessage.id], 'inbox')}

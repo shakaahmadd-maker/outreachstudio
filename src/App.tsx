@@ -5293,6 +5293,7 @@ export default function App() {
                     defaultSmtpHost={inboxes[0]?.host || 'mail.myclass.website'}
                     inboxFolders={inboxFolders}
                     onCreateFolder={handleQuickCreateInboxFolder}
+                    existingEmails={inboxes.map((x) => String(x.email || '').trim().toLowerCase()).filter(Boolean)}
                   />
                 )}
 

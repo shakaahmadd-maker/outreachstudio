@@ -50,7 +50,7 @@ interface BulkProvisionResultItem {
   senderName: string;
   dailyLimit: number;
   stalwartStatus: 'created' | 'updated' | 'exists' | 'skipped' | 'error';
-  appStatus: 'created' | 'updated' | 'error';
+  appStatus: 'created' | 'updated' | 'skipped' | 'error';
   error?: string;
 }
 
@@ -74,6 +74,7 @@ interface BulkMailboxProvisionerProps {
   defaultSmtpHost?: string;
   inboxFolders?: Array<{ id: number; name: string; color: string; inboxCount: number }>;
   onCreateFolder?: (name: string) => Promise<number | null>;
+  existingEmails?: string[];
 }
 
 const REALISTIC_FIRST_NAMES = [
@@ -89,6 +90,15 @@ const REALISTIC_FIRST_NAMES = [
   'charles', 'maya', 'caleb', 'willow', 'isaiah', 'kinsley', 'ryan', 'naomi', 'nathan', 'aaliyah',
   'adrian', 'elena', 'christian', 'sarah', 'maverick', 'ariana', 'colton', 'allison', 'elias', 'gabriella',
   'aaron', 'alice', 'eli', 'madelyn', 'landon', 'cora', 'jonathan', 'ruby', 'nolan', 'eva'
+];
+
+const REALISTIC_LAST_NAMES = [
+  'morgan', 'reed', 'brooks', 'bennett', 'hayes', 'parker', 'foster', 'ellis', 'cole', 'sullivan',
+  'turner', 'collins', 'stewart', 'morris', 'rogers', 'cook', 'bell', 'murphy', 'bailey', 'rivera',
+  'cooper', 'richardson', 'cox', 'howard', 'ward', 'torres', 'peterson', 'gray', 'ramirez', 'watson',
+  'sanders', 'price', 'wood', 'barnes', 'ross', 'henderson', 'coleman', 'jenkins', 'perry', 'powell',
+  'long', 'patterson', 'hughes', 'flores', 'butler', 'simmons', 'bryant', 'griffin', 'russell', 'hayes',
+  'myers', 'ford', 'hamilton', 'graham', 'wallace', 'woods', 'west', 'jordan', 'owens', 'reynolds'
 ];
 
 function generateSecurePassword(length = 14): string {
@@ -152,7 +162,8 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
   onToast,
   defaultSmtpHost = 'mail.myclass.website',
   inboxFolders = [],
-  onCreateFolder
+  onCreateFolder,
+  existingEmails = []
 }) => {
   const [activeTab, setActiveTab] = useState<'csv' | 'generate' | 'env'>('csv');
   const [status, setStatus] = useState<StalwartStatusResponse | null>(null);
@@ -160,6 +171,7 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
 
   const [testingStalwart, setTestingStalwart] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string; domains?: string[] } | null>(null);
+  const [stalwartExistingEmails, setStalwartExistingEmails] = useState<string[]>([]);
   const [syncingEnv, setSyncingEnv] = useState(false);
 
   // CSV / Paste state
@@ -170,6 +182,7 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
   const [smtpHost, setSmtpHost] = useState(defaultSmtpHost);
   const [smtpPort, setSmtpPort] = useState(587);
   const [createInStalwart, setCreateInStalwart] = useState(true);
+  const [skipExisting, setSkipExisting] = useState(true);
   const [syncExistingPasswords, setSyncExistingPasswords] = useState(true);
   const [autoCreateDomains, setAutoCreateDomains] = useState(true);
   const [targetFolderId, setTargetFolderId] = useState<string>('');
@@ -181,10 +194,24 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
   // Auto-generator state
   const [genDomain, setGenDomain] = useState('myclass.website');
   const [genCount, setGenCount] = useState(25);
-  const [genStyle, setGenStyle] = useState<'names' | 'prefix'>('names');
+  const [genStyle, setGenStyle] = useState<'first_last' | 'names' | 'prefix'>('first_last');
   const [genPrefix, setGenPrefix] = useState('outreach');
   const [genPasswordMode, setGenPasswordMode] = useState<'shared' | 'unique'>('shared');
   const [genSharedPassword, setGenSharedPassword] = useState('');
+
+  // Merged set of all known existing email addresses (App DB + Stalwart)
+  const existingEmailSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const em of existingEmails) {
+      const clean = String(em || '').trim().toLowerCase();
+      if (clean) set.add(clean);
+    }
+    for (const em of stalwartExistingEmails) {
+      const clean = String(em || '').trim().toLowerCase();
+      if (clean) set.add(clean);
+    }
+    return set;
+  }, [existingEmails, stalwartExistingEmails]);
 
   // Provisioning execution state
   const [isProvisioning, setIsProvisioning] = useState(false);
@@ -281,6 +308,18 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
     [parsedRows, status?.hasDefaultBulkPassword]
   );
 
+  const existingInQueueCount = useMemo(
+    () => parsedRows.filter((r) => existingEmailSet.has(r.email.toLowerCase())).length,
+    [parsedRows, existingEmailSet]
+  );
+
+  const handleRemoveExistingDuplicates = () => {
+    const freshRows = parsedRows.filter((r) => !existingEmailSet.has(r.email.toLowerCase()));
+    const removed = parsedRows.length - freshRows.length;
+    setRawInput(freshRows.map((r) => `${r.email},${r.password},${r.senderName},${r.dailyLimit}`).join('\n'));
+    onToast(`Removed ${removed} already-existing mailbox(es) from the queue.`, 'info');
+  };
+
   const handleTestStalwart = async () => {
     setTestingStalwart(true);
     setTestResult(null);
@@ -288,6 +327,9 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
       const res = await fetch('/api/stalwart/test', { method: 'POST' });
       const data = await res.json();
       if (res.ok && data.success) {
+        if (Array.isArray(data.existingEmails)) {
+          setStalwartExistingEmails(data.existingEmails);
+        }
         setTestResult({ ok: true, message: data.message, domains: data.domains });
         onToast(data.message, 'success');
       } else {
@@ -383,27 +425,66 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
       setDefaultPassword(sharedPass);
     }
 
+    const usedInBatch = new Set<string>(existingEmailSet);
     const lines: string[] = [];
-    for (let i = 0; i < count; i++) {
-      let local = '';
-      let displayName = '';
-      if (genStyle === 'names') {
-        const baseName = REALISTIC_FIRST_NAMES[i % REALISTIC_FIRST_NAMES.length];
-        const round = Math.floor(i / REALISTIC_FIRST_NAMES.length);
-        local = round === 0 ? baseName : `${baseName}${round + 1}`;
-        displayName = baseName.charAt(0).toUpperCase() + baseName.slice(1);
-      } else {
-        const cleanPrefix = (genPrefix || 'sender').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '') || 'sender';
-        local = `${cleanPrefix}${i + 1}`;
-        displayName = `${cleanPrefix.charAt(0).toUpperCase() + cleanPrefix.slice(1)} ${i + 1}`;
-      }
+    const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+    const tryPush = (local: string, displayName: string): boolean => {
+      const email = `${local.toLowerCase()}@${cleanDomain}`;
+      if (usedInBatch.has(email)) return false;
+      usedInBatch.add(email);
       const pass = genPasswordMode === 'unique' ? generateSecurePassword(14) : sharedPass;
-      lines.push(`${local}@${cleanDomain},${pass},${displayName},${defaultDailyLimit}`);
+      lines.push(`${email},${pass},${displayName},${defaultDailyLimit}`);
+      return true;
+    };
+
+    if (genStyle === 'prefix') {
+      const cleanPrefix = (genPrefix || 'sender').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '') || 'sender';
+      let num = 1;
+      let guard = 0;
+      while (lines.length < count && guard < 10000) {
+        guard++;
+        tryPush(`${cleanPrefix}${num}`, `${cap(cleanPrefix)} ${num}`);
+        num++;
+      }
+    } else if (genStyle === 'first_last') {
+      // Deterministic-free shuffled order across 7,200+ unique First.Last pairs, skipping all existing addresses
+      const totalPairs = REALISTIC_FIRST_NAMES.length * REALISTIC_LAST_NAMES.length;
+      const startOffset = Math.floor(Math.random() * totalPairs);
+      for (let step = 0; step < totalPairs && lines.length < count; step++) {
+        const idx = (startOffset + step * 17) % totalPairs;
+        const fName = REALISTIC_FIRST_NAMES[idx % REALISTIC_FIRST_NAMES.length];
+        const lName = REALISTIC_LAST_NAMES[Math.floor(idx / REALISTIC_FIRST_NAMES.length) % REALISTIC_LAST_NAMES.length];
+        tryPush(`${fName}.${lName}`, `${cap(fName)} ${cap(lName)}`);
+      }
+      // Fallback if all 7,200+ pairs are somehow already taken
+      let suffix = 2;
+      while (lines.length < count && suffix < 500) {
+        const fName = REALISTIC_FIRST_NAMES[lines.length % REALISTIC_FIRST_NAMES.length];
+        const lName = REALISTIC_LAST_NAMES[suffix % REALISTIC_LAST_NAMES.length];
+        tryPush(`${fName}.${lName}${suffix}`, `${cap(fName)} ${cap(lName)}`);
+        suffix++;
+      }
+    } else {
+      // Realistic First Names: first try all unused plain first names, then unused first.last pairs (never colliding with existing)
+      for (let i = 0; i < REALISTIC_FIRST_NAMES.length && lines.length < count; i++) {
+        const baseName = REALISTIC_FIRST_NAMES[i];
+        tryPush(baseName, cap(baseName));
+      }
+      const totalPairs = REALISTIC_FIRST_NAMES.length * REALISTIC_LAST_NAMES.length;
+      for (let step = 0; step < totalPairs && lines.length < count; step++) {
+        const fName = REALISTIC_FIRST_NAMES[step % REALISTIC_FIRST_NAMES.length];
+        const lName = REALISTIC_LAST_NAMES[Math.floor(step / REALISTIC_FIRST_NAMES.length) % REALISTIC_LAST_NAMES.length];
+        tryPush(`${fName}.${lName}`, `${cap(fName)} ${cap(lName)}`);
+      }
     }
 
     setRawInput(lines.join('\n'));
     setActiveTab('csv');
-    onToast(`Generated ${count} mailbox(es) for ${cleanDomain}. Review and click "Create Mailboxes".`, 'success');
+    onToast(
+      `Generated ${lines.length} brand-new unique mailbox(es) for ${cleanDomain} (automatically skipped ${existingEmailSet.size} existing address(es)).`,
+      'success'
+    );
   };
 
   const handleRunBulkProvision = async () => {
@@ -431,7 +512,8 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
           defaultPassword: defaultPassword.trim() || undefined,
           defaultDailyLimit,
           createInStalwart,
-          syncExistingPasswords,
+          skipExisting,
+          syncExistingPasswords: !skipExisting && syncExistingPasswords,
           autoCreateDomains,
           smtpHost: smtpHost.trim() || defaultSmtpHost,
           smtpPort,
@@ -739,13 +821,24 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
               <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
                 <input
                   type="checkbox"
-                  checked={syncExistingPasswords}
-                  onChange={(e) => setSyncExistingPasswords(e.target.checked)}
-                  disabled={!createInStalwart}
-                  className="rounded border-slate-300 text-indigo-600 disabled:opacity-40"
+                  checked={skipExisting}
+                  onChange={(e) => setSkipExisting(e.target.checked)}
+                  className="rounded border-slate-300 text-indigo-600"
                 />
-                Sync password in Stalwart if mailbox already exists
+                Skip already-existing mailboxes (never overwrite duplicates)
               </label>
+              {!skipExisting && (
+                <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
+                  <input
+                    type="checkbox"
+                    checked={syncExistingPasswords}
+                    onChange={(e) => setSyncExistingPasswords(e.target.checked)}
+                    disabled={!createInStalwart}
+                    className="rounded border-slate-300 text-indigo-600 disabled:opacity-40"
+                  />
+                  Sync password in Stalwart if mailbox already exists
+                </label>
+              )}
               <label className="inline-flex items-center gap-2 cursor-pointer font-medium">
                 <input
                   type="checkbox"
@@ -758,9 +851,21 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
               </label>
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <span className="text-xs text-slate-500 tabular-nums">
                 Ready: <strong className="text-slate-900">{parsedRows.length}</strong> mailbox(es)
+                {existingInQueueCount > 0 && (
+                  <span className="text-amber-700 font-semibold">
+                    {' '}· {existingInQueueCount} already exist{' '}
+                    <button
+                      type="button"
+                      onClick={handleRemoveExistingDuplicates}
+                      className="underline hover:text-amber-900 cursor-pointer"
+                    >
+                      (Remove duplicates)
+                    </button>
+                  </span>
+                )}
                 {missingPasswordCount > 0 && (
                   <span className="text-amber-700 font-semibold"> · {missingPasswordCount} missing password</span>
                 )}
@@ -835,11 +940,12 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
               <span className="text-[11px] font-semibold text-slate-600">Naming Pattern</span>
               <select
                 value={genStyle}
-                onChange={(e) => setGenStyle(e.target.value as 'names' | 'prefix')}
+                onChange={(e) => setGenStyle(e.target.value as 'first_last' | 'names' | 'prefix')}
                 className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-900 font-medium"
               >
-                <option value="names">Realistic First Names (alex@, emma@...)</option>
-                <option value="prefix">Custom Prefix (prefix1@, prefix2@...)</option>
+                <option value="first_last">First + Last Name (alex.morgan@, emma.reed@...)</option>
+                <option value="names">Realistic First Names (auto-skips used names)</option>
+                <option value="prefix">Custom Prefix (auto-continues from next unused #)</option>
               </select>
             </label>
 
