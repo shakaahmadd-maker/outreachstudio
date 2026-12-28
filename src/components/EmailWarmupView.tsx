@@ -2,7 +2,6 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Flame,
   Play,
-  Pause,
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
@@ -24,9 +23,9 @@ import {
   Upload,
   KeyRound,
   Activity,
-  ShieldAlert,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  Settings2
 } from 'lucide-react';
 import {
   AreaChart,
@@ -37,129 +36,42 @@ import {
   Tooltip,
   ResponsiveContainer
 } from 'recharts';
-
-interface WarmupInboxConfig {
-  id: number;
-  email: string;
-  sender_name: string;
-  host: string;
-  port: number;
-  enabled: boolean;
-  status: string;
-  start_volume: number;
-  daily_limit: number;
-  daily_ramp_increment: number;
-  current_daily_target: number;
-  warmup_day: number;
-  sent_today: number;
-  received_today: number;
-  replied_today: number;
-  rescued_from_spam: number;
-  consecutive_failures: number;
-  reply_rate_pct: number;
-  open_rate_pct: number;
-  mark_important: boolean;
-  move_from_spam: boolean;
-  auto_archive_warmup: boolean;
-  min_delay_minutes: number;
-  max_delay_minutes: number;
-  send_window_start: string;
-  send_window_end: string;
-  timezone: string;
-  weekdays_only: boolean;
-  warmup_tag: string;
-  last_run_at: string | null;
-  has_credentials?: boolean;
-  inbox_landed?: number;
-  promotions_landed?: number;
-  spam_landed?: number;
-  readiness_status?: 'ready' | 'warming_up' | 'needs_recovery';
-  placement_score?: number | null;
-  total_checked?: number;
-  auto_shield_paused?: boolean;
-}
-
-interface WarmupRule {
-  id: number;
-  rule_key: string;
-  name: string;
-  description: string;
-  trigger_event: string;
-  condition_label: string;
-  action_type: string;
-  threshold_value: number;
-  enabled: boolean;
-  is_system: boolean;
-  times_triggered: number;
-  last_triggered_at: string | null;
-}
-
-interface WarmupTemplate {
-  id: number;
-  name: string;
-  category: string;
-  subject_template: string;
-  body_template: string;
-  reply_template: string;
-  is_active: boolean;
-}
-
-interface WarmupPeer {
-  id: number;
-  email: string;
-  provider: string;
-  label: string;
-  enabled: boolean;
-  smtp_host?: string;
-  smtp_port?: number;
-  security_mode?: string;
-  imap_host?: string;
-  imap_port?: number;
-  has_password?: boolean;
-  daily_reply_limit?: number;
-  replies_today?: number;
-  last_test_ok?: boolean | null;
-  last_test_message?: string | null;
-  last_tested_at?: string | null;
-}
-
-interface WarmupLog {
-  id: number;
-  from_email: string;
-  to_email: string;
-  action_type: string;
-  subject: string;
-  status: string;
-  folder_placement: string;
-  message_id: string | null;
-  detail: string;
-  created_at: string;
-}
-
-interface DailyPoint {
-  date: string;
-  label: string;
-  sent: number;
-  replied: number;
-  rescued: number;
-  failed: number;
-  projectedTarget: number;
-}
-
-interface DnsAuditResult {
-  domain: string;
-  checkedAt: string;
-  latencyMs: number;
-  score: number;
-  mx: { status: 'pass' | 'fail'; records: string[]; recommendation: string };
-  spf: { status: 'pass' | 'warn' | 'fail'; record: string | null; recommendation: string };
-  dmarc: { status: 'pass' | 'warn' | 'fail'; record: string | null; recommendation: string };
-  dkim: { status: 'pass' | 'warn'; selectorFound: string | null; record: string | null; selectorsChecked: string[]; recommendation: string };
-}
+import type {
+  WarmupInboxConfig,
+  WarmupPipelineSettings,
+  WarmupBatch,
+  WarmupInboxFolder,
+  WarmupSummary,
+  WarmupRule,
+  WarmupTemplate,
+  WarmupPeer,
+  WarmupLog,
+  DailyPoint,
+  DnsAuditResult
+} from './WarmupTypes';
+import {
+  PipelineSettingsPanel,
+  BatchPipelineTab,
+  ReadyForCampaignsTab
+} from './WarmupBatchPipeline';
 
 interface EmailWarmupViewProps {
   triggerToast: (message: string, type?: 'success' | 'error' | 'warning' | 'info') => void;
+  onUseFolderInCampaign?: (folderName: string, emails: string[], folderId?: number | null) => void;
+  onFoldersChanged?: () => void;
 }
+
+const DEFAULT_PIPELINE_SETTINGS: WarmupPipelineSettings = {
+  batch_size: 50,
+  min_warmup_days: 7,
+  min_gmail_inbox_pct: 90,
+  max_gmail_spam_pct: 0,
+  min_gmail_checks: 5,
+  min_batch_pass_pct: 90,
+  auto_advance_next_batch: true,
+  keep_warm_daily_target: 5,
+  folder_name_prefix: 'Warmed Batch'
+};
 
 const TRIGGER_LABELS: Record<string, string> = {
   on_spam_detected: 'Spam / Junk Detected',
@@ -204,36 +116,24 @@ function previewSpintax(text: string): string {
   });
 }
 
-export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }) => {
-  const [activeTab, setActiveTab] = useState<'overview' | 'seeds' | 'rules' | 'dns' | 'templates' | 'logs'>('overview');
+export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({
+  triggerToast,
+  onUseFolderInCampaign,
+  onFoldersChanged
+}) => {
+  const [activeTab, setActiveTab] = useState<'batches' | 'ready' | 'seeds' | 'rules_dns' | 'analytics_logs'>('batches');
+  const [rulesDnsSubTab, setRulesDnsSubTab] = useState<'rules' | 'dns'>('rules');
+  const [analyticsSubTab, setAnalyticsSubTab] = useState<'logs' | 'templates'>('logs');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
-  const [summary, setSummary] = useState<{
-    activeInboxes: number;
-    totalInboxes: number;
-    totalSentToday: number;
-    totalDailyTarget: number;
-    totalRepliedToday: number;
-    totalRescued: number;
-    enabledRules: number;
-    totalRules: number;
-    smtpHost: string;
-    smtpPort: number;
-    imapPort: number;
-    stealthMode?: boolean;
-    connectedSeeds?: number;
-    credentialedSeeds?: number;
-    gmailSeeds?: number;
-    outlookSeeds?: number;
-    yahooSeeds?: number;
-    pendingDispatches?: number;
-    overallInboxRatePct?: number | null;
-    gmailInboxRatePct?: number | null;
-    outlookInboxRatePct?: number | null;
-  }>({
+  const [summary, setSummary] = useState<WarmupSummary>({
     activeInboxes: 0,
     totalInboxes: 0,
+    readyInboxesCount: 0,
+    readyDailyCapacity: 0,
+    spamAlertCount: 0,
+    unbatchedCount: 0,
     totalSentToday: 0,
     totalDailyTarget: 0,
     totalRepliedToday: 0,
@@ -252,6 +152,7 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
     pendingDispatches: 0,
     overallInboxRatePct: null,
     gmailInboxRatePct: null,
+    gmailSpamRatePct: null,
     outlookInboxRatePct: null
   });
   const [scheduler, setScheduler] = useState<{
@@ -260,6 +161,15 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
     lastRunAt: string | null;
     nextRunAt: string | null;
   }>({ running: false, intervalMinutes: 30, lastRunAt: null, nextRunAt: null });
+
+  const [pipelineSettings, setPipelineSettings] = useState<WarmupPipelineSettings>(DEFAULT_PIPELINE_SETTINGS);
+  const [batches, setBatches] = useState<WarmupBatch[]>([]);
+  const [inboxFolders, setInboxFolders] = useState<WarmupInboxFolder[]>([]);
+  const [showPipelineSettings, setShowPipelineSettings] = useState(false);
+  const [savingPipelineSettings, setSavingPipelineSettings] = useState(false);
+  const [creatingBatches, setCreatingBatches] = useState(false);
+  const [busyBatchId, setBusyBatchId] = useState<number | null>(null);
+  const [busyBatchAction, setBusyBatchAction] = useState<string | null>(null);
 
   const [inboxes, setInboxes] = useState<WarmupInboxConfig[]>([]);
   const [rules, setRules] = useState<WarmupRule[]>([]);
@@ -270,10 +180,8 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
 
   // Interactive controls
   const [isRunningBatch, setIsRunningBatch] = useState(false);
-  const [isRescuingSpam, setIsRescuingSpam] = useState(false);
   const [isProcessingEngagements, setIsProcessingEngagements] = useState(false);
   const [runningInboxEmail, setRunningInboxEmail] = useState<string | null>(null);
-  const [batchCount, setBatchCount] = useState(1);
   const [schedulerIntervalInput, setSchedulerIntervalInput] = useState(30);
   const [chartMode, setChartMode] = useState<'actual' | 'ramp'>('actual');
 
@@ -333,6 +241,11 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
       setSummary(data.summary);
       setScheduler(data.scheduler);
       setSchedulerIntervalInput(data.scheduler?.intervalMinutes || 30);
+      if (data.pipelineSettings) {
+        setPipelineSettings({ ...DEFAULT_PIPELINE_SETTINGS, ...data.pipelineSettings });
+      }
+      setBatches(Array.isArray(data.batches) ? data.batches : []);
+      setInboxFolders(Array.isArray(data.inboxFolders) ? data.inboxFolders : []);
       setInboxes(data.inboxes || []);
       setRules(data.rules || []);
       setTemplates(data.templates || []);
@@ -398,19 +311,79 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
     }
   };
 
-  const handleBulkToggleInboxes = async (enabled: boolean) => {
+  const handleSavePipelineSettings = async (next: WarmupPipelineSettings) => {
+    setSavingPipelineSettings(true);
     try {
-      const res = await fetch('/api/warmup/inboxes/bulk-toggle', {
-        method: 'POST',
+      const res = await fetch('/api/warmup/pipeline-settings', {
+        method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled })
+        body: JSON.stringify(next)
       });
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || 'Bulk toggle failed');
-      triggerToast(`All connected inboxes ${enabled ? 'activated for warmup' : 'paused'}`, enabled ? 'success' : 'info');
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save pipeline settings');
+      setPipelineSettings({ ...DEFAULT_PIPELINE_SETTINGS, ...(data.pipelineSettings || data.settings || next) });
+      setShowPipelineSettings(false);
+      triggerToast('Saved warmup batch & graduation rules.', 'success');
       await loadOverview(true);
     } catch (err: any) {
-      triggerToast(err.message, 'error');
+      triggerToast(err.message || 'Could not save pipeline settings', 'error');
+    } finally {
+      setSavingPipelineSettings(false);
+    }
+  };
+
+  const handleAutoCreateBatches = async (opts: { batchSize: number; sourceFolderId: number | null; regroupAll: boolean }) => {
+    setCreatingBatches(true);
+    try {
+      const res = await fetch('/api/warmup/batches/auto-create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(opts)
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to create warmup batches');
+      triggerToast(data.message || `Created ${data.createdCount || 0} warmup batch(es).`, 'success');
+      await loadOverview(true);
+    } catch (err: any) {
+      triggerToast(err.message || 'Could not create batches', 'error');
+    } finally {
+      setCreatingBatches(false);
+    }
+  };
+
+  const handleBatchAction = async (
+    batchId: number,
+    action: 'start' | 'pause' | 'graduate' | 'verify_gmail' | 'delete',
+    opts?: { includeWarming?: boolean }
+  ) => {
+    setBusyBatchId(batchId);
+    setBusyBatchAction(action);
+    try {
+      const res = await fetch(`/api/warmup/batches/${batchId}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, ...(opts || {}) })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || `Batch action "${action}" failed`);
+      triggerToast(data.message || 'Batch updated.', 'success');
+      await loadOverview(true);
+      if (action === 'graduate') {
+        onFoldersChanged?.();
+      }
+    } catch (err: any) {
+      triggerToast(err.message || 'Batch action failed', 'error');
+    } finally {
+      setBusyBatchId(null);
+      setBusyBatchAction(null);
+    }
+  };
+
+  const handleUseFolderClick = (folderName: string, emails: string[], folderId?: number | null) => {
+    if (onUseFolderInCampaign) {
+      onUseFolderInCampaign(folderName, emails, folderId);
+    } else {
+      triggerToast(`Selected "${folderName}" (${emails.length} mailboxes). Open Campaigns to launch.`, 'info');
     }
   };
 
@@ -467,7 +440,7 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           inboxEmail: specificInboxEmail,
-          count: specificInboxEmail ? 1 : batchCount,
+          count: 1,
           includeSpamRescue: true,
           includeAutoReply: true
         })
@@ -477,34 +450,17 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
         triggerToast(data.error, 'error');
       } else {
         triggerToast(
-          data.message || 'Warmup batch completed.',
+          data.message || 'Warmup cycle completed.',
           data.failed > 0 && data.sent === 0 ? 'error' : data.failed > 0 ? 'warning' : 'success'
         );
       }
       await loadOverview(true);
+      onFoldersChanged?.();
     } catch (err: any) {
       triggerToast(err.message || 'Warmup execution failed', 'error');
     } finally {
       setIsRunningBatch(false);
       setRunningInboxEmail(null);
-    }
-  };
-
-  const handleScanSpamRescue = async () => {
-    setIsRescuingSpam(true);
-    try {
-      const res = await fetch('/api/warmup/spam-rescue', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({})
-      });
-      const data = await res.json();
-      triggerToast(data.message || 'Spam folder scan complete.', data.success ? 'success' : 'warning');
-      await loadOverview(true);
-    } catch (err: any) {
-      triggerToast(err.message || 'Spam scan failed', 'error');
-    } finally {
-      setIsRescuingSpam(false);
     }
   };
 
@@ -836,25 +792,54 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
     setTimeout(() => setCopiedKey(null), 1800);
   };
 
+  const activeWarmingBatch = useMemo(() => batches.find((b) => b.status === 'warming') || null, [batches]);
+  const graduatedBatches = useMemo(
+    () => batches.filter((b) => b.status === 'ready' || b.status === 'graduated'),
+    [batches]
+  );
+  const queuedBatches = useMemo(() => batches.filter((b) => b.status === 'queued'), [batches]);
+  const queuedMailboxesCount = useMemo(
+    () => queuedBatches.reduce((sum, b) => sum + b.totalCount, 0),
+    [queuedBatches]
+  );
+
+  // Count campaign-ready mailboxes (verified ready or inside a graduated Warmed Batch)
+  const campaignReadyCount = useMemo(() => {
+    const gradIds = new Set(graduatedBatches.map((b) => b.id));
+    return inboxes.filter(
+      (i) =>
+        i.readiness_status === 'ready' ||
+        (i.batch_id != null && gradIds.has(i.batch_id) && i.readiness_status !== 'needs_recovery')
+    ).length;
+  }, [inboxes, graduatedBatches]);
+
+  const campaignReadyCapacity = useMemo(() => {
+    const gradIds = new Set(graduatedBatches.map((b) => b.id));
+    return inboxes
+      .filter(
+        (i) =>
+          i.readiness_status === 'ready' ||
+          (i.batch_id != null && gradIds.has(i.batch_id) && i.readiness_status !== 'needs_recovery')
+      )
+      .reduce((sum, i) => sum + (Number(i.send_daily_limit) || 30), 0);
+  }, [inboxes, graduatedBatches]);
+
   return (
-    <div className="max-w-7xl mx-auto w-full flex flex-col gap-6 pb-12">
-      {/* Header & Action Bar */}
-      <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
+    <div className="max-w-7xl mx-auto w-full flex flex-col gap-5 pb-12">
+      {/* Header & Top Controls */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
         <div>
           <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
             <Flame className="w-5 h-5 text-orange-500 shrink-0" />
-            Stealth Cross-Provider Warmup Engine
-            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
-              Zero Warmup Headers
-            </span>
+            Email Warmup Pipeline
           </h2>
           <p className="text-xs text-slate-500 mt-1">
-            Plain-text Stalwart &rarr; Gmail/Outlook/Yahoo warmup on <span className="font-mono text-slate-700">{summary.smtpHost}:{summary.smtpPort}</span> · Invisible DB Message-ID tracking · 15–90m human-delayed IMAP rescue &amp; replies.
+            Warm mailboxes in batches of <span className="font-semibold text-slate-700 tabular-nums">{pipelineSettings.batch_size}</span> · Prove Gmail Primary placement ({pipelineSettings.max_gmail_spam_pct}% Spam) · Auto-organize into <span className="font-semibold text-slate-700">{pipelineSettings.folder_name_prefix} N</span> folders &amp; start the next batch.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <div className="flex items-center gap-1.5 border border-slate-200 rounded-xl px-2.5 py-1.5 bg-slate-50">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 border border-slate-200 rounded-lg px-2.5 py-1.5 bg-slate-50">
             <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
             <select
               value={schedulerIntervalInput}
@@ -868,8 +853,9 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
               <option value={120}>Every 2h</option>
             </select>
             <button
+              type="button"
               onClick={handleToggleScheduler}
-              className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 scheduler.running
                   ? 'bg-emerald-600 text-white hover:bg-emerald-700'
                   : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
@@ -880,117 +866,140 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
           </div>
 
           <button
+            type="button"
+            onClick={() => setShowPipelineSettings((v) => !v)}
+            className={`px-3 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+              showPipelineSettings
+                ? 'bg-slate-900 border-slate-900 text-white'
+                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <Settings2 className="w-3.5 h-3.5" />
+            Rules &amp; Settings
+          </button>
+
+          <button
+            type="button"
             onClick={() => handleProcessEngagements(true)}
             disabled={isProcessingEngagements}
-            className="bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold px-3.5 py-2 rounded-xl text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-            title="Check Gmail/Outlook/Yahoo seed IMAP folders now, rescue Spam to Primary INBOX, and send queued replies"
+            className="bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold px-3 py-2 rounded-lg text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            title="Check Gmail seed IMAP folders now, verify Primary vs Spam placement, and send queued replies"
           >
             <ShieldCheck className={`w-3.5 h-3.5 text-emerald-600 ${isProcessingEngagements ? 'animate-spin' : ''}`} />
             {isProcessingEngagements ? 'Checking Seeds...' : `Check Seeds (${summary.pendingDispatches || 0})`}
           </button>
 
           <button
+            type="button"
             onClick={() => handleRunWarmupBatch()}
             disabled={isRunningBatch}
-            className="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-xl text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            className="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-3.5 py-2 rounded-lg text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
-            <Play className={`w-3.5 h-3.5 ${isRunningBatch ? 'animate-pulse' : ''}`} />
-            {isRunningBatch ? 'Running Batch...' : 'Run Warmup Batch'}
+            <Play className="w-3.5 h-3.5" />
+            {isRunningBatch ? 'Running Cycle...' : 'Run Warmup Cycle'}
           </button>
         </div>
       </div>
 
-      {/* 4-Column Live Metrics Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="text-xs text-slate-500 font-medium">Active Warmup Inboxes</div>
-          <div className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
-            {summary.activeInboxes} <span className="text-sm font-normal text-slate-400">/ {summary.totalInboxes}</span>
-          </div>
-          <div className="mt-1 text-xs text-slate-500">
-            {scheduler.running ? `Auto-scheduler running · ${scheduler.intervalMinutes}m cycle` : 'Manual mode · Scheduler paused'}
-          </div>
-        </div>
+      {/* Collapsible Editable Pipeline Settings */}
+      {showPipelineSettings && (
+        <PipelineSettingsPanel
+          settings={pipelineSettings}
+          saving={savingPipelineSettings}
+          onSave={handleSavePipelineSettings}
+          onClose={() => setShowPipelineSettings(false)}
+        />
+      )}
 
-        <div
-          onClick={() => setActiveTab('seeds')}
-          className="bg-white border border-slate-200 hover:border-blue-300 transition-colors rounded-xl p-4 cursor-pointer"
+      {/* 4-Column Pipeline KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <button
+          type="button"
+          onClick={() => setActiveTab('ready')}
+          className="text-left bg-white border border-slate-200 hover:border-emerald-300 transition-colors rounded-xl p-4 cursor-pointer"
         >
           <div className="text-xs text-slate-500 font-medium flex items-center justify-between">
-            <span>External Seed Pool</span>
-            <span className="text-[11px] font-semibold text-blue-600">Manage &rarr;</span>
+            <span>Ready for Campaigns</span>
+            <span className="text-[11px] font-semibold text-emerald-700">Open &rarr;</span>
           </div>
           <div className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
-            {summary.credentialedSeeds || 0}{' '}
-            <span className="text-sm font-normal text-slate-400">ready / {summary.connectedSeeds || 0} total</span>
+            {campaignReadyCount}{' '}
+            <span className="text-sm font-normal text-slate-400">/ {summary.totalInboxes}</span>
           </div>
-          <div className="mt-1 text-xs text-slate-500">
-            {summary.gmailSeeds || 0} Gmail · {summary.outlookSeeds || 0} Outlook · {summary.yahooSeeds || 0} Yahoo
+          <div className="mt-1 text-xs text-slate-500 tabular-nums">
+            {graduatedBatches.length} warmed folder{graduatedBatches.length === 1 ? '' : 's'} · {campaignReadyCapacity.toLocaleString()}/day
+          </div>
+        </button>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <div className="text-xs text-slate-500 font-medium">Active Warming Batch</div>
+          <div className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
+            {activeWarmingBatch ? activeWarmingBatch.name : 'None'}
+            {activeWarmingBatch && (
+              <span className="text-sm font-normal text-slate-400 ml-1.5">
+                ({activeWarmingBatch.totalCount})
+              </span>
+            )}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 tabular-nums">
+            {activeWarmingBatch
+              ? `Day ${activeWarmingBatch.avgWarmupDay}/${pipelineSettings.min_warmup_days} · Sent today ${activeWarmingBatch.sentToday}`
+              : `${summary.activeInboxes} active · Sent today ${summary.totalSentToday}/${summary.totalDailyTarget}`}
           </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="text-xs text-slate-500 font-medium">Seed Inbox Placement (14d)</div>
+          <div className="text-xs text-slate-500 font-medium">Queued Next</div>
           <div className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
-            {summary.overallInboxRatePct !== null && summary.overallInboxRatePct !== undefined
+            {queuedBatches.length}{' '}
+            <span className="text-sm font-normal text-slate-400">
+              batch{queuedBatches.length === 1 ? '' : 'es'}
+            </span>
+          </div>
+          <div className="mt-1 text-xs text-slate-500 tabular-nums">
+            {queuedMailboxesCount} waiting · {pipelineSettings.auto_advance_next_batch ? 'Auto-start enabled' : 'Manual start'}
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('seeds')}
+          className="text-left bg-white border border-slate-200 hover:border-blue-300 transition-colors rounded-xl p-4 cursor-pointer"
+        >
+          <div className="text-xs text-slate-500 font-medium flex items-center justify-between">
+            <span>Gmail Inbox Proof (14d)</span>
+            <span className="text-[11px] font-semibold text-blue-600">{summary.gmailSeeds || 0} seeds &rarr;</span>
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
+            {summary.gmailInboxRatePct != null
+              ? `${summary.gmailInboxRatePct}%`
+              : summary.overallInboxRatePct != null
               ? `${summary.overallInboxRatePct}%`
               : '—'}
             <span className="text-sm font-normal text-slate-400 ml-1.5">
-              {summary.pendingDispatches ? `${summary.pendingDispatches} queued` : 'live IMAP'}
+              {summary.gmailSpamRatePct != null ? `${summary.gmailSpamRatePct}% spam` : 'Primary'}
             </span>
           </div>
-          <div className="mt-1 text-xs text-slate-500">
-            Gmail: {summary.gmailInboxRatePct !== null && summary.gmailInboxRatePct !== undefined ? `${summary.gmailInboxRatePct}%` : '—'} · Outlook:{' '}
-            {summary.outlookInboxRatePct !== null && summary.outlookInboxRatePct !== undefined ? `${summary.outlookInboxRatePct}%` : '—'}
+          <div className="mt-1 text-xs text-slate-500 tabular-nums">
+            {summary.totalRescued} rescued · {summary.totalRepliedToday} replies today
           </div>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="text-xs text-slate-500 font-medium">Today&apos;s Stealth Activity</div>
-          <div className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
-            {summary.totalSentToday} <span className="text-sm font-normal text-slate-400">/ {summary.totalDailyTarget}</span>
-          </div>
-          <div className="mt-1 text-xs text-slate-500">
-            {summary.totalRepliedToday} delayed replies · {summary.totalRescued} rescued
-          </div>
-        </div>
+        </button>
       </div>
 
-      {/* Seed Pool Setup Callout when 0 credentialed seeds exist */}
-      {(summary.credentialedSeeds || 0) === 0 && activeTab !== 'seeds' && (
-        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <KeyRound className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-            <div className="text-xs text-amber-900">
-              <div className="font-bold">Connect your Gmail / Outlook / Yahoo Seed Pool for real cross-provider reputation</div>
-              <p className="text-amber-800 mt-0.5">
-                Warming Stalwart mailboxes against each other alone does not train Google or Microsoft spam filters. Import your warmup Gmail/Outlook App Passwords in the dedicated <strong>Seed Pool</strong> tab (kept completely separate from your real campaign mailboxes).
-              </p>
-            </div>
-          </div>
-          <button
-            onClick={() => setActiveTab('seeds')}
-            className="bg-amber-600 hover:bg-amber-700 text-white font-semibold px-4 py-2 rounded-xl text-xs whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Open Seed Pool &rarr;
-          </button>
-        </div>
-      )}
-
-      {/* Navigation Tabs */}
+      {/* 5-Tab Navigation Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
         <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto">
           {[
-            { id: 'overview', label: 'Overview & Inboxes' },
-            { id: 'seeds', label: `Seed Pool (${peers.length})` },
-            { id: 'rules', label: `Warmup Rules (${summary.enabledRules})` },
-            { id: 'dns', label: 'Deliverability & DNS' },
-            { id: 'templates', label: `Templates (${templates.length})` },
-            { id: 'logs', label: `Activity Logs (${logs.length})` }
+            { id: 'batches' as const, label: `Batch Pipeline (${batches.length})` },
+            { id: 'ready' as const, label: `Ready for Campaigns (${campaignReadyCount})` },
+            { id: 'seeds' as const, label: `Gmail Seed Pool (${peers.length})` },
+            { id: 'rules_dns' as const, label: `Rules & DNS (${summary.enabledRules})` },
+            { id: 'analytics_logs' as const, label: `Analytics & Logs (${logs.length})` }
           ].map((t) => (
             <button
               key={t.id}
-              onClick={() => setActiveTab(t.id as any)}
+              type="button"
+              onClick={() => setActiveTab(t.id)}
               className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === t.id
                   ? 'bg-white text-slate-900 shadow-xs'
@@ -1003,6 +1012,7 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
         </div>
 
         <button
+          type="button"
           onClick={() => loadOverview(false)}
           disabled={refreshing}
           className="text-xs font-medium text-slate-600 hover:text-slate-900 flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white cursor-pointer whitespace-nowrap shrink-0"
@@ -1012,235 +1022,121 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
         </button>
       </div>
 
-      {/* TAB 1: OVERVIEW & INBOXES */}
-      {activeTab === 'overview' && (
-        <div className="flex flex-col gap-6">
-          {/* Connected Mailboxes Warmup Table */}
-          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-200 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
-              <div>
-                <h3 className="text-sm font-bold text-slate-900">Connected Mailboxes</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Configure per-inbox ramp speed, daily cap, reply target, sending hours, and spam protection.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <label className="flex items-center gap-1.5 text-xs text-slate-600 border border-slate-200 rounded-lg px-2.5 py-1.5 bg-slate-50">
-                  <span>Sends/inbox:</span>
-                  <select
-                    value={batchCount}
-                    onChange={(e) => setBatchCount(Number(e.target.value))}
-                    className="font-semibold text-slate-800 bg-transparent focus:outline-none cursor-pointer"
-                  >
-                    <option value={1}>1</option>
-                    <option value={2}>2</option>
-                    <option value={3}>3</option>
-                    <option value={5}>5</option>
-                  </select>
-                </label>
-                <button
-                  onClick={() => handleBulkToggleInboxes(true)}
-                  className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  Enable All
-                </button>
-                <button
-                  onClick={() => handleBulkToggleInboxes(false)}
-                  className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  Pause All
-                </button>
-              </div>
-            </div>
+      {/* Loading Skeleton */}
+      {loading && (
+        <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-xs text-slate-500">
+          Loading warmup batches and Gmail placement status...
+        </div>
+      )}
 
-            {loading ? (
-              <div className="p-8 text-center text-xs text-slate-500">Loading connected mailboxes...</div>
-            ) : inboxes.length === 0 ? (
-              <div className="p-10 text-center flex flex-col items-center gap-2">
-                <Mail className="w-7 h-7 text-slate-300" />
-                <div className="text-sm font-semibold text-slate-800">No sending mailboxes configured</div>
-                <p className="text-xs text-slate-500 max-w-md">
-                  Add at least two SMTP/IMAP mailboxes in Email Accounts (or add an external seed peer in the Templates &amp; Peers tab) to start automated warmup exchanges.
-                </p>
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500">
-                      <th className="py-3 px-4">Mailbox</th>
-                      <th className="py-3 px-4">Warmup Status</th>
-                      <th className="py-3 px-4">Readiness &amp; Placement</th>
-                      <th className="py-3 px-4">Daily Ramp Progress</th>
-                      <th className="py-3 px-4">Engagement</th>
-                      <th className="py-3 px-4 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 text-xs">
-                    {inboxes.map((ib) => {
-                      const pct = Math.min(100, Math.round(((ib.sent_today || 0) / Math.max(1, ib.current_daily_target || 5)) * 100));
-                      const readiness = ib.readiness_status || 'warming_up';
-                      return (
-                        <tr key={ib.email} className="hover:bg-slate-50/70 transition-colors">
-                          <td className="py-3.5 px-4">
-                            <div className="font-mono font-semibold text-slate-900">{ib.email}</div>
-                            <div className="text-slate-500 mt-0.5">
-                              {ib.sender_name} · Day {ib.warmup_day} · Stealth Mode
-                            </div>
-                          </td>
-                          <td className="py-3.5 px-4">
-                            <div className="flex items-center gap-2.5">
-                              <button
-                                onClick={() => handleToggleInbox(ib)}
-                                role="switch"
-                                aria-checked={ib.enabled}
-                                aria-label={`Toggle warmup for ${ib.email}`}
-                                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors ${
-                                  ib.enabled ? 'bg-emerald-600' : 'bg-slate-300'
-                                }`}
-                              >
-                                <span
-                                  className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform mt-0.5 ${
-                                    ib.enabled ? 'translate-x-4.5' : 'translate-x-0.5'
-                                  }`}
-                                />
-                              </button>
-                              <div>
-                                <div className={`font-semibold ${ib.enabled ? 'text-emerald-700' : 'text-slate-500'}`}>
-                                  {ib.enabled ? (ib.sent_today > 0 ? 'Active' : 'Ramping') : 'Paused'}
-                                </div>
-                                {ib.consecutive_failures > 0 && (
-                                  <div className="text-rose-600 font-medium">
-                                    {ib.consecutive_failures} failure{ib.consecutive_failures > 1 ? 's' : ''}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                          </td>
-                          <td className="py-3.5 px-4">
-                            <div className="flex items-center gap-1.5">
-                              <span
-                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${
-                                  readiness === 'ready'
-                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                    : readiness === 'needs_recovery'
-                                      ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                      : 'bg-amber-50 text-amber-700 border-amber-200'
-                                }`}
-                              >
-                                {readiness === 'ready' ? 'Ready' : readiness === 'needs_recovery' ? 'Needs Recovery' : 'Warming Up'}
-                              </span>
-                              {ib.auto_shield_paused && (
-                                <button
-                                  onClick={() => handleClearAutoShield(ib)}
-                                  className="text-[11px] text-blue-600 hover:underline font-medium cursor-pointer"
-                                  title="Clear Auto-Shield pause after fixing DNS/copy"
-                                >
-                                  Clear Shield
-                                </button>
-                              )}
-                            </div>
-                            <div className="text-slate-400 mt-1 tabular-nums">
-                              {ib.placement_score !== null && ib.placement_score !== undefined
-                                ? `${ib.placement_score}% inbox (${ib.inbox_landed || 0} Pri · ${ib.spam_landed || 0} Spam)`
-                                : 'Awaiting seed IMAP checks'}
-                            </div>
-                          </td>
-                          <td className="py-3.5 px-4 min-w-[180px]">
-                            <div className="flex items-center justify-between text-slate-700 tabular-nums">
-                              <span className="font-semibold">{ib.sent_today} / {ib.current_daily_target} today</span>
-                              <span className="text-slate-400">+{ib.daily_ramp_increment}/d · cap {ib.daily_limit}</span>
-                            </div>
-                            <div className="mt-1.5 h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
-                              <div
-                                className={`h-full rounded-full ${ib.enabled ? 'bg-blue-600' : 'bg-slate-400'}`}
-                                style={{ width: `${pct}%` }}
-                              />
-                            </div>
-                          </td>
-                          <td className="py-3.5 px-4 text-slate-600">
-                            <div>Reply target: <span className="font-semibold text-slate-800">{ib.reply_rate_pct}%</span></div>
-                            <div className="text-slate-400 mt-0.5 tabular-nums">
-                              {ib.replied_today} replies · {ib.rescued_from_spam} rescued
-                            </div>
-                          </td>
-                          <td className="py-3.5 px-4 text-right">
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                onClick={() => setEditingInbox({ ...ib })}
-                                className="px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap"
-                              >
-                                Configure
-                              </button>
-                              <button
-                                onClick={() => handleRunWarmupBatch(ib.email)}
-                                disabled={runningInboxEmail === ib.email || isRunningBatch}
-                                className="px-2.5 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg cursor-pointer whitespace-nowrap disabled:opacity-50"
-                              >
-                                {runningInboxEmail === ib.email ? 'Sending...' : 'Send 1'}
-                              </button>
-                              <button
-                                onClick={() => {
-                                  const dom = ib.email.split('@')[1];
-                                  setActiveTab('dns');
-                                  if (dom) handleRunDnsAudit(dom);
-                                }}
-                                className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-lg hover:bg-slate-100 cursor-pointer whitespace-nowrap"
-                              >
-                                DNS
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+      {/* TAB 1: 50-MAILBOX BATCH PIPELINE */}
+      {!loading && activeTab === 'batches' && (
+        <BatchPipelineTab
+          batches={batches}
+          inboxes={inboxes}
+          inboxFolders={inboxFolders}
+          pipelineSettings={pipelineSettings}
+          gmailSeedCount={summary.gmailSeeds || 0}
+          runningInboxEmail={runningInboxEmail}
+          busyBatchId={busyBatchId}
+          busyBatchAction={busyBatchAction}
+          creatingBatches={creatingBatches}
+          onAutoCreateBatches={handleAutoCreateBatches}
+          onBatchAction={handleBatchAction}
+          onUseFolderInCampaign={handleUseFolderClick}
+          onEditInbox={(ib) => setEditingInbox(ib)}
+          onToggleInbox={handleToggleInbox}
+          onRunSingleInbox={(email) => handleRunWarmupBatch(email)}
+          onClearAutoShield={handleClearAutoShield}
+          onOpenSeedsTab={() => setActiveTab('seeds')}
+          onOpenSettings={() => setShowPipelineSettings(true)}
+        />
+      )}
 
-          {/* 14-Day Warmup Activity & Ramp-Up Chart */}
-          <div className="bg-white border border-slate-200 rounded-2xl p-6">
-            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-5">
+      {/* TAB 2: READY FOR CAMPAIGNS */}
+      {!loading && activeTab === 'ready' && (
+        <ReadyForCampaignsTab
+          batches={batches}
+          inboxes={inboxes}
+          inboxFolders={inboxFolders}
+          pipelineSettings={pipelineSettings}
+          onUseFolderInCampaign={handleUseFolderClick}
+          onGoToPipeline={() => setActiveTab('batches')}
+        />
+      )}
+
+      {/* SUB-SWITCHER FOR RULES & DNS */}
+      {!loading && activeTab === 'rules_dns' && (
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setRulesDnsSubTab('rules')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer ${
+              rulesDnsSubTab === 'rules'
+                ? 'bg-slate-900 text-white border-slate-900'
+                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            Automation Rules ({summary.enabledRules} active)
+          </button>
+          <button
+            type="button"
+            onClick={() => setRulesDnsSubTab('dns')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer ${
+              rulesDnsSubTab === 'dns'
+                ? 'bg-slate-900 text-white border-slate-900'
+                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            Domain DNS Audit (SPF · DKIM · DMARC)
+          </button>
+        </div>
+      )}
+
+      {/* SUB-SWITCHER + 14-DAY CHART FOR ANALYTICS & LOGS */}
+      {!loading && activeTab === 'analytics_logs' && (
+        <div className="flex flex-col gap-5">
+          <div className="bg-white border border-slate-200 rounded-xl p-5">
+            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-4">
               <div>
-                <h3 className="text-sm font-bold text-slate-900">14-Day Warmup Activity &amp; Volume Ramp</h3>
+                <h3 className="text-sm font-semibold text-slate-900">14-Day Warmup Activity &amp; Volume Ramp</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   {chartMode === 'actual'
-                    ? 'Actual recorded warmup sends, auto-replies, and spam rescues from your activity ledger.'
-                    : 'Projected daily volume schedule calculated from your active inbox ramp increments and daily caps.'}
+                    ? 'Live warmup sends, delayed replies, and spam rescues recorded over the last 14 days.'
+                    : 'Projected daily volume ramp across enabled mailboxes.'}
                 </p>
               </div>
-              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+              <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg">
                 <button
+                  type="button"
                   onClick={() => setChartMode('actual')}
-                  className={`px-3 py-1 text-xs font-semibold rounded-md cursor-pointer ${
+                  className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer ${
                     chartMode === 'actual' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                   }`}
                 >
-                  Actual Activity
+                  Live Activity
                 </button>
                 <button
+                  type="button"
                   onClick={() => setChartMode('ramp')}
-                  className={`px-3 py-1 text-xs font-semibold rounded-md cursor-pointer ${
+                  className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer ${
                     chartMode === 'ramp' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                   }`}
                 >
-                  Projected Ramp Curve
+                  Ramp Forecast
                 </button>
               </div>
             </div>
-
-            <div className="h-64 w-full">
+            <div className="h-56 w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={dailySeries} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                   <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#64748b' }} />
-                  <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#64748b' }} />
+                  <YAxis tick={{ fontSize: 11, fill: '#64748b' }} allowDecimals={false} />
                   <Tooltip
                     contentStyle={{
                       backgroundColor: '#ffffff',
-                      borderColor: '#e2e8f0',
+                      border: '1px solid #e2e8f0',
                       borderRadius: '10px',
                       fontSize: '12px'
                     }}
@@ -1257,6 +1153,31 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
                 </AreaChart>
               </ResponsiveContainer>
             </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setAnalyticsSubTab('logs')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer ${
+                analyticsSubTab === 'logs'
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              Activity Logs ({logs.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setAnalyticsSubTab('templates')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer ${
+                analyticsSubTab === 'templates'
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              Warmup Templates ({templates.length})
+            </button>
           </div>
         </div>
       )}
@@ -1489,8 +1410,8 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
         </div>
       )}
 
-      {/* TAB 2: WARMUP RULES ENGINE */}
-      {activeTab === 'rules' && (
+      {/* TAB 4A: WARMUP RULES ENGINE */}
+      {!loading && activeTab === 'rules_dns' && rulesDnsSubTab === 'rules' && (
         <div className="flex flex-col gap-5">
           <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
             <div>
@@ -1690,8 +1611,8 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
         </div>
       )}
 
-      {/* TAB 3: DELIVERABILITY & LIVE DNS AUDIT */}
-      {activeTab === 'dns' && (
+      {/* TAB 4B: DELIVERABILITY & LIVE DNS AUDIT */}
+      {!loading && activeTab === 'rules_dns' && rulesDnsSubTab === 'dns' && (
         <div className="flex flex-col gap-5">
           <div className="bg-white border border-slate-200 rounded-2xl p-6">
             <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
@@ -1833,8 +1754,8 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
         </div>
       )}
 
-      {/* TAB 4: TEMPLATES & SEED PEERS */}
-      {activeTab === 'templates' && (
+      {/* TAB 5B: TEMPLATES & SEED PEERS */}
+      {!loading && activeTab === 'analytics_logs' && analyticsSubTab === 'templates' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
           {/* Left 2 cols: Spintax Conversation Templates */}
           <div className="lg:col-span-2 flex flex-col gap-4">
@@ -2062,8 +1983,8 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({ triggerToast }
         </div>
       )}
 
-      {/* TAB 5: ACTIVITY LOGS */}
-      {activeTab === 'logs' && (
+      {/* TAB 5A: ACTIVITY LOGS */}
+      {!loading && activeTab === 'analytics_logs' && analyticsSubTab === 'logs' && (
         <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
           <div className="p-5 border-b border-slate-200 flex flex-col md:flex-row justify-between items-start md:items-center gap-3">
             <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">

@@ -6135,7 +6135,27 @@ export default function App() {
           {/* ROUTE: /email-warmup */}
           {/* ======================================================== */}
           {currentPath === '/email-warmup' && (
-            <EmailWarmupView triggerToast={triggerToast} />
+            <EmailWarmupView
+              triggerToast={triggerToast}
+              onFoldersChanged={() => {
+                loadAccountsFromBackend();
+              }}
+              onUseFolderInCampaign={(folderName, emails, folderId) => {
+                loadAccountsFromBackend();
+                setCampaignSettings((prev) => ({ ...prev, senderEmails: [...emails] }));
+                if (folderId != null) {
+                  setCampaignSettingsFolderFilter(folderId);
+                } else {
+                  setCampaignSettingsFolderFilter('all');
+                }
+                setSaveState('Unsaved changes — click Save Settings');
+                navigateTo('/campaigns');
+                triggerToast(
+                  `Loaded "${folderName}" (${emails.length} warmed mailbox${emails.length === 1 ? '' : 'es'}) into Campaign Settings.`,
+                  'success'
+                );
+              }}
+            />
           )}
 
           {/* ======================================================== */}

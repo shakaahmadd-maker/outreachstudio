@@ -107,6 +107,20 @@ const memoryWarmupTemplates: any[] = [];
 const memoryWarmupPeers: any[] = [];
 const memoryWarmupDispatches: any[] = [];
 const memoryPlacementTests: any[] = [];
+const memoryWarmupBatches: any[] = [];
+const memoryPipelineSettings = {
+  id: 1,
+  batch_size: 50,
+  min_warmup_days: 7,
+  min_gmail_inbox_pct: 90,
+  max_gmail_spam_pct: 0,
+  min_gmail_checks: 5,
+  min_batch_pass_pct: 90,
+  auto_advance_next_batch: true,
+  keep_warm_daily_target: 5,
+  folder_name_prefix: 'Warmed Batch',
+  updated_at: new Date().toISOString()
+};
 const recentDomainSendTimestamps = new Map<string, number[]>();
 const memoryAliases: any[] = [];
 const memoryUniboxFolders: Array<{ id: number; slug: string; name: string; color: string; created_at: string }> = [];
@@ -2040,6 +2054,43 @@ async function initDatabase() {
         ALTER TABLE warmup_configs ADD COLUMN IF NOT EXISTS spam_landed INT DEFAULT 0;
         ALTER TABLE warmup_configs ADD COLUMN IF NOT EXISTS readiness_status VARCHAR(30) DEFAULT 'warming_up';
         ALTER TABLE warmup_configs ADD COLUMN IF NOT EXISTS auto_shield_paused BOOLEAN DEFAULT FALSE;
+        ALTER TABLE warmup_configs ADD COLUMN IF NOT EXISTS batch_id INT;
+        ALTER TABLE warmup_configs ADD COLUMN IF NOT EXISTS graduated_at TIMESTAMPTZ;
+        ALTER TABLE warmup_configs ADD COLUMN IF NOT EXISTS gmail_inbox_landed INT DEFAULT 0;
+        ALTER TABLE warmup_configs ADD COLUMN IF NOT EXISTS gmail_promotions_landed INT DEFAULT 0;
+        ALTER TABLE warmup_configs ADD COLUMN IF NOT EXISTS gmail_spam_landed INT DEFAULT 0;
+        ALTER TABLE warmup_configs ADD COLUMN IF NOT EXISTS last_gmail_check_at TIMESTAMPTZ;
+
+        CREATE TABLE IF NOT EXISTS warmup_batches (
+          id SERIAL PRIMARY KEY,
+          batch_number INT NOT NULL,
+          name VARCHAR(120) NOT NULL,
+          status VARCHAR(30) DEFAULT 'queued',
+          source_folder_id INT,
+          target_folder_id INT,
+          target_folder_name VARCHAR(120),
+          keep_warm_daily_target INT DEFAULT 5,
+          started_at TIMESTAMPTZ,
+          graduated_at TIMESTAMPTZ,
+          created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS warmup_pipeline_settings (
+          id INT PRIMARY KEY DEFAULT 1,
+          batch_size INT DEFAULT 50,
+          min_warmup_days INT DEFAULT 7,
+          min_gmail_inbox_pct INT DEFAULT 90,
+          max_gmail_spam_pct INT DEFAULT 0,
+          min_gmail_checks INT DEFAULT 5,
+          min_batch_pass_pct INT DEFAULT 90,
+          auto_advance_next_batch BOOLEAN DEFAULT TRUE,
+          keep_warm_daily_target INT DEFAULT 5,
+          folder_name_prefix VARCHAR(60) DEFAULT 'Warmed Batch',
+          updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        );
+
+        INSERT INTO warmup_pipeline_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+        CREATE INDEX IF NOT EXISTS idx_warmup_configs_batch_id ON warmup_configs (batch_id);
 
         ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS flagged BOOLEAN DEFAULT FALSE;
         ALTER TABLE unibox_messages ADD COLUMN IF NOT EXISTS pinned BOOLEAN DEFAULT FALSE;
@@ -4571,7 +4622,7 @@ async function seedWarmupDefaults(client: any) {
 async function ensureWarmupConfigsForInboxes(): Promise<any[]> {
   const today = new Date().toISOString().slice(0, 10);
   if (dbConnected) {
-    const { rows: inboxes } = await pool.query('SELECT id, sender_name, email, host, port, imap_host, imap_port, daily_limit, sent_today, warmup_active FROM sending_inboxes ORDER BY id ASC');
+    const { rows: inboxes } = await pool.query('SELECT id, sender_name, email, host, port, imap_host, imap_port, daily_limit, sent_today, warmup_active, folder_id FROM sending_inboxes ORDER BY id ASC');
     for (const ib of inboxes) {
       await pool.query(
         `INSERT INTO warmup_configs (email, enabled, last_reset_date) VALUES ($1, $2, $3) ON CONFLICT (email) DO NOTHING`,
@@ -4579,11 +4630,15 @@ async function ensureWarmupConfigsForInboxes(): Promise<any[]> {
       );
     }
     const { rows: configs } = await pool.query('SELECT * FROM warmup_configs ORDER BY id ASC');
-    // Daily rollover & gradual ramp-up calculation
+    // Daily rollover & gradual ramp-up calculation (only increment warmup_day for enabled mailboxes)
     for (const cfg of configs) {
       if (cfg.last_reset_date && cfg.last_reset_date !== today) {
-        const nextDay = (cfg.warmup_day || 1) + 1;
-        const nextTarget = Math.min(cfg.daily_limit || 40, (cfg.current_daily_target || cfg.start_volume || 5) + (cfg.daily_ramp_increment || 3));
+        const nextDay = cfg.enabled ? (cfg.warmup_day || 1) + 1 : (cfg.warmup_day || 1);
+        const nextTarget = cfg.graduated_at
+          ? Math.max(1, Number(cfg.current_daily_target) || 5)
+          : cfg.enabled
+            ? Math.min(cfg.daily_limit || 40, (cfg.current_daily_target || cfg.start_volume || 5) + (cfg.daily_ramp_increment || 3))
+            : (cfg.current_daily_target || cfg.start_volume || 5);
         await pool.query(
           `UPDATE warmup_configs SET sent_today = 0, received_today = 0, replied_today = 0, warmup_day = $1, current_daily_target = $2, last_reset_date = $3, updated_at = CURRENT_TIMESTAMP WHERE email = $4`,
           [nextDay, nextTarget, today, cfg.email]
@@ -4603,6 +4658,8 @@ async function ensureWarmupConfigsForInboxes(): Promise<any[]> {
         sender_name: ib?.sender_name || cfg.email.split('@')[0],
         host: ib?.host || STALWART_HOST,
         port: ib?.port || STALWART_SMTP_PORT,
+        folder_id: ib?.folder_id != null ? Number(ib.folder_id) : null,
+        send_daily_limit: Number(ib?.daily_limit) || 30,
         has_credentials: Boolean(getMailPassword(cfg.email)) || Boolean(ib)
       };
     });
@@ -4621,6 +4678,8 @@ async function ensureWarmupConfigsForInboxes(): Promise<any[]> {
       sender_name: ib?.sender_name || cfg.email.split('@')[0],
       host: ib?.host || STALWART_HOST,
       port: ib?.port || STALWART_SMTP_PORT,
+      folder_id: ib?.folder_id != null ? Number(ib.folder_id) : null,
+      send_daily_limit: Number(ib?.daily_limit) || 30,
       has_credentials: Boolean(ib?.pass_encrypted || getMailPassword(cfg.email))
     };
   });
@@ -4736,26 +4795,357 @@ function sanitizeSeedPeer(p: any) {
   };
 }
 
-function computeWarmupReadiness(cfg: any): {
+interface WarmupPipelineSettings {
+  batch_size: number;
+  min_warmup_days: number;
+  min_gmail_inbox_pct: number;
+  max_gmail_spam_pct: number;
+  min_gmail_checks: number;
+  min_batch_pass_pct: number;
+  auto_advance_next_batch: boolean;
+  keep_warm_daily_target: number;
+  folder_name_prefix: string;
+}
+
+async function getWarmupPipelineSettings(): Promise<WarmupPipelineSettings> {
+  if (dbConnected) {
+    try {
+      await pool.query('INSERT INTO warmup_pipeline_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING');
+      const { rows } = await pool.query('SELECT * FROM warmup_pipeline_settings WHERE id = 1');
+      if (rows[0]) {
+        return {
+          batch_size: Math.max(5, Math.min(200, Number(rows[0].batch_size) || 50)),
+          min_warmup_days: Math.max(1, Math.min(60, Number(rows[0].min_warmup_days) || 7)),
+          min_gmail_inbox_pct: Math.max(50, Math.min(100, Number(rows[0].min_gmail_inbox_pct) || 90)),
+          max_gmail_spam_pct: Math.max(0, Math.min(50, Number(rows[0].max_gmail_spam_pct ?? 0))),
+          min_gmail_checks: Math.max(1, Math.min(100, Number(rows[0].min_gmail_checks) || 5)),
+          min_batch_pass_pct: Math.max(50, Math.min(100, Number(rows[0].min_batch_pass_pct) || 90)),
+          auto_advance_next_batch: rows[0].auto_advance_next_batch !== false,
+          keep_warm_daily_target: Math.max(0, Math.min(30, Number(rows[0].keep_warm_daily_target ?? 5))),
+          folder_name_prefix: String(rows[0].folder_name_prefix || 'Warmed Batch').trim().slice(0, 60) || 'Warmed Batch'
+        };
+      }
+    } catch {
+      // fall through to defaults
+    }
+  }
+  return {
+    batch_size: memoryPipelineSettings.batch_size,
+    min_warmup_days: memoryPipelineSettings.min_warmup_days,
+    min_gmail_inbox_pct: memoryPipelineSettings.min_gmail_inbox_pct,
+    max_gmail_spam_pct: memoryPipelineSettings.max_gmail_spam_pct,
+    min_gmail_checks: memoryPipelineSettings.min_gmail_checks,
+    min_batch_pass_pct: memoryPipelineSettings.min_batch_pass_pct,
+    auto_advance_next_batch: memoryPipelineSettings.auto_advance_next_batch,
+    keep_warm_daily_target: memoryPipelineSettings.keep_warm_daily_target,
+    folder_name_prefix: memoryPipelineSettings.folder_name_prefix
+  };
+}
+
+function computeWarmupReadiness(cfg: any, settings?: WarmupPipelineSettings): {
   readiness_status: 'ready' | 'warming_up' | 'needs_recovery';
   placement_score: number | null;
   total_checked: number;
+  gmail_checked: number;
+  gmail_inbox_pct: number | null;
+  gmail_primary_pct: number | null;
+  gmail_spam_pct: number | null;
+  ready_checklist: {
+    daysOk: boolean;
+    checksOk: boolean;
+    gmailInboxOk: boolean;
+    zeroSpamOk: boolean;
+  };
 } {
+  const minDays = settings?.min_warmup_days ?? 7;
+  const minInboxPct = settings?.min_gmail_inbox_pct ?? 90;
+  const maxSpamPct = settings?.max_gmail_spam_pct ?? 0;
+  const minChecks = settings?.min_gmail_checks ?? 5;
+
   const inbox = Number(cfg?.inbox_landed) || 0;
   const promo = Number(cfg?.promotions_landed) || 0;
   const spam = Number(cfg?.spam_landed) || 0;
   const total = inbox + promo + spam;
   const score = total > 0 ? Math.round(((inbox + promo * 0.6) / total) * 100) : null;
-  const spamPct = total > 0 ? (spam / total) * 100 : 0;
+  const spamPct = total > 0 ? Math.round((spam / total) * 100) : 0;
 
-  if (cfg?.auto_shield_paused || (total >= 5 && spamPct > 15)) {
-    return { readiness_status: 'needs_recovery', placement_score: score, total_checked: total };
-  }
+  const gInbox = Number(cfg?.gmail_inbox_landed) || 0;
+  const gPromo = Number(cfg?.gmail_promotions_landed) || 0;
+  const gSpam = Number(cfg?.gmail_spam_landed) || 0;
+  const gTotal = gInbox + gPromo + gSpam;
+  const gmailPrimaryPct = gTotal > 0 ? Math.round((gInbox / gTotal) * 100) : null;
+  const gmailInboxPct = gTotal > 0 ? Math.round(((gInbox + gPromo * 0.5) / gTotal) * 100) : score;
+  const gmailSpamPct = gTotal > 0 ? Math.round((gSpam / gTotal) * 100) : (total > 0 ? spamPct : null);
+
+  const effectiveChecked = gTotal > 0 ? gTotal : total;
+  const effectiveInboxPct = gmailInboxPct ?? 0;
+  const effectiveSpamPct = gmailSpamPct ?? 0;
   const warmupDay = Number(cfg?.warmup_day) || 1;
-  if ((total >= 5 && (score ?? 0) >= 85 && warmupDay >= 7) || (warmupDay >= 14 && (score === null || score >= 85))) {
-    return { readiness_status: 'ready', placement_score: score, total_checked: total };
+
+  const daysOk = warmupDay >= minDays;
+  const checksOk = effectiveChecked >= minChecks;
+  const gmailInboxOk = effectiveChecked > 0 && effectiveInboxPct >= minInboxPct;
+  const zeroSpamOk = effectiveChecked > 0 ? effectiveSpamPct <= maxSpamPct : !cfg?.auto_shield_paused;
+
+  const isSpamAlert =
+    Boolean(cfg?.auto_shield_paused) ||
+    (gTotal >= 3 && (gSpam / gTotal) * 100 > Math.max(maxSpamPct, 10)) ||
+    (total >= 5 && (spam / total) * 100 > Math.max(15, maxSpamPct));
+
+  if (isSpamAlert) {
+    return {
+      readiness_status: 'needs_recovery',
+      placement_score: score,
+      total_checked: total,
+      gmail_checked: gTotal,
+      gmail_inbox_pct: gmailInboxPct,
+      gmail_primary_pct: gmailPrimaryPct,
+      gmail_spam_pct: gmailSpamPct,
+      ready_checklist: { daysOk, checksOk, gmailInboxOk, zeroSpamOk: false }
+    };
   }
-  return { readiness_status: 'warming_up', placement_score: score, total_checked: total };
+
+  if (cfg?.graduated_at || (daysOk && checksOk && gmailInboxOk && zeroSpamOk)) {
+    return {
+      readiness_status: 'ready',
+      placement_score: score,
+      total_checked: total,
+      gmail_checked: gTotal,
+      gmail_inbox_pct: gmailInboxPct,
+      gmail_primary_pct: gmailPrimaryPct,
+      gmail_spam_pct: gmailSpamPct,
+      ready_checklist: { daysOk: true, checksOk: true, gmailInboxOk: true, zeroSpamOk: true }
+    };
+  }
+
+  return {
+    readiness_status: 'warming_up',
+    placement_score: score,
+    total_checked: total,
+    gmail_checked: gTotal,
+    gmail_inbox_pct: gmailInboxPct,
+    gmail_primary_pct: gmailPrimaryPct,
+    gmail_spam_pct: gmailSpamPct,
+    ready_checklist: { daysOk, checksOk, gmailInboxOk, zeroSpamOk }
+  };
+}
+
+async function ensureCampaignFolderByName(name: string, color = 'emerald', description = ''): Promise<{ id: number; name: string }> {
+  const cleanName = String(name || 'Warmed Batch').trim().slice(0, 80);
+  if (dbConnected) {
+    const { rows: existing } = await pool.query('SELECT id, name FROM inbox_folders WHERE LOWER(name) = LOWER($1) LIMIT 1', [cleanName]);
+    if (existing[0]) return { id: Number(existing[0].id), name: String(existing[0].name) };
+    const { rows: created } = await pool.query(
+      'INSERT INTO inbox_folders (name, color, description) VALUES ($1, $2, $3) RETURNING id, name',
+      [cleanName, color, description.slice(0, 240)]
+    );
+    return { id: Number(created[0].id), name: String(created[0].name) };
+  }
+  const existing = memoryInboxFolders.find((f) => f.name.toLowerCase() === cleanName.toLowerCase());
+  if (existing) return { id: existing.id, name: existing.name };
+  const created = {
+    id: memoryInboxFolders.length ? Math.max(...memoryInboxFolders.map((f) => f.id)) + 1 : 1,
+    name: cleanName,
+    color,
+    description: description.slice(0, 240),
+    created_at: new Date().toISOString()
+  };
+  memoryInboxFolders.push(created);
+  return { id: created.id, name: created.name };
+}
+
+async function getWarmupBatchesRaw(): Promise<any[]> {
+  if (dbConnected) {
+    const { rows } = await pool.query('SELECT * FROM warmup_batches ORDER BY batch_number ASC, id ASC');
+    return rows;
+  }
+  return [...memoryWarmupBatches].sort((a, b) => (Number(a.batch_number) || 0) - (Number(b.batch_number) || 0));
+}
+
+async function evaluateAndAdvanceWarmupBatches(options: {
+  batchId?: number;
+  forceGraduate?: boolean;
+  includeWarming?: boolean;
+} = {}): Promise<{
+  graduatedBatches: number[];
+  graduatedMailboxes: number;
+  heldForSpam: number;
+  activatedNextBatch: { id: number; name: string; count: number } | null;
+}> {
+  const settings = await getWarmupPipelineSettings();
+  const batches = await getWarmupBatchesRaw();
+  const configs = await ensureWarmupConfigsForInboxes();
+
+  const targetBatches = options.batchId
+    ? batches.filter((b) => Number(b.id) === Number(options.batchId))
+    : batches.filter((b) => String(b.status) === 'warming');
+
+  const graduatedBatches: number[] = [];
+  let graduatedMailboxes = 0;
+  let heldForSpam = 0;
+  let activatedNextBatch: { id: number; name: string; count: number } | null = null;
+
+  for (const batch of targetBatches) {
+    const bid = Number(batch.id);
+    const members = configs.filter((c) => Number(c.batch_id) === bid);
+    if (members.length === 0) continue;
+
+    const evaluated = members.map((cfg) => ({ cfg, r: computeWarmupReadiness(cfg, settings) }));
+    const readyMembers = evaluated.filter((x) => x.r.readiness_status === 'ready');
+    const spamMembers = evaluated.filter((x) => x.r.readiness_status === 'needs_recovery');
+    const cleanMembers = evaluated.filter((x) => x.r.readiness_status !== 'needs_recovery');
+    const passPct = Math.round((readyMembers.length / members.length) * 100);
+
+    const shouldGraduate = options.forceGraduate
+      ? (options.includeWarming ? cleanMembers.length > 0 : readyMembers.length > 0)
+      : passPct >= settings.min_batch_pass_pct;
+
+    if (!shouldGraduate) continue;
+
+    const toGraduate = options.forceGraduate && options.includeWarming ? cleanMembers : readyMembers;
+    const toGraduateEmails = toGraduate.map((x) => String(x.cfg.email).toLowerCase());
+    if (toGraduateEmails.length === 0) continue;
+
+    const folderName = `${settings.folder_name_prefix} ${batch.batch_number}`.trim();
+    const targetFolder = await ensureCampaignFolderByName(
+      folderName,
+      'emerald',
+      `Gmail-verified warmed mailboxes from Batch ${batch.batch_number} — Ready for campaigns`
+    );
+
+    const keepWarmTarget = Math.max(0, Number(settings.keep_warm_daily_target) || 5);
+    const keepWarmEnabled = keepWarmTarget > 0;
+    const nowIso = new Date().toISOString();
+
+    if (dbConnected) {
+      await pool.query(
+        `UPDATE sending_inboxes SET folder_id = $1, warmup_active = $2 WHERE LOWER(email) = ANY($3::text[])`,
+        [targetFolder.id, keepWarmEnabled, toGraduateEmails]
+      );
+      await pool.query(
+        `UPDATE warmup_configs
+         SET graduated_at = COALESCE(graduated_at, CURRENT_TIMESTAMP),
+             readiness_status = 'ready',
+             enabled = $1,
+             status = CASE WHEN $1 THEN 'active' ELSE 'paused' END,
+             current_daily_target = CASE WHEN $2 > 0 THEN $2 ELSE current_daily_target END,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE LOWER(email) = ANY($3::text[])`,
+        [keepWarmEnabled, keepWarmTarget, toGraduateEmails]
+      );
+      await pool.query(
+        `UPDATE warmup_batches
+         SET status = 'ready',
+             target_folder_id = $1,
+             target_folder_name = $2,
+             keep_warm_daily_target = $3,
+             graduated_at = COALESCE(graduated_at, CURRENT_TIMESTAMP)
+         WHERE id = $4`,
+        [targetFolder.id, targetFolder.name, keepWarmTarget, bid]
+      );
+    } else {
+      const emailSet = new Set(toGraduateEmails);
+      memoryInboxes.forEach((ib) => {
+        if (emailSet.has(String(ib.email || '').toLowerCase())) {
+          ib.folder_id = targetFolder.id;
+          ib.warmup_active = keepWarmEnabled;
+        }
+      });
+      memoryWarmupConfigs.forEach((c) => {
+        if (emailSet.has(String(c.email || '').toLowerCase())) {
+          c.graduated_at = c.graduated_at || nowIso;
+          c.readiness_status = 'ready';
+          c.enabled = keepWarmEnabled;
+          c.status = keepWarmEnabled ? 'active' : 'paused';
+          if (keepWarmTarget > 0) c.current_daily_target = keepWarmTarget;
+          c.updated_at = nowIso;
+        }
+      });
+      const memBatch = memoryWarmupBatches.find((b) => Number(b.id) === bid);
+      if (memBatch) {
+        memBatch.status = 'ready';
+        memBatch.target_folder_id = targetFolder.id;
+        memBatch.target_folder_name = targetFolder.name;
+        memBatch.keep_warm_daily_target = keepWarmTarget;
+        memBatch.graduated_at = memBatch.graduated_at || nowIso;
+      }
+    }
+
+    graduatedBatches.push(bid);
+    graduatedMailboxes += toGraduateEmails.length;
+    heldForSpam += spamMembers.length;
+
+    await recordWarmupLog({
+      from_email: `Batch ${batch.batch_number}`,
+      to_email: targetFolder.name,
+      action_type: 'rule_triggered',
+      subject: `Batch ${batch.batch_number} graduated -> "${targetFolder.name}" (${toGraduateEmails.length}/${members.length} ready)`,
+      status: 'success',
+      folder_placement: 'inbox',
+      detail: spamMembers.length > 0
+        ? `Moved ${toGraduateEmails.length} Gmail-verified mailbox(es) to "${targetFolder.name}" (Keep-Warm: ${keepWarmTarget}/day). Held ${spamMembers.length} spam-alert mailbox(es) for recovery.`
+        : `All ${toGraduateEmails.length} mailbox(es) verified and moved to "${targetFolder.name}" (Keep-Warm: ${keepWarmTarget}/day).`
+    });
+
+    // Auto-start the next queued batch of 50!
+    if (settings.auto_advance_next_batch) {
+      const allBatchesLatest = await getWarmupBatchesRaw();
+      const hasAnotherWarming = allBatchesLatest.some((b) => Number(b.id) !== bid && String(b.status) === 'warming');
+      if (!hasAnotherWarming) {
+        const nextQueued = allBatchesLatest.find((b) => String(b.status) === 'queued');
+        if (nextQueued) {
+          const nextId = Number(nextQueued.id);
+          const nextMembers = configs.filter((c) => Number(c.batch_id) === nextId);
+          const nextEmails = nextMembers.map((c) => String(c.email).toLowerCase());
+          if (dbConnected) {
+            await pool.query(
+              `UPDATE warmup_batches SET status = 'warming', started_at = COALESCE(started_at, CURRENT_TIMESTAMP) WHERE id = $1`,
+              [nextId]
+            );
+            if (nextEmails.length > 0) {
+              await pool.query(
+                `UPDATE warmup_configs SET enabled = TRUE, status = 'ramping', updated_at = CURRENT_TIMESTAMP WHERE LOWER(email) = ANY($1::text[])`,
+                [nextEmails]
+              );
+              await pool.query(
+                `UPDATE sending_inboxes SET warmup_active = TRUE WHERE LOWER(email) = ANY($1::text[])`,
+                [nextEmails]
+              );
+            }
+          } else {
+            const memNext = memoryWarmupBatches.find((b) => Number(b.id) === nextId);
+            if (memNext) {
+              memNext.status = 'warming';
+              memNext.started_at = memNext.started_at || nowIso;
+            }
+            const nextSet = new Set(nextEmails);
+            memoryWarmupConfigs.forEach((c) => {
+              if (nextSet.has(String(c.email || '').toLowerCase())) {
+                c.enabled = true;
+                c.status = 'ramping';
+              }
+            });
+            memoryInboxes.forEach((ib) => {
+              if (nextSet.has(String(ib.email || '').toLowerCase())) ib.warmup_active = true;
+            });
+          }
+
+          activatedNextBatch = { id: nextId, name: String(nextQueued.name), count: nextEmails.length };
+          await recordWarmupLog({
+            from_email: String(nextQueued.name),
+            to_email: 'Gmail Seed Pool',
+            action_type: 'rule_triggered',
+            subject: `Auto-started ${nextQueued.name} (${nextEmails.length} mailboxes)`,
+            status: 'success',
+            folder_placement: 'inbox',
+            detail: `Activated automatically after Batch ${batch.batch_number} graduated to "${targetFolder.name}".`
+          });
+        }
+      }
+    }
+  }
+
+  return { graduatedBatches, graduatedMailboxes, heldForSpam, activatedNextBatch };
 }
 
 async function getWarmupPeers(includeEncrypted = false): Promise<any[]> {
@@ -5334,13 +5724,26 @@ async function scanAndRescueSpamForInbox(email: string, warmupTag: string, markI
   }
 }
 
-async function updateSenderPlacementStats(senderEmail: string, placement: 'primary' | 'promotions' | 'spam', rescued: boolean) {
+async function updateSenderPlacementStats(
+  senderEmail: string,
+  placement: 'primary' | 'promotions' | 'spam',
+  rescued: boolean,
+  provider?: string
+) {
   const col = placement === 'spam' ? 'spam_landed' : placement === 'promotions' ? 'promotions_landed' : 'inbox_landed';
+  const isGmail = /gmail|google/i.test(String(provider || ''));
+  const gCol = placement === 'spam' ? 'gmail_spam_landed' : placement === 'promotions' ? 'gmail_promotions_landed' : 'gmail_inbox_landed';
+  const settings = await getWarmupPipelineSettings();
+
   if (dbConnected) {
+    const gmailSql = isGmail
+      ? `, ${gCol} = COALESCE(${gCol}, 0) + 1, last_gmail_check_at = CURRENT_TIMESTAMP`
+      : '';
     const { rows } = await pool.query(
       `UPDATE warmup_configs
        SET ${col} = COALESCE(${col}, 0) + 1,
-           rescued_from_spam = COALESCE(rescued_from_spam, 0) + $1,
+           rescued_from_spam = COALESCE(rescued_from_spam, 0) + $1
+           ${gmailSql},
            updated_at = CURRENT_TIMESTAMP
        WHERE LOWER(email) = LOWER($2)
        RETURNING *`,
@@ -5348,7 +5751,7 @@ async function updateSenderPlacementStats(senderEmail: string, placement: 'prima
     );
     const cfg = rows[0];
     if (cfg) {
-      const readiness = computeWarmupReadiness(cfg);
+      const readiness = computeWarmupReadiness(cfg, settings);
       const shouldShield = readiness.readiness_status === 'needs_recovery';
       await pool.query(
         `UPDATE warmup_configs SET readiness_status = $1, auto_shield_paused = $2 WHERE LOWER(email) = LOWER($3)`,
@@ -5363,7 +5766,7 @@ async function updateSenderPlacementStats(senderEmail: string, placement: 'prima
           subject: `Auto-Shield flagged ${senderEmail} as Needs Recovery`,
           status: 'skipped',
           folder_placement: 'spam',
-          detail: `Recent seed Spam rate exceeded 15% (${cfg.spam_landed} spam / ${readiness.total_checked} checked). Shielded from real campaigns automatically.`
+          detail: `Recent seed Spam rate exceeded limit (${cfg.spam_landed} spam / ${readiness.total_checked} checked). Shielded from real campaigns automatically.`
         });
       }
     }
@@ -5371,8 +5774,12 @@ async function updateSenderPlacementStats(senderEmail: string, placement: 'prima
     const cfg = memoryWarmupConfigs.find((c) => c.email.toLowerCase() === senderEmail.toLowerCase());
     if (cfg) {
       cfg[col] = (Number(cfg[col]) || 0) + 1;
+      if (isGmail) {
+        cfg[gCol] = (Number(cfg[gCol]) || 0) + 1;
+        cfg.last_gmail_check_at = new Date().toISOString();
+      }
       if (rescued) cfg.rescued_from_spam = (Number(cfg.rescued_from_spam) || 0) + 1;
-      const readiness = computeWarmupReadiness(cfg);
+      const readiness = computeWarmupReadiness(cfg, settings);
       cfg.readiness_status = readiness.readiness_status;
       cfg.auto_shield_paused = readiness.readiness_status === 'needs_recovery';
     }
@@ -5507,7 +5914,7 @@ async function processDueWarmupDispatches(options: { forceAll?: boolean; maxItem
       if (imapRes.rescued) summary.rescued++;
 
       if (imapRes.found && (imapRes.placement === 'primary' || imapRes.placement === 'promotions' || imapRes.placement === 'spam')) {
-        await updateSenderPlacementStats(d.from_email, imapRes.placement, imapRes.rescued);
+        await updateSenderPlacementStats(d.from_email, imapRes.placement, imapRes.rescued, d.provider || (recCreds.isSeed ? recCreds.seedRow?.provider : ''));
         if (imapRes.rescued) {
           await markRuleTriggered('spam_rescue');
           await recordWarmupLog({
@@ -5611,6 +6018,7 @@ async function processDueWarmupDispatches(options: { forceAll?: boolean; maxItem
       }
     }
 
+    await evaluateAndAdvanceWarmupBatches().catch(() => {});
     return summary;
   } finally {
     isEngagementWorkerRunning = false;
@@ -6164,6 +6572,9 @@ async function executeWarmupBatch(options: {
       summary.replied += engageRes.replied;
       summary.rescued += engageRes.rescued;
     }
+
+    // Check if any warming batch has hit its graduation criteria and auto-advance to next batch
+    await evaluateAndAdvanceWarmupBatches().catch(() => {});
 
     return {
       success: summary.sent > 0 || summary.rescued > 0 || summary.replied > 0 || summary.failed === 0,
@@ -10365,26 +10776,131 @@ async function startServer() {
 
   app.get('/api/warmup/overview', requireApiKey, async (_req, res) => {
     try {
-      const [rawInboxes, rules, templates, peers, logs] = await Promise.all([
+      const [rawInboxes, rules, templates, peers, logs, pipelineSettings, rawBatches] = await Promise.all([
         ensureWarmupConfigsForInboxes(),
         getWarmupRules(),
         getWarmupTemplates(),
         getWarmupPeers(false),
-        getWarmupLogs(150)
+        getWarmupLogs(150),
+        getWarmupPipelineSettings(),
+        getWarmupBatchesRaw()
       ]);
 
+      // Load Mailbox Folders so batches & mailboxes show exact folder names & campaign capacity
+      let inboxFolders: Array<{ id: number; name: string; color: string; description: string; inboxCount: number; dailyCapacity: number; emails: string[] }> = [];
+      if (dbConnected) {
+        try {
+          const { rows: fRows } = await pool.query('SELECT id, name, color, description FROM inbox_folders ORDER BY id ASC');
+          const { rows: iRows } = await pool.query('SELECT email, daily_limit, folder_id FROM sending_inboxes ORDER BY id ASC');
+          inboxFolders = fRows.map((f: any) => {
+            const fid = Number(f.id);
+            const members = iRows.filter((i: any) => Number(i.folder_id) === fid);
+            return {
+              id: fid,
+              name: String(f.name),
+              color: String(f.color || 'blue'),
+              description: String(f.description || ''),
+              inboxCount: members.length,
+              dailyCapacity: members.reduce((s: number, m: any) => s + Math.max(0, Number(m.daily_limit) || 0), 0),
+              emails: members.map((m: any) => String(m.email))
+            };
+          });
+        } catch {
+          // non-fatal
+        }
+      } else {
+        inboxFolders = memoryInboxFolders.map((f) => {
+          const members = memoryInboxes.filter((i) => Number(i.folder_id) === f.id);
+          return {
+            id: f.id,
+            name: f.name,
+            color: f.color || 'blue',
+            description: f.description || '',
+            inboxCount: members.length,
+            dailyCapacity: members.reduce((s, m) => s + Math.max(0, Number(m.daily_limit) || 0), 0),
+            emails: members.map((m) => String(m.email))
+          };
+        });
+      }
+
+      const folderNameMap = new Map<number, string>(inboxFolders.map((f) => [f.id, f.name]));
+      const batchMap = new Map<number, any>(rawBatches.map((b) => [Number(b.id), b]));
+
       const inboxes = rawInboxes.map((cfg) => {
-        const readiness = computeWarmupReadiness(cfg);
+        const readiness = computeWarmupReadiness(cfg, pipelineSettings);
+        const bid = cfg.batch_id != null ? Number(cfg.batch_id) : null;
+        const batchObj = bid != null ? batchMap.get(bid) : null;
+        const fid = cfg.folder_id != null ? Number(cfg.folder_id) : null;
         return {
           ...cfg,
+          batch_id: bid,
+          batch_number: batchObj ? Number(batchObj.batch_number) : null,
+          batch_name: batchObj ? String(batchObj.name) : null,
+          folder_id: fid,
+          folder_name: fid != null ? (folderNameMap.get(fid) || null) : null,
           readiness_status: readiness.readiness_status,
           placement_score: readiness.placement_score,
-          total_checked: readiness.total_checked
+          total_checked: readiness.total_checked,
+          gmail_checked: readiness.gmail_checked,
+          gmail_inbox_pct: readiness.gmail_inbox_pct,
+          gmail_primary_pct: readiness.gmail_primary_pct,
+          gmail_spam_pct: readiness.gmail_spam_pct,
+          ready_checklist: readiness.ready_checklist
+        };
+      });
+
+      const batches = rawBatches.map((b) => {
+        const bid = Number(b.id);
+        const members = inboxes.filter((i) => i.batch_id === bid);
+        const readyMembers = members.filter((i) => i.readiness_status === 'ready');
+        const warmingMembers = members.filter((i) => i.readiness_status === 'warming_up');
+        const spamAlertMembers = members.filter((i) => i.readiness_status === 'needs_recovery');
+        const gInboxSum = members.reduce((s, i) => s + (Number(i.gmail_inbox_landed) || 0), 0);
+        const gPromoSum = members.reduce((s, i) => s + (Number(i.gmail_promotions_landed) || 0), 0);
+        const gSpamSum = members.reduce((s, i) => s + (Number(i.gmail_spam_landed) || 0), 0);
+        const gTotal = gInboxSum + gPromoSum + gSpamSum;
+        const allInboxSum = members.reduce((s, i) => s + (Number(i.inbox_landed) || 0), 0);
+        const allPromoSum = members.reduce((s, i) => s + (Number(i.promotions_landed) || 0), 0);
+        const allSpamSum = members.reduce((s, i) => s + (Number(i.spam_landed) || 0), 0);
+        const allTotal = allInboxSum + allPromoSum + allSpamSum;
+        const effectiveChecked = gTotal > 0 ? gTotal : allTotal;
+        const gmailPrimaryPct = gTotal > 0 ? Math.round((gInboxSum / gTotal) * 100) : (allTotal > 0 ? Math.round((allInboxSum / allTotal) * 100) : null);
+        const gmailSpamPct = gTotal > 0 ? Math.round((gSpamSum / gTotal) * 100) : (allTotal > 0 ? Math.round((allSpamSum / allTotal) * 100) : null);
+        const avgWarmupDay = members.length > 0 ? Math.round((members.reduce((s, i) => s + (Number(i.warmup_day) || 1), 0) / members.length) * 10) / 10 : 0;
+        const dailyCapacity = members.reduce((s, i) => s + (Number(i.send_daily_limit) || 30), 0);
+        const expectedFolderName = String(b.target_folder_name || `${pipelineSettings.folder_name_prefix} ${b.batch_number}`);
+        const targetFolderId = b.target_folder_id != null ? Number(b.target_folder_id) : null;
+
+        return {
+          id: bid,
+          batch_number: Number(b.batch_number),
+          name: String(b.name),
+          status: String(b.status || 'queued'),
+          source_folder_id: b.source_folder_id != null ? Number(b.source_folder_id) : null,
+          target_folder_id: targetFolderId,
+          target_folder_name: expectedFolderName,
+          keep_warm_daily_target: Number(b.keep_warm_daily_target ?? pipelineSettings.keep_warm_daily_target),
+          started_at: b.started_at || null,
+          graduated_at: b.graduated_at || null,
+          created_at: b.created_at || null,
+          totalCount: members.length,
+          readyCount: readyMembers.length,
+          warmingCount: warmingMembers.length,
+          spamAlertCount: spamAlertMembers.length,
+          enabledCount: members.filter((m) => m.enabled).length,
+          sentToday: members.reduce((s, i) => s + (Number(i.sent_today) || 0), 0),
+          gmailChecked: effectiveChecked,
+          gmailPrimaryPct,
+          gmailSpamPct,
+          avgWarmupDay,
+          dailyCapacity,
+          emails: members.map((m) => m.email),
+          readyEmails: readyMembers.map((m) => m.email)
         };
       });
 
       let pendingDispatchesCount = 0;
-      let providerStats = { gmailTotal: 0, gmailInbox: 0, outlookTotal: 0, outlookInbox: 0, overallTotal: 0, overallInbox: 0 };
+      let providerStats = { gmailTotal: 0, gmailInbox: 0, gmailSpam: 0, outlookTotal: 0, outlookInbox: 0, overallTotal: 0, overallInbox: 0 };
       let recentPlacementTests: any[] = [];
 
       if (dbConnected) {
@@ -10407,6 +10923,7 @@ async function startServer() {
             if (r.provider.includes('gmail')) {
               providerStats.gmailTotal += cnt;
               if (isInbox) providerStats.gmailInbox += cnt;
+              if (r.placement === 'spam') providerStats.gmailSpam += cnt;
             } else if (r.provider.includes('outlook') || r.provider.includes('microsoft')) {
               providerStats.outlookTotal += cnt;
               if (isInbox) providerStats.outlookInbox += cnt;
@@ -10429,6 +10946,7 @@ async function startServer() {
           if (prov.includes('gmail')) {
             providerStats.gmailTotal++;
             if (isInbox) providerStats.gmailInbox++;
+            if (d.placement === 'spam') providerStats.gmailSpam++;
           } else if (prov.includes('outlook')) {
             providerStats.outlookTotal++;
             if (isInbox) providerStats.outlookInbox++;
@@ -10463,6 +10981,10 @@ async function startServer() {
       }
 
       const activeInboxes = inboxes.filter((i) => i.enabled).length;
+      const readyInboxesCount = inboxes.filter((i) => i.readiness_status === 'ready').length;
+      const readyDailyCapacity = inboxes.filter((i) => i.readiness_status === 'ready').reduce((s, i) => s + (Number(i.send_daily_limit) || 30), 0);
+      const spamAlertCount = inboxes.filter((i) => i.readiness_status === 'needs_recovery').length;
+      const unbatchedCount = inboxes.filter((i) => i.batch_id == null).length;
       const totalSentToday = inboxes.reduce((sum, i) => sum + (Number(i.sent_today) || 0), 0);
       const totalRepliedToday = inboxes.reduce((sum, i) => sum + (Number(i.replied_today) || 0), 0);
       const totalRescued = inboxes.reduce((sum, i) => sum + (Number(i.rescued_from_spam) || 0), 0);
@@ -10479,6 +11001,10 @@ async function startServer() {
         summary: {
           activeInboxes,
           totalInboxes: inboxes.length,
+          readyInboxesCount,
+          readyDailyCapacity,
+          spamAlertCount,
+          unbatchedCount,
           totalSentToday,
           totalDailyTarget,
           totalRepliedToday,
@@ -10497,6 +11023,7 @@ async function startServer() {
           pendingDispatches: pendingDispatchesCount,
           overallInboxRatePct: providerStats.overallTotal > 0 ? Math.round((providerStats.overallInbox / providerStats.overallTotal) * 100) : null,
           gmailInboxRatePct: providerStats.gmailTotal > 0 ? Math.round((providerStats.gmailInbox / providerStats.gmailTotal) * 100) : null,
+          gmailSpamRatePct: providerStats.gmailTotal > 0 ? Math.round((providerStats.gmailSpam / providerStats.gmailTotal) * 100) : null,
           outlookInboxRatePct: providerStats.outlookTotal > 0 ? Math.round((providerStats.outlookInbox / providerStats.outlookTotal) * 100) : null
         },
         scheduler: {
@@ -10505,6 +11032,9 @@ async function startServer() {
           lastRunAt: warmupSchedulerState.lastRunAt,
           nextRunAt: warmupSchedulerState.nextRunAt
         },
+        pipelineSettings,
+        batches,
+        inboxFolders,
         inboxes,
         rules,
         templates,
@@ -10515,6 +11045,373 @@ async function startServer() {
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // Editable Warmup Batch Pipeline Settings (7-day default, batch size 50, Gmail proof rules)
+  app.put('/api/warmup/pipeline-settings', requireApiKey, async (req, res) => {
+    try {
+      const b = req.body || {};
+      const current = await getWarmupPipelineSettings();
+      const next: WarmupPipelineSettings = {
+        batch_size: b.batch_size !== undefined ? Math.max(1, Math.min(500, Math.round(Number(b.batch_size) || 50))) : current.batch_size,
+        min_warmup_days: b.min_warmup_days !== undefined ? Math.max(1, Math.min(60, Math.round(Number(b.min_warmup_days) || 7))) : current.min_warmup_days,
+        min_gmail_inbox_pct: b.min_gmail_inbox_pct !== undefined ? Math.max(50, Math.min(100, Math.round(Number(b.min_gmail_inbox_pct) || 90))) : current.min_gmail_inbox_pct,
+        max_gmail_spam_pct: b.max_gmail_spam_pct !== undefined ? Math.max(0, Math.min(50, Math.round(Number(b.max_gmail_spam_pct)))) : current.max_gmail_spam_pct,
+        min_gmail_checks: b.min_gmail_checks !== undefined ? Math.max(1, Math.min(100, Math.round(Number(b.min_gmail_checks) || 5))) : current.min_gmail_checks,
+        min_batch_pass_pct: b.min_batch_pass_pct !== undefined ? Math.max(50, Math.min(100, Math.round(Number(b.min_batch_pass_pct) || 90))) : current.min_batch_pass_pct,
+        auto_advance_next_batch: b.auto_advance_next_batch !== undefined ? Boolean(b.auto_advance_next_batch) : current.auto_advance_next_batch,
+        keep_warm_daily_target: b.keep_warm_daily_target !== undefined ? Math.max(0, Math.min(30, Math.round(Number(b.keep_warm_daily_target)))) : current.keep_warm_daily_target,
+        folder_name_prefix: typeof b.folder_name_prefix === 'string' && b.folder_name_prefix.trim()
+          ? b.folder_name_prefix.trim().slice(0, 60)
+          : current.folder_name_prefix
+      };
+
+      if (dbConnected) {
+        await pool.query(
+          `INSERT INTO warmup_pipeline_settings (id, batch_size, min_warmup_days, min_gmail_inbox_pct, max_gmail_spam_pct, min_gmail_checks, min_batch_pass_pct, auto_advance_next_batch, keep_warm_daily_target, folder_name_prefix, updated_at)
+           VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, CURRENT_TIMESTAMP)
+           ON CONFLICT (id) DO UPDATE SET
+             batch_size = EXCLUDED.batch_size,
+             min_warmup_days = EXCLUDED.min_warmup_days,
+             min_gmail_inbox_pct = EXCLUDED.min_gmail_inbox_pct,
+             max_gmail_spam_pct = EXCLUDED.max_gmail_spam_pct,
+             min_gmail_checks = EXCLUDED.min_gmail_checks,
+             min_batch_pass_pct = EXCLUDED.min_batch_pass_pct,
+             auto_advance_next_batch = EXCLUDED.auto_advance_next_batch,
+             keep_warm_daily_target = EXCLUDED.keep_warm_daily_target,
+             folder_name_prefix = EXCLUDED.folder_name_prefix,
+             updated_at = CURRENT_TIMESTAMP`,
+          [
+            next.batch_size,
+            next.min_warmup_days,
+            next.min_gmail_inbox_pct,
+            next.max_gmail_spam_pct,
+            next.min_gmail_checks,
+            next.min_batch_pass_pct,
+            next.auto_advance_next_batch,
+            next.keep_warm_daily_target,
+            next.folder_name_prefix
+          ]
+        );
+      } else {
+        Object.assign(memoryPipelineSettings, next, { updated_at: new Date().toISOString() });
+      }
+
+      res.json({ success: true, pipelineSettings: next, settings: next, message: 'Warmup pipeline settings saved.' });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to save pipeline settings' });
+    }
+  });
+
+  // Auto-Create Ordered Batches of 50 (activates Batch 1, queues Batches 2, 3, ...)
+  app.post('/api/warmup/batches/auto-create', requireApiKey, async (req, res) => {
+    try {
+      const settings = await getWarmupPipelineSettings();
+      const requestedSize = Math.max(1, Math.min(500, Math.round(Number(req.body?.batchSize) || settings.batch_size || 50)));
+      const sourceFolderId = req.body?.sourceFolderId != null && req.body.sourceFolderId !== '' ? Number(req.body.sourceFolderId) : null;
+      const includeAlreadyBatched = Boolean(req.body?.regroupAll);
+
+      const configs = await ensureWarmupConfigsForInboxes();
+      let existingBatches = await getWarmupBatchesRaw();
+
+      if (includeAlreadyBatched) {
+        const removableIds = existingBatches
+          .filter((b) => String(b.status) !== 'ready' && String(b.status) !== 'graduated')
+          .map((b) => Number(b.id));
+        if (removableIds.length > 0) {
+          if (dbConnected) {
+            await pool.query(`UPDATE warmup_configs SET batch_id = NULL WHERE batch_id = ANY($1::int[])`, [removableIds]);
+            await pool.query(`DELETE FROM warmup_batches WHERE id = ANY($1::int[])`, [removableIds]);
+          } else {
+            const remSet = new Set(removableIds);
+            memoryWarmupConfigs.forEach((c) => {
+              if (c.batch_id != null && remSet.has(Number(c.batch_id))) c.batch_id = null;
+            });
+            for (let idx = memoryWarmupBatches.length - 1; idx >= 0; idx--) {
+              if (remSet.has(Number(memoryWarmupBatches[idx].id))) memoryWarmupBatches.splice(idx, 1);
+            }
+          }
+          existingBatches = await getWarmupBatchesRaw();
+        }
+      }
+
+      const hasActiveWarming = existingBatches.some((b) => String(b.status) === 'warming');
+
+      let candidates = configs.filter((c) => {
+        if (!includeAlreadyBatched && c.batch_id != null) return false;
+        if (c.graduated_at) return false;
+        if (sourceFolderId != null && Number.isFinite(sourceFolderId)) {
+          return Number(c.folder_id) === sourceFolderId;
+        }
+        return true;
+      });
+
+      if (candidates.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: sourceFolderId != null
+            ? 'No unbatched mailboxes found in the selected folder.'
+            : 'All available mailboxes are already assigned to warmup batches.'
+        });
+      }
+
+      let nextBatchNum = existingBatches.length > 0
+        ? Math.max(...existingBatches.map((b) => Number(b.batch_number) || 0)) + 1
+        : 1;
+
+      const createdBatches: any[] = [];
+      let activatedFirst = hasActiveWarming;
+
+      for (let i = 0; i < candidates.length; i += requestedSize) {
+        const chunk = candidates.slice(i, i + requestedSize);
+        const batchNumber = nextBatchNum++;
+        const batchName = `Batch ${batchNumber}`;
+        const targetFolderName = `${settings.folder_name_prefix} ${batchNumber}`;
+        const shouldStartNow = !activatedFirst;
+        if (shouldStartNow) activatedFirst = true;
+        const status = shouldStartNow ? 'warming' : 'queued';
+        const emailsLower = chunk.map((c) => String(c.email).toLowerCase());
+        const nowIso = new Date().toISOString();
+
+        let newBatchId = 0;
+        if (dbConnected) {
+          const { rows } = await pool.query(
+            `INSERT INTO warmup_batches (batch_number, name, status, source_folder_id, target_folder_name, keep_warm_daily_target, started_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             RETURNING *`,
+            [batchNumber, batchName, status, sourceFolderId, targetFolderName, settings.keep_warm_daily_target, shouldStartNow ? nowIso : null]
+          );
+          newBatchId = Number(rows[0].id);
+          await pool.query(
+            `UPDATE warmup_configs
+             SET batch_id = $1,
+                 enabled = $2,
+                 status = $3,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE LOWER(email) = ANY($4::text[])`,
+            [newBatchId, shouldStartNow, shouldStartNow ? 'ramping' : 'paused', emailsLower]
+          );
+          await pool.query(
+            `UPDATE sending_inboxes SET warmup_active = $1 WHERE LOWER(email) = ANY($2::text[])`,
+            [shouldStartNow, emailsLower]
+          );
+          createdBatches.push({ ...rows[0], count: emailsLower.length });
+        } else {
+          newBatchId = memoryWarmupBatches.length ? Math.max(...memoryWarmupBatches.map((b) => Number(b.id) || 0)) + 1 : 1;
+          const batchRec = {
+            id: newBatchId,
+            batch_number: batchNumber,
+            name: batchName,
+            status,
+            source_folder_id: sourceFolderId,
+            target_folder_id: null,
+            target_folder_name: targetFolderName,
+            keep_warm_daily_target: settings.keep_warm_daily_target,
+            started_at: shouldStartNow ? nowIso : null,
+            graduated_at: null,
+            created_at: nowIso
+          };
+          memoryWarmupBatches.push(batchRec);
+          const emailSet = new Set(emailsLower);
+          memoryWarmupConfigs.forEach((c) => {
+            if (emailSet.has(String(c.email || '').toLowerCase())) {
+              c.batch_id = newBatchId;
+              c.enabled = shouldStartNow;
+              c.status = shouldStartNow ? 'ramping' : 'paused';
+            }
+          });
+          memoryInboxes.forEach((ib) => {
+            if (emailSet.has(String(ib.email || '').toLowerCase())) {
+              ib.warmup_active = shouldStartNow;
+            }
+          });
+          createdBatches.push({ ...batchRec, count: emailsLower.length });
+        }
+      }
+
+      res.json({
+        success: true,
+        createdCount: createdBatches.length,
+        totalMailboxesGrouped: candidates.length,
+        batches: createdBatches,
+        message: `Created ${createdBatches.length} warmup batch${createdBatches.length === 1 ? '' : 'es'} (${candidates.length} mailboxes in groups of ${requestedSize}).`
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Failed to create warmup batches' });
+    }
+  });
+
+  // Batch Lifecycle Actions: start | pause | graduate | verify_gmail | delete
+  app.post('/api/warmup/batches/:id/action', requireApiKey, async (req, res) => {
+    try {
+      const batchId = Number(req.params.id);
+      const action = String(req.body?.action || '').trim().toLowerCase();
+      if (!Number.isFinite(batchId) || batchId <= 0) {
+        return res.status(400).json({ success: false, error: 'Invalid batch ID.' });
+      }
+      const batches = await getWarmupBatchesRaw();
+      const batch = batches.find((b) => Number(b.id) === batchId);
+      if (!batch) {
+        return res.status(404).json({ success: false, error: 'Warmup batch not found.' });
+      }
+
+      const configs = await ensureWarmupConfigsForInboxes();
+      const members = configs.filter((c) => Number(c.batch_id) === batchId);
+      const emailsLower = members.map((m) => String(m.email).toLowerCase());
+      const nowIso = new Date().toISOString();
+
+      if (action === 'start') {
+        if (dbConnected) {
+          await pool.query(`UPDATE warmup_batches SET status = 'warming', started_at = COALESCE(started_at, CURRENT_TIMESTAMP) WHERE id = $1`, [batchId]);
+          if (emailsLower.length > 0) {
+            await pool.query(`UPDATE warmup_configs SET enabled = TRUE, status = 'ramping', updated_at = CURRENT_TIMESTAMP WHERE LOWER(email) = ANY($1::text[])`, [emailsLower]);
+            await pool.query(`UPDATE sending_inboxes SET warmup_active = TRUE WHERE LOWER(email) = ANY($1::text[])`, [emailsLower]);
+          }
+        } else {
+          const memBatch = memoryWarmupBatches.find((b) => Number(b.id) === batchId);
+          if (memBatch) {
+            memBatch.status = 'warming';
+            memBatch.started_at = memBatch.started_at || nowIso;
+          }
+          const eSet = new Set(emailsLower);
+          memoryWarmupConfigs.forEach((c) => {
+            if (eSet.has(String(c.email || '').toLowerCase())) { c.enabled = true; c.status = 'ramping'; }
+          });
+          memoryInboxes.forEach((ib) => {
+            if (eSet.has(String(ib.email || '').toLowerCase())) ib.warmup_active = true;
+          });
+        }
+        return res.json({ success: true, message: `${batch.name} is now active and warming (${emailsLower.length} mailboxes).` });
+      }
+
+      if (action === 'pause') {
+        if (dbConnected) {
+          await pool.query(`UPDATE warmup_batches SET status = 'paused' WHERE id = $1`, [batchId]);
+          if (emailsLower.length > 0) {
+            await pool.query(`UPDATE warmup_configs SET enabled = FALSE, status = 'paused', updated_at = CURRENT_TIMESTAMP WHERE LOWER(email) = ANY($1::text[])`, [emailsLower]);
+            await pool.query(`UPDATE sending_inboxes SET warmup_active = FALSE WHERE LOWER(email) = ANY($1::text[])`, [emailsLower]);
+          }
+        } else {
+          const memBatch = memoryWarmupBatches.find((b) => Number(b.id) === batchId);
+          if (memBatch) memBatch.status = 'paused';
+          const eSet = new Set(emailsLower);
+          memoryWarmupConfigs.forEach((c) => {
+            if (eSet.has(String(c.email || '').toLowerCase())) { c.enabled = false; c.status = 'paused'; }
+          });
+          memoryInboxes.forEach((ib) => {
+            if (eSet.has(String(ib.email || '').toLowerCase())) ib.warmup_active = false;
+          });
+        }
+        return res.json({ success: true, message: `Paused ${batch.name}.` });
+      }
+
+      if (action === 'graduate') {
+        const includeWarming = Boolean(req.body?.includeWarming);
+        const gradRes = await evaluateAndAdvanceWarmupBatches({
+          batchId,
+          forceGraduate: true,
+          includeWarming
+        });
+        if (gradRes.graduatedMailboxes === 0) {
+          return res.status(400).json({
+            success: false,
+            error: 'No Gmail-verified mailboxes in this batch have passed the graduation rules yet. Run a Gmail check or use "Graduate Clean Mailboxes" to move non-spam mailboxes early.'
+          });
+        }
+        return res.json({
+          success: true,
+          ...gradRes,
+          message:
+            `Graduated ${gradRes.graduatedMailboxes} mailbox(es) from ${batch.name} into "${batch.target_folder_name || `Warmed Batch ${batch.batch_number}`}"` +
+            (gradRes.heldForSpam > 0 ? ` (${gradRes.heldForSpam} held for spam rescue)` : '') +
+            (gradRes.activatedNextBatch ? ` and automatically started ${gradRes.activatedNextBatch.name}!` : '.')
+        });
+      }
+
+      if (action === 'verify_gmail') {
+        const allPeers = (await getWarmupPeers(true)).filter((p) => p.enabled !== false && Boolean(p.pass_encrypted));
+        const gmailPeers = allPeers.filter((p) => String(p.provider || '').toLowerCase().includes('gmail'));
+        if (gmailPeers.length === 0) {
+          return res.status(400).json({
+            success: false,
+            error: 'Connect at least 1 Gmail Seed account (with an App Password) in the Gmail Seed Pool tab first so we can verify live Gmail Primary vs. Spam placement.'
+          });
+        }
+        const templates = (await getWarmupTemplates()).filter((t) => t.is_active !== false);
+        const maxVerify = Math.max(1, Math.min(15, Number(req.body?.maxMailboxes) || 10));
+        const sample = members.slice(0, maxVerify);
+        let sent = 0;
+        let failed = 0;
+
+        for (let i = 0; i < sample.length; i++) {
+          const cfg = sample[i];
+          const seed = gmailPeers[i % gmailPeers.length];
+          const tpl = templates[i % templates.length] || DEFAULT_WARMUP_TEMPLATES[0];
+          try {
+            const sentRes = await sendWarmupSmtpEmail({
+              fromEmail: cfg.email,
+              toEmail: seed.email,
+              subject: parseSpintax(tpl.subject_template),
+              bodyText: parseSpintax(tpl.body_template)
+            });
+            sent++;
+            const dueIso = new Date(Date.now() + 2 * 60_000).toISOString();
+            if (dbConnected) {
+              await pool.query(
+                `INSERT INTO warmup_dispatches (message_id, from_email, to_email, provider, subject, reply_template, should_reply, due_at, status)
+                 VALUES ($1, $2, $3, 'Gmail', $4, $5, FALSE, $6, 'pending')`,
+                [sentRes.messageId, cfg.email, seed.email, sentRes.subject, tpl.reply_template, dueIso]
+              );
+            } else {
+              memoryWarmupDispatches.unshift({
+                id: memoryWarmupDispatches.length + 1,
+                message_id: sentRes.messageId,
+                from_email: cfg.email,
+                to_email: seed.email,
+                provider: 'Gmail',
+                subject: sentRes.subject,
+                reply_template: tpl.reply_template,
+                should_reply: false,
+                due_at: dueIso,
+                status: 'pending',
+                created_at: nowIso
+              });
+            }
+          } catch {
+            failed++;
+          }
+        }
+
+        return res.json({
+          success: sent > 0,
+          sent,
+          failed,
+          gmailSeedsUsed: gmailPeers.length,
+          message:
+            sent > 0
+              ? `Sent ${sent} live Gmail placement probe(s) from ${batch.name} to ${gmailPeers.length} Gmail seed(s). IMAP Primary vs. Spam verification will complete in ~2 minutes.`
+              : `Could not send Gmail verification probes (${failed} SMTP error(s)). Check mailbox SMTP credentials in Mail Accounts.`
+        });
+      }
+
+      if (action === 'delete') {
+        if (dbConnected) {
+          await pool.query('UPDATE warmup_configs SET batch_id = NULL WHERE batch_id = $1', [batchId]);
+          await pool.query('DELETE FROM warmup_batches WHERE id = $1', [batchId]);
+        } else {
+          memoryWarmupConfigs.forEach((c) => {
+            if (Number(c.batch_id) === batchId) c.batch_id = null;
+          });
+          const idx = memoryWarmupBatches.findIndex((b) => Number(b.id) === batchId);
+          if (idx >= 0) memoryWarmupBatches.splice(idx, 1);
+        }
+        return res.json({ success: true, message: `Removed ${batch.name} grouping (all ${emailsLower.length} mailboxes were kept safely).` });
+      }
+
+      return res.status(400).json({ success: false, error: `Unknown batch action "${action}".` });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Batch action failed' });
     }
   });
 
@@ -10717,7 +11614,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/warmup/scheduler', (req, res) => {
+  app.post('/api/warmup/scheduler', requireApiKey, (req, res) => {
     const { action, intervalMinutes } = req.body || {};
     if (action === 'start') {
       startWarmupScheduler(Number(intervalMinutes) || 30);
