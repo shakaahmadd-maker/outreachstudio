@@ -827,35 +827,37 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({
   return (
     <div className="max-w-7xl mx-auto w-full flex flex-col gap-5 pb-12">
       {/* Header & Top Controls */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
+      <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
         <div>
-          <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
+          <h2 className="text-lg sm:text-xl font-bold text-slate-900 flex items-center gap-2">
             <Flame className="w-5 h-5 text-orange-500 shrink-0" />
             Email Warmup Pipeline
           </h2>
-          <p className="text-xs text-slate-500 mt-1">
+          <p className="text-xs text-slate-500 mt-1 leading-relaxed">
             Warm mailboxes in batches of <span className="font-semibold text-slate-700 tabular-nums">{pipelineSettings.batch_size}</span> · Prove Gmail Primary placement ({pipelineSettings.max_gmail_spam_pct}% Spam) · Auto-organize into <span className="font-semibold text-slate-700">{pipelineSettings.folder_name_prefix} N</span> folders &amp; start the next batch.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <div className="flex items-center gap-1.5 border border-slate-200 rounded-lg px-2.5 py-1.5 bg-slate-50">
-            <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-            <select
-              value={schedulerIntervalInput}
-              onChange={(e) => setSchedulerIntervalInput(Number(e.target.value))}
-              className="text-xs font-medium text-slate-700 bg-transparent focus:outline-none cursor-pointer"
-              aria-label="Auto-warmup interval"
-            >
-              <option value={15}>Every 15m</option>
-              <option value={30}>Every 30m</option>
-              <option value={60}>Every 60m</option>
-              <option value={120}>Every 2h</option>
-            </select>
+        <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto shrink-0">
+          <div className="flex items-center justify-between sm:justify-start gap-1.5 border border-slate-200 rounded-lg px-2.5 py-1.5 bg-slate-50 w-full sm:w-auto">
+            <div className="flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <select
+                value={schedulerIntervalInput}
+                onChange={(e) => setSchedulerIntervalInput(Number(e.target.value))}
+                className="text-xs font-medium text-slate-700 bg-transparent focus:outline-none cursor-pointer"
+                aria-label="Auto-warmup interval"
+              >
+                <option value={15}>Every 15m</option>
+                <option value={30}>Every 30m</option>
+                <option value={60}>Every 60m</option>
+                <option value={120}>Every 2h</option>
+              </select>
+            </div>
             <button
               type="button"
               onClick={handleToggleScheduler}
-              className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`min-h-[34px] sm:min-h-0 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 scheduler.running
                   ? 'bg-emerald-600 text-white hover:bg-emerald-700'
                   : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
@@ -868,7 +870,7 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({
           <button
             type="button"
             onClick={() => setShowPipelineSettings((v) => !v)}
-            className={`px-3 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`flex-1 sm:flex-none min-h-[40px] sm:min-h-0 px-3 py-2 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
               showPipelineSettings
                 ? 'bg-slate-900 border-slate-900 text-white'
                 : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -882,18 +884,18 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({
             type="button"
             onClick={() => handleProcessEngagements(true)}
             disabled={isProcessingEngagements}
-            className="bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold px-3 py-2 rounded-lg text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            className="flex-1 sm:flex-none min-h-[40px] sm:min-h-0 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold px-3 py-2 rounded-lg text-xs flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
             title="Check Gmail seed IMAP folders now, verify Primary vs Spam placement, and send queued replies"
           >
             <ShieldCheck className={`w-3.5 h-3.5 text-emerald-600 ${isProcessingEngagements ? 'animate-spin' : ''}`} />
-            {isProcessingEngagements ? 'Checking Seeds...' : `Check Seeds (${summary.pendingDispatches || 0})`}
+            {isProcessingEngagements ? 'Checking...' : `Check Seeds (${summary.pendingDispatches || 0})`}
           </button>
 
           <button
             type="button"
             onClick={() => handleRunWarmupBatch()}
             disabled={isRunningBatch}
-            className="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-3.5 py-2 rounded-lg text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            className="w-full sm:w-auto min-h-[42px] sm:min-h-0 bg-blue-600 hover:bg-blue-700 text-white font-semibold px-3.5 py-2 rounded-lg text-xs flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
             <Play className="w-3.5 h-3.5" />
             {isRunningBatch ? 'Running Cycle...' : 'Run Warmup Cycle'}
@@ -987,20 +989,20 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({
       </div>
 
       {/* 5-Tab Navigation Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
-        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-slate-200 pb-3">
+        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto no-scrollbar w-full sm:w-auto">
           {[
-            { id: 'batches' as const, label: `Batch Pipeline (${batches.length})` },
-            { id: 'ready' as const, label: `Ready for Campaigns (${campaignReadyCount})` },
-            { id: 'seeds' as const, label: `Gmail Seed Pool (${peers.length})` },
+            { id: 'batches' as const, label: `Batches (${batches.length})` },
+            { id: 'ready' as const, label: `Ready (${campaignReadyCount})` },
+            { id: 'seeds' as const, label: `Gmail Seeds (${peers.length})` },
             { id: 'rules_dns' as const, label: `Rules & DNS (${summary.enabledRules})` },
-            { id: 'analytics_logs' as const, label: `Analytics & Logs (${logs.length})` }
+            { id: 'analytics_logs' as const, label: `Logs (${logs.length})` }
           ].map((t) => (
             <button
               key={t.id}
               type="button"
               onClick={() => setActiveTab(t.id)}
-              className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`min-h-[36px] px-3 sm:px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === t.id
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -1015,7 +1017,7 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({
           type="button"
           onClick={() => loadOverview(false)}
           disabled={refreshing}
-          className="text-xs font-medium text-slate-600 hover:text-slate-900 flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white cursor-pointer whitespace-nowrap shrink-0"
+          className="self-end sm:self-auto min-h-[36px] text-xs font-medium text-slate-600 hover:text-slate-900 flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white cursor-pointer whitespace-nowrap shrink-0"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
           Refresh
@@ -2089,28 +2091,31 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({
         </div>
       )}
 
-      {/* PER-INBOX WARMUP CONFIGURATION MODAL */}
+      {/* PER-INBOX WARMUP CONFIGURATION MODAL / MOBILE BOTTOM SHEET */}
       {editingInbox && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4">
           <form
             onSubmit={handleSaveInboxConfig}
-            className="bg-white border border-slate-200 rounded-2xl w-full max-w-2xl max-h-[90vh] overflow-y-auto shadow-xl flex flex-col"
+            className="bg-white border border-slate-200 rounded-t-3xl sm:rounded-2xl w-full max-w-2xl max-h-[92dvh] sm:max-h-[90vh] overflow-hidden shadow-xl flex flex-col animate-sheet-up sm:animate-none pb-safe sm:pb-0"
           >
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-bold text-slate-900">Warmup Rules · {editingInbox.email}</h3>
+            <div className="sm:hidden flex justify-center pt-2.5 pb-1">
+              <div className="w-10 h-1 rounded-full bg-slate-300" />
+            </div>
+            <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+              <div className="min-w-0">
+                <h3 className="text-sm sm:text-base font-bold text-slate-900 truncate">Warmup Rules · {editingInbox.email}</h3>
                 <p className="text-xs text-slate-500">Fine-tune daily ramp-up, reply rates, sending hours, and IMAP protection.</p>
               </div>
               <button
                 type="button"
                 onClick={() => setEditingInbox(null)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+                className="h-9 w-9 flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-6 flex flex-col gap-5 text-xs">
+            <div className="p-4 sm:p-6 flex flex-col gap-5 text-xs overflow-y-auto flex-1">
               {/* Volume & Ramp */}
               <div>
                 <h4 className="font-bold text-slate-900 mb-3">Volume &amp; Ramp-Up Schedule</h4>
@@ -2325,18 +2330,18 @@ export const EmailWarmupView: React.FC<EmailWarmupViewProps> = ({
               </div>
             </div>
 
-            <div className="px-6 py-4 border-t border-slate-200 flex justify-end gap-2 bg-slate-50 rounded-b-2xl">
+            <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-t border-slate-200 flex justify-end gap-2 bg-slate-50 sm:rounded-b-2xl shrink-0">
               <button
                 type="button"
                 onClick={() => setEditingInbox(null)}
-                className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 border border-slate-200 bg-white rounded-xl cursor-pointer"
+                className="min-h-[40px] sm:min-h-0 px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 border border-slate-200 bg-white rounded-xl cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={savingInbox}
-                className="px-5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-xl cursor-pointer disabled:opacity-50"
+                className="min-h-[40px] sm:min-h-0 px-5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-xl cursor-pointer disabled:opacity-50"
               >
                 {savingInbox ? 'Saving...' : 'Save Warmup Rules'}
               </button>

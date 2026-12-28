@@ -248,10 +248,25 @@ export default function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
+  const [isMobileMoreOpen, setIsMobileMoreOpen] = useState(false);
+  const [mobileCodeTab, setMobileCodeTab] = useState<'code' | 'preview'>('code');
+
   const navigateTo = (path: string) => {
     window.history.pushState({}, '', path);
     setCurrentPath(path);
+    setIsMobileMoreOpen(false);
   };
+
+  const PAGE_TITLES: Record<string, string> = {
+    '/campaigns': 'Campaigns',
+    '/code-composer': 'Code Composer',
+    '/unibox': 'Unibox',
+    '/send-email': 'Compose Email',
+    '/sending-inboxes': 'Sending Inboxes',
+    '/email-warmup': 'Email Warmup',
+    '/lead-validator': 'Lead Validator'
+  };
+  const currentPageTitle = PAGE_TITLES[currentPath] || 'Outreach Studio';
 
   const FREE_WEBMAIL_DOMAINS = new Set([
     'gmail.com', 'googlemail.com', 'outlook.com', 'hotmail.com', 'live.com', 'msn.com',
@@ -2502,17 +2517,17 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-[#F8FAFC] text-slate-900 font-sans flex select-none">
-      {/* TOAST NOTIFICATION */}
+    <div className="h-[100dvh] w-full overflow-hidden bg-[#F8FAFC] text-slate-900 font-sans flex select-none">
+      {/* TOAST NOTIFICATION (lifted above mobile bottom tab bar) */}
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2.5 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-xl border border-slate-700/60 text-xs font-medium animate-fade-in">
-          <span className={`w-2 h-2 rounded-full ${toast.type === 'success' ? 'bg-emerald-400' : 'bg-blue-400'}`} />
-          {toast.message}
+        <div className="fixed bottom-20 lg:bottom-5 left-4 right-4 sm:left-auto sm:right-5 z-50 flex items-center gap-2.5 bg-slate-900 text-white px-4 py-3 rounded-2xl lg:rounded-xl shadow-xl border border-slate-700/60 text-xs font-medium">
+          <span className={`w-2 h-2 rounded-full shrink-0 ${toast.type === 'success' ? 'bg-emerald-400' : toast.type === 'error' ? 'bg-rose-400' : toast.type === 'warning' ? 'bg-amber-400' : 'bg-blue-400'}`} />
+          <span className="leading-snug">{toast.message}</span>
         </div>
       )}
 
-      {/* PERSISTENT SIDEBAR NAVIGATION */}
-      <aside className={`${isSidebarOpen ? 'w-64' : 'w-20'} bg-slate-900 text-slate-200 flex flex-col shrink-0 border-r border-slate-800 shadow-xl z-30 transition-all duration-300 relative`}>
+      {/* PERSISTENT DESKTOP SIDEBAR NAVIGATION (hidden on phones/tablets < lg) */}
+      <aside className={`hidden lg:flex ${isSidebarOpen ? 'w-64' : 'w-20'} bg-slate-900 text-slate-200 flex-col shrink-0 border-r border-slate-800 shadow-xl z-30 transition-all duration-300 relative`}>
         <div className="p-4 border-b border-slate-800 flex items-center justify-between gap-2">
           <div className="flex items-center gap-3 overflow-hidden">
             <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-600 text-white font-extrabold text-lg flex items-center justify-center shadow shrink-0">
@@ -2535,252 +2550,279 @@ export default function App() {
         </div>
 
         <div className="flex-1 py-4 px-3 space-y-1.5 overflow-y-auto">
-          {isSidebarOpen && <div className="px-3 pb-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">Dedicated Pages</div>}
-          
+          {isSidebarOpen && <div className="px-3 pb-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">Workspace</div>}
+
           <button
             onClick={() => navigateTo('/campaigns')}
-            title="/campaigns"
+            title="Campaigns"
             className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
               currentPath === '/campaigns' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
             }`}
           >
-            <Layers className="w-4 h-4 text-blue-400 shrink-0" />
-            {isSidebarOpen && <span>/campaigns</span>}
+            <Layers className={`w-4 h-4 shrink-0 ${currentPath === '/campaigns' ? 'text-white' : 'text-blue-400'}`} />
+            {isSidebarOpen && <span>Campaigns</span>}
           </button>
 
           <button
             onClick={() => navigateTo('/code-composer')}
-            title="/code-composer"
+            title="Code Composer"
             className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
               currentPath === '/code-composer' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
             }`}
           >
-            <Code className="w-4 h-4 text-blue-400 shrink-0" />
-            {isSidebarOpen && <span>/code-composer</span>}
+            <Code className={`w-4 h-4 shrink-0 ${currentPath === '/code-composer' ? 'text-white' : 'text-blue-400'}`} />
+            {isSidebarOpen && <span>Code Composer</span>}
           </button>
 
           <button
             onClick={() => navigateTo('/unibox')}
-            title="/unibox"
+            title="Unibox"
             className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
               currentPath === '/unibox' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
             }`}
           >
-            <InboxIcon className="w-4 h-4 text-blue-400 shrink-0" />
-            {isSidebarOpen && <span>/unibox</span>}
+            <InboxIcon className={`w-4 h-4 shrink-0 ${currentPath === '/unibox' ? 'text-white' : 'text-blue-400'}`} />
+            {isSidebarOpen && <span>Unibox</span>}
           </button>
 
           <button
             onClick={() => openSendEmailPage()}
-            title="/send-email"
+            title="Compose Email"
             className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
               currentPath === '/send-email' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
             }`}
           >
-            <PenSquare className="w-4 h-4 text-blue-400 shrink-0" />
-            {isSidebarOpen && <span>/send-email</span>}
+            <PenSquare className={`w-4 h-4 shrink-0 ${currentPath === '/send-email' ? 'text-white' : 'text-blue-400'}`} />
+            {isSidebarOpen && <span>Compose Email</span>}
           </button>
 
           <button
             onClick={() => navigateTo('/sending-inboxes')}
-            title="/sending-inboxes"
+            title="Sending Inboxes"
             className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
               currentPath === '/sending-inboxes' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
             }`}
           >
-            <Server className="w-4 h-4 text-blue-400 shrink-0" />
-            {isSidebarOpen && <span>/sending-inboxes</span>}
+            <Server className={`w-4 h-4 shrink-0 ${currentPath === '/sending-inboxes' ? 'text-white' : 'text-blue-400'}`} />
+            {isSidebarOpen && <span>Sending Inboxes</span>}
           </button>
 
           <button
             onClick={() => navigateTo('/email-warmup')}
-            title="/email-warmup"
+            title="Email Warmup"
             className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
               currentPath === '/email-warmup' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
             }`}
           >
-            <Flame className="w-4 h-4 text-blue-400 shrink-0" />
-            {isSidebarOpen && <span>/email-warmup</span>}
+            <Flame className={`w-4 h-4 shrink-0 ${currentPath === '/email-warmup' ? 'text-white' : 'text-blue-400'}`} />
+            {isSidebarOpen && <span>Email Warmup</span>}
           </button>
 
           <button
             onClick={() => navigateTo('/lead-validator')}
-            title="/lead-validator"
+            title="Lead Validator"
             className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
               currentPath === '/lead-validator' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
             }`}
           >
-            <ShieldCheck className="w-4 h-4 text-blue-400 shrink-0" />
-            {isSidebarOpen && <span>/lead-validator</span>}
+            <ShieldCheck className={`w-4 h-4 shrink-0 ${currentPath === '/lead-validator' ? 'text-white' : 'text-blue-400'}`} />
+            {isSidebarOpen && <span>Lead Validator</span>}
           </button>
         </div>
 
         <div className="p-4 border-t border-slate-800 bg-slate-950/50">
           <div className="flex items-center gap-2 text-xs text-slate-400">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0"></span>
-            {isSidebarOpen && <span className="truncate">Route: {currentPath}</span>}
+            {isSidebarOpen ? <span className="truncate font-mono text-[11px]">{currentPath}</span> : <span className="text-[10px] font-semibold">UT</span>}
           </div>
         </div>
       </aside>
 
       {/* Main Workspace Area */}
-      <div className="flex-1 flex flex-col h-full overflow-hidden bg-[#F8FAFC]">
+      <div className="flex-1 flex flex-col h-full min-w-0 overflow-hidden bg-[#F8FAFC]">
         {/* Top Header Bar */}
         {currentPath === '/campaigns' && activeCampaignId !== null ? (
-          <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-4 sm:px-6 h-16 flex items-center justify-between gap-4 shrink-0">
-            {/* Left: Back & Editable Campaign Name */}
-            <div className="flex items-center gap-3 min-w-0">
-              <button
-                onClick={async () => {
-                  await flushCampaignSave(false);
-                  setActiveCampaignId(null);
-                  fetchCampaignsFromBackend({ silent: true });
-                }}
-                className="p-2 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0 cursor-pointer flex items-center gap-1.5 text-xs font-semibold"
-                title="Save & Back to Campaigns"
-              >
-                <ArrowLeft className="w-4 h-4" /> Campaigns
-              </button>
+          <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shrink-0 pt-safe">
+            <div className="px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4">
+              {/* Left: Back & Editable Campaign Name */}
+              <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1 md:flex-initial">
+                <button
+                  onClick={async () => {
+                    await flushCampaignSave(false);
+                    setActiveCampaignId(null);
+                    fetchCampaignsFromBackend({ silent: true });
+                  }}
+                  className="min-h-[40px] min-w-[40px] sm:min-w-0 px-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0 cursor-pointer flex items-center justify-center gap-1.5 text-xs font-semibold"
+                  title="Save & Back to Campaigns"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span className="hidden sm:inline">Campaigns</span>
+                </button>
 
-              <div className="flex items-center gap-2.5 min-w-0">
-                {isEditingTitle ? (
-                  <input
-                    type="text"
-                    value={campaignTitle}
-                    onChange={(e) => setCampaignTitle(e.target.value)}
-                    onBlur={() => setIsEditingTitle(false)}
-                    onKeyDown={(e) => e.key === 'Enter' && setIsEditingTitle(false)}
-                    autoFocus
-                    className="text-base font-semibold text-slate-900 bg-slate-100 px-2.5 py-1 rounded-md border border-blue-500 focus:outline-none w-48 sm:w-64"
-                  />
-                ) : (
-                  <h1
-                    onClick={() => setIsEditingTitle(true)}
-                    className="text-base font-semibold text-slate-900 truncate cursor-pointer hover:text-blue-600 transition-colors px-1.5 py-0.5 rounded hover:bg-slate-50"
-                    title="Click to rename campaign"
-                  >
-                    {campaignTitle}
-                  </h1>
-                )}
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  {isEditingTitle ? (
+                    <input
+                      type="text"
+                      value={campaignTitle}
+                      onChange={(e) => setCampaignTitle(e.target.value)}
+                      onBlur={() => setIsEditingTitle(false)}
+                      onKeyDown={(e) => e.key === 'Enter' && setIsEditingTitle(false)}
+                      autoFocus
+                      className="text-sm sm:text-base font-semibold text-slate-900 bg-slate-100 px-2.5 py-1 rounded-md border border-blue-500 focus:outline-none w-full max-w-[220px] sm:max-w-[260px]"
+                    />
+                  ) : (
+                    <h1
+                      onClick={() => setIsEditingTitle(true)}
+                      className="text-sm sm:text-base font-semibold text-slate-900 truncate cursor-pointer hover:text-blue-600 transition-colors px-1 py-0.5 rounded hover:bg-slate-50"
+                      title="Tap to rename campaign"
+                    >
+                      {campaignTitle}
+                    </h1>
+                  )}
+                </div>
+              </div>
+
+              {/* Center: Desktop Navigation Tabs */}
+              <nav className="hidden md:flex items-center h-full gap-1 sm:gap-2">
+                {[
+                  { id: 'leads', label: 'Leads', count: leads.length },
+                  { id: 'editor', label: 'Editor', count: steps.length },
+                  { id: 'settings', label: 'Settings', count: campaignSettings.senderEmails.length },
+                  { id: 'analytics', label: 'Analytics', count: campaignRunStatus.sent > 0 ? campaignRunStatus.sent : undefined }
+                ].map((tab) => {
+                  const isActive = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      onClick={() => setActiveTab(tab.id)}
+                      className={`relative h-full px-3 sm:px-4 flex items-center gap-2 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                        isActive
+                          ? 'text-blue-600'
+                          : 'text-slate-500 hover:text-slate-900'
+                      }`}
+                    >
+                      <span>{tab.label}</span>
+                      {tab.count !== undefined && (
+                        <span
+                          className={`hidden lg:inline-flex items-center justify-center px-1.5 py-0.5 text-[11px] rounded-full font-semibold tabular-nums ${
+                            isActive
+                              ? 'bg-blue-50 text-blue-600'
+                              : 'bg-slate-100 text-slate-500'
+                          }`}
+                        >
+                          {tab.count}
+                        </span>
+                      )}
+                      {isActive && (
+                        <span className="absolute bottom-0 left-0 right-0 h-[2.5px] bg-blue-600 rounded-t-full" />
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
+
+              {/* Right: Status & Primary Actions */}
+              <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+                <div className="hidden xl:flex items-center gap-2 text-xs text-slate-500 px-1">
+                  <span className="font-medium text-slate-700">{campaignStatus}</span>
+                  <span className="text-slate-300">·</span>
+                  <span>{saveState}</span>
+                </div>
+
+                <button
+                  onClick={() => flushCampaignSave(true)}
+                  disabled={isSavingCampaign}
+                  className="min-h-[40px] min-w-[40px] sm:min-w-0 inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl sm:rounded-lg text-xs sm:text-sm font-medium border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+                  title="Save campaign"
+                >
+                  <Save className="w-4 h-4 text-blue-600" />
+                  <span className="hidden sm:inline">{isSavingCampaign ? 'Saving...' : 'Save'}</span>
+                </button>
+
+                <button
+                  onClick={handleLaunchToggle}
+                  disabled={isLaunching}
+                  className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 sm:px-4 py-2 rounded-xl sm:rounded-lg text-xs sm:text-sm font-semibold shadow-xs transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0 ${
+                    campaignStatus === 'Active'
+                      ? 'bg-amber-500 hover:bg-amber-600 text-white'
+                      : campaignStatus === 'Completed'
+                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                      : 'bg-blue-600 hover:bg-blue-700 text-white shadow-blue-600/15'
+                  }`}
+                >
+                  <Rocket className="w-4 h-4 shrink-0" />
+                  <span>
+                    {isLaunching
+                      ? '...'
+                      : campaignStatus === 'Active'
+                      ? 'Pause'
+                      : campaignStatus === 'Paused' && campaignRunStatus.pending > 0
+                      ? 'Resume'
+                      : campaignStatus === 'Completed'
+                      ? 'Relaunch'
+                      : 'Launch'}
+                  </span>
+                </button>
+
+                <button
+                  onClick={() => setActiveTab('settings')}
+                  className={`hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    activeTab === 'settings'
+                      ? 'bg-blue-50 border-blue-300 text-blue-700'
+                      : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50 hover:border-slate-300'
+                  }`}
+                >
+                  <Settings className="w-4 h-4" />
+                  <span>Settings</span>
+                </button>
               </div>
             </div>
 
-            {/* Center: Primary Navigation Tabs */}
-            <nav className="flex items-center h-full gap-1 sm:gap-2">
+            {/* Mobile Campaign Tab Rail (< md) */}
+            <nav className="md:hidden grid grid-cols-4 border-t border-slate-100 bg-white">
               {[
                 { id: 'leads', label: 'Leads', count: leads.length },
                 { id: 'editor', label: 'Editor', count: steps.length },
                 { id: 'settings', label: 'Settings', count: campaignSettings.senderEmails.length },
-                { id: 'analytics', label: 'Analytics', count: campaignRunStatus.sent > 0 ? campaignRunStatus.sent : undefined }
+                { id: 'analytics', label: 'Stats', count: campaignRunStatus.sent > 0 ? campaignRunStatus.sent : undefined }
               ].map((tab) => {
                 const isActive = activeTab === tab.id;
                 return (
                   <button
                     key={tab.id}
                     onClick={() => setActiveTab(tab.id)}
-                    className={`relative h-full px-3 sm:px-4 flex items-center gap-2 text-sm font-medium transition-colors cursor-pointer ${
-                      isActive
-                        ? 'text-blue-600'
-                        : 'text-slate-500 hover:text-slate-900'
+                    className={`relative min-h-[42px] px-1 flex items-center justify-center gap-1 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      isActive ? 'text-blue-600' : 'text-slate-500'
                     }`}
                   >
                     <span>{tab.label}</span>
                     {tab.count !== undefined && (
-                      <span
-                        className={`hidden md:inline-flex items-center justify-center px-1.5 py-0.5 text-[11px] rounded-full font-semibold ${
-                          isActive
-                            ? 'bg-blue-50 text-blue-600'
-                            : 'bg-slate-100 text-slate-500'
-                        }`}
-                      >
-                        {tab.count}
-                      </span>
+                      <span className="text-[10px] tabular-nums opacity-75">({tab.count})</span>
                     )}
                     {isActive && (
-                      <span className="absolute bottom-0 left-0 right-0 h-[2.5px] bg-blue-600 rounded-t-full" />
+                      <span className="absolute bottom-0 left-3 right-3 h-[2.5px] bg-blue-600 rounded-t-full" />
                     )}
                   </button>
                 );
               })}
             </nav>
-
-            {/* Right: Status & Primary Actions */}
-            <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
-              <div className="hidden xl:flex items-center gap-2 text-xs text-slate-500 px-1">
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    campaignStatus === 'Active'
-                      ? 'bg-emerald-500 animate-pulse'
-                      : campaignStatus === 'Completed'
-                      ? 'bg-blue-500'
-                      : campaignStatus === 'Paused'
-                      ? 'bg-amber-500'
-                      : 'bg-slate-400'
-                  }`}
-                />
-                <span className="font-medium text-slate-700">{campaignStatus}</span>
-                <span className="text-slate-300">·</span>
-                <span>{saveState}</span>
-              </div>
-
-              <button
-                onClick={() => flushCampaignSave(true)}
-                disabled={isSavingCampaign}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 transition-colors cursor-pointer disabled:opacity-60"
-                title="Save campaign to PostgreSQL"
-              >
-                <Save className="w-4 h-4 text-blue-600" />
-                <span>{isSavingCampaign ? 'Saving...' : 'Save'}</span>
-              </button>
-
-              <button
-                onClick={handleLaunchToggle}
-                disabled={isLaunching}
-                className={`inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-lg text-sm font-medium shadow-xs transition-all cursor-pointer disabled:opacity-60 ${
-                  campaignStatus === 'Active'
-                    ? 'bg-amber-500 hover:bg-amber-600 text-white'
-                    : campaignStatus === 'Completed'
-                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                    : 'bg-blue-600 hover:bg-blue-700 text-white shadow-blue-600/15'
-                }`}
-              >
-                <Rocket className={`w-4 h-4 ${isLaunching ? 'animate-bounce' : ''}`} />
-                <span>
-                  {isLaunching
-                    ? 'Launching...'
-                    : campaignStatus === 'Active'
-                    ? 'Pause'
-                    : campaignStatus === 'Paused' && campaignRunStatus.pending > 0
-                    ? 'Resume'
-                    : campaignStatus === 'Completed'
-                    ? 'Relaunch'
-                    : 'Launch'}
-                </span>
-              </button>
-
-              <button
-                onClick={() => setActiveTab('settings')}
-                className={`hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium border transition-colors cursor-pointer ${
-                  activeTab === 'settings'
-                    ? 'bg-blue-50 border-blue-300 text-blue-700'
-                    : 'text-slate-700 bg-white border-slate-200 hover:bg-slate-50 hover:border-slate-300'
-                }`}
-              >
-                <Settings className="w-4 h-4" />
-                <span>Settings</span>
-              </button>
-            </div>
           </header>
         ) : (
-          <header className="bg-white border-b border-slate-200 px-6 py-3.5 shadow-xs flex justify-between items-center gap-4 shrink-0">
-            <h2 className="text-base font-bold text-slate-900 capitalize">Route: {currentPath}</h2>
-            <div className="flex items-center gap-3">
-              <div className="flex items-center gap-2 text-xs font-semibold bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200 text-slate-800">
-                <span>Active Sender:</span>
+          <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 px-3.5 sm:px-6 h-13 sm:h-14 flex justify-between items-center gap-2.5 shrink-0 pt-safe">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="lg:hidden w-8 h-8 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-600 text-white font-extrabold text-sm flex items-center justify-center shrink-0">
+                U
+              </div>
+              <h2 className="text-sm sm:text-base font-bold text-slate-900 truncate">{currentPageTitle}</h2>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0 min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-medium bg-slate-50 px-2 sm:px-3 py-1 rounded-xl border border-slate-200 text-slate-700 min-w-0">
+                <span className="hidden sm:inline text-slate-500 whitespace-nowrap">Sender:</span>
                 <select
                   value={activeAccountEmail}
                   onChange={(e) => setActiveAccountEmail(e.target.value)}
-                  className="bg-white text-slate-900 font-bold px-2 py-1 rounded text-xs outline-none cursor-pointer border border-slate-200"
+                  aria-label="Active Sender"
+                  className="bg-transparent text-slate-900 font-semibold text-xs outline-none cursor-pointer max-w-[140px] sm:max-w-[230px] truncate"
                 >
                   {inboxes.map(acc => (
                     <option key={acc.email} value={acc.email}>{acc.email}</option>
@@ -2791,20 +2833,26 @@ export default function App() {
           </header>
         )}
 
-        {/* Scrollable Content Viewport */}
-        <div className="flex-1 overflow-y-auto p-6 flex flex-col gap-6">
+        {/* Scrollable Content Viewport (edge-to-edge for Unibox on phones, bottom-cleared for mobile tab bar) */}
+        <div
+          className={`flex-1 flex flex-col min-h-0 ${
+            currentPath === '/unibox'
+              ? 'overflow-hidden p-0 sm:p-3 lg:p-5 pb-[60px] lg:pb-5'
+              : 'overflow-y-auto p-3.5 sm:p-5 lg:p-6 gap-5 sm:gap-6 pb-24 lg:pb-8'
+          }`}
+        >
 
           {/* ======================================================== */}
           {/* ROUTE: /campaigns (CAMPAIGNS LIST & CREATE VIEW) */}
           {/* ======================================================== */}
           {currentPath === '/campaigns' && activeCampaignId === null && (
-            <div className="max-w-6xl mx-auto w-full flex flex-col gap-6">
-              <div className="flex justify-between items-center bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
+            <div className="max-w-6xl mx-auto w-full flex flex-col gap-5 sm:gap-6">
+              <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-4 bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-xs">
                 <div>
-                  <h2 className="text-xl font-bold text-slate-900">Campaigns Management</h2>
+                  <h2 className="text-lg sm:text-xl font-bold text-slate-900">Campaigns Management</h2>
                   <p className="text-xs text-slate-500 mt-0.5">Create multiple outreach campaigns, configure sending schedules, and launch sequences.</p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 w-full sm:w-auto">
                   <button
                     onClick={() => fetchCampaignsFromBackend({ silent: false })}
                     disabled={isSyncingCampaigns}
@@ -2851,7 +2899,7 @@ export default function App() {
                         triggerToast(err?.message || 'Failed to save new campaign to database', 'error');
                       }
                     }}
-                    className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-2 cursor-pointer shadow-sm"
+                    className="flex-1 sm:flex-initial min-h-[44px] bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center justify-center gap-2 cursor-pointer shadow-sm whitespace-nowrap"
                   >
                     <Plus className="w-4 h-4" /> Create Campaign
                   </button>
@@ -3161,10 +3209,79 @@ export default function App() {
                 </div>
               )}
 
-              {/* TAB 1: LEADS TABLE */}
+              {/* TAB 1: LEADS LIST (Mobile Stacked Cards + Desktop Table) */}
               {activeTab === 'leads' && (
                 <div className="bg-white border border-slate-200/90 rounded-2xl shadow-xs overflow-hidden">
-                  <div className="overflow-x-auto">
+                  {/* Mobile Leads Card List (< 768px) */}
+                  <div className="md:hidden divide-y divide-slate-100">
+                    {filteredLeads.length === 0 ? (
+                      <div className="py-10 px-4 text-center text-slate-500 text-xs">
+                        No leads match the current search or filter. Tap <strong>Add Leads</strong> to import contacts.
+                      </div>
+                    ) : (
+                      filteredLeads.map((lead) => {
+                        const isSelected = selectedLeadIds.includes(Number(lead.id));
+                        const delivery = campaignRunStatus.leadStatuses?.[lead.email.trim()];
+                        const fullName = [lead.firstName, lead.lastName].filter(Boolean).join(' ').trim();
+                        return (
+                          <div
+                            key={lead.id}
+                            className={`p-3.5 flex items-start gap-3 transition-colors ${isSelected ? 'bg-blue-50/50' : ''}`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => toggleSelectLead(Number(lead.id))}
+                              className="pt-0.5 text-slate-400 hover:text-blue-600 cursor-pointer shrink-0"
+                              aria-label={`Select ${lead.email}`}
+                            >
+                              {isSelected ? <CheckSquare className="w-5 h-5 text-blue-600" /> : <Square className="w-5 h-5" />}
+                            </button>
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="text-sm font-semibold text-slate-900 truncate">
+                                    {fullName || lead.email}
+                                  </div>
+                                  {fullName && (
+                                    <div className="text-xs text-slate-600 truncate mt-0.5">{lead.email}</div>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  {delivery?.status === 'sent' ? (
+                                    <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-50 text-emerald-700">Sent</span>
+                                  ) : delivery?.status === 'sending' ? (
+                                    <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-blue-50 text-blue-700">Sending</span>
+                                  ) : delivery?.status === 'failed' ? (
+                                    <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-rose-50 text-rose-700">Failed</span>
+                                  ) : (
+                                    <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-100 text-slate-600">Ready</span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={(e) => handleDeleteLead(lead.id, e)}
+                                    className="h-8 w-8 flex items-center justify-center text-slate-400 hover:text-red-600 rounded-lg cursor-pointer"
+                                    aria-label={`Delete ${lead.email}`}
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              </div>
+                              {(lead.company || lead.jobTitle || lead.location) && (
+                                <div className="mt-1.5 text-[11px] text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                  {lead.company && <span className="font-medium text-slate-700">{lead.company}</span>}
+                                  {lead.jobTitle && <span>· {lead.jobTitle}</span>}
+                                  {lead.location && <span>· {lead.location}</span>}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {/* Desktop Leads Table (>= 768px) */}
+                  <div className="hidden md:block overflow-x-auto">
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
@@ -3305,7 +3422,7 @@ export default function App() {
                           </div>
                         )}
 
-                        <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs flex flex-col gap-4">
+                        <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-xs flex flex-col gap-4">
                           <div className="flex flex-wrap items-center justify-between gap-3">
                             <div className="flex items-center gap-2">
                               <span className="px-2.5 py-1 rounded-md bg-blue-50 text-blue-700 text-xs font-bold uppercase">
@@ -4613,144 +4730,168 @@ export default function App() {
           {/* ROUTE: /code-composer */}
           {/* ======================================================== */}
           {currentPath === '/code-composer' && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              <div className="lg:col-span-6 bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-5">
-                <div className="flex items-center justify-between gap-4">
-                  <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                    <Code className="w-5 h-5 text-blue-600" /> Code Composer
-                  </h3>
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={activeTemplateId}
-                      onChange={(e) => handleSelectTemplate(e.target.value)}
-                      className="text-xs border border-slate-200 rounded-xl px-3 py-1.5 bg-white font-medium text-slate-700 outline-none"
-                    >
-                      {templates.map(t => (
-                        <option key={t.id} value={t.id}>{t.name}</option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      onClick={handleCreateTemplate}
-                      className="bg-blue-50 hover:bg-blue-100 text-blue-600 font-bold px-3 py-1.5 rounded-xl text-xs flex items-center gap-1 cursor-pointer transition"
-                      title="Create new template"
-                    >
-                      <Plus className="w-3.5 h-3.5" /> New Template
-                    </button>
-                    {templates.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={(e) => handleDeleteTemplate(activeTemplateId, e)}
-                        className="text-red-500 hover:text-red-700 p-1.5 rounded-xl text-xs cursor-pointer"
-                        title="Delete current template"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <input
-                  type="text"
-                  value={studioSubject}
-                  onChange={(e) => setStudioSubject(e.target.value)}
-                  placeholder="Subject line with merge tags or spintax"
-                  className="w-full border border-slate-200 rounded-xl p-3 text-xs outline-none font-semibold text-slate-800"
-                />
-                <textarea
-                  rows={12}
-                  value={studioCodeBody}
-                  onChange={(e) => setStudioCodeBody(e.target.value)}
-                  placeholder="HTML email body..."
-                  className="w-full border border-slate-200 rounded-xl p-3 text-xs font-mono outline-none text-slate-800"
-                />
-                <div className="flex items-center gap-3">
-                  <button
-                    onClick={() => {
-                      setIsReviewing(true);
-                      setTimeout(() => {
-                        setReviewResult({ score: 100, passed: ['Merge tags present', 'Valid HTML structure'] });
-                        setIsReviewing(false);
-                        triggerToast('Code review passed with 100/100 score!', 'success');
-                      }, 600);
-                    }}
-                    className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-5 py-2.5 rounded-xl text-xs w-fit cursor-pointer"
-                  >
-                    {isReviewing ? 'Analyzing...' : 'Run Code Review'}
-                  </button>
-
-                  <button
-                    onClick={async () => {
-                      const testEmail = prompt('Enter recipient test email address:', 'shaka.ahmadd@gmail.com');
-                      if (!testEmail) return;
-                      try {
-                        console.log(`[Frontend] Sending test email request to /api/email/test for recipient: ${testEmail}`);
-                        const res = await fetch('/api/email/test', {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({
-                            sender: activeAccountEmail,
-                            recipient: testEmail,
-                            subject: studioSubject,
-                            message: resolvedStudioBody
-                          })
-                        });
-                        const data = await res.json();
-                        if (res.ok && data.success) {
-                          console.log(`[Frontend] Test email request status: success (${res.status})`);
-                          triggerToast(`Test email successfully sent to ${testEmail} from ${activeAccountEmail} and synced to Unibox!`, 'success');
-                        } else {
-                          const safeErr = data.error || 'Unknown server error';
-                          console.error(`[Frontend] Test email request failed status: ${res.status}, error: ${safeErr}`);
-                          triggerToast(`Failed to send test email: ${safeErr}`, 'error');
-                        }
-                      } catch (err: any) {
-                        const safeErr = err.message || 'Network error';
-                        console.error(`[Frontend] Test email network error: ${safeErr}`);
-                        triggerToast(`Failed to send test email: ${safeErr}`, 'error');
-                      }
-                    }}
-                    className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-5 py-2.5 rounded-xl text-xs w-fit cursor-pointer flex items-center gap-1.5"
-                  >
-                    <Send className="w-3.5 h-3.5" /> Send Test Email
-                  </button>
-                </div>
+            <div className="flex flex-col gap-4">
+              {/* Mobile Tab Switcher: Code vs Live Preview */}
+              <div className="lg:hidden grid grid-cols-2 p-1 bg-slate-200/70 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setMobileCodeTab('code')}
+                  className={`min-h-[40px] rounded-lg text-xs font-semibold transition cursor-pointer ${
+                    mobileCodeTab === 'code' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  HTML Editor
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMobileCodeTab('preview')}
+                  className={`min-h-[40px] rounded-lg text-xs font-semibold transition cursor-pointer ${
+                    mobileCodeTab === 'preview' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  Live Preview
+                </button>
               </div>
 
-              <div className="lg:col-span-6 bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-5">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                    <Eye className="w-5 h-5 text-blue-600" /> Live Visual Preview
-                  </h3>
-                  <div className="flex items-center bg-slate-100 p-1 rounded-xl">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6">
+                <div className={`${mobileCodeTab === 'code' ? 'flex' : 'hidden lg:flex'} lg:col-span-6 bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-xs flex-col gap-4 sm:gap-5`}>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                      <Code className="w-5 h-5 text-blue-600 shrink-0" /> Code Composer
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={activeTemplateId}
+                        onChange={(e) => handleSelectTemplate(e.target.value)}
+                        className="flex-1 sm:flex-initial min-h-[40px] text-xs border border-slate-200 rounded-xl px-3 py-1.5 bg-white font-medium text-slate-700 outline-none"
+                      >
+                        {templates.map(t => (
+                          <option key={t.id} value={t.id}>{t.name}</option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={handleCreateTemplate}
+                        className="min-h-[40px] bg-blue-50 hover:bg-blue-100 text-blue-600 font-bold px-3 py-1.5 rounded-xl text-xs flex items-center gap-1 cursor-pointer transition whitespace-nowrap shrink-0"
+                        title="Create new template"
+                      >
+                        <Plus className="w-3.5 h-3.5" /> New
+                      </button>
+                      {templates.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={(e) => handleDeleteTemplate(activeTemplateId, e)}
+                          className="min-h-[40px] min-w-[40px] flex items-center justify-center text-red-500 hover:text-red-700 rounded-xl text-xs cursor-pointer hover:bg-rose-50"
+                          title="Delete current template"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <input
+                    type="text"
+                    value={studioSubject}
+                    onChange={(e) => setStudioSubject(e.target.value)}
+                    placeholder="Subject line with merge tags or spintax"
+                    className="w-full border border-slate-200 rounded-xl p-3 text-xs outline-none font-semibold text-slate-800"
+                  />
+                  <textarea
+                    rows={12}
+                    value={studioCodeBody}
+                    onChange={(e) => setStudioCodeBody(e.target.value)}
+                    placeholder="HTML email body..."
+                    className="w-full border border-slate-200 rounded-xl p-3 text-xs font-mono outline-none text-slate-800"
+                  />
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <button
-                      onClick={() => setPreviewMode('desktop')}
-                      className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
-                        previewMode === 'desktop' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-900'
-                      }`}
+                      onClick={() => {
+                        setIsReviewing(true);
+                        setTimeout(() => {
+                          setReviewResult({ score: 100, passed: ['Merge tags present', 'Valid HTML structure'] });
+                          setIsReviewing(false);
+                          triggerToast('Code review passed with 100/100 score!', 'success');
+                        }, 600);
+                      }}
+                      className="flex-1 sm:flex-initial min-h-[44px] bg-blue-600 hover:bg-blue-700 text-white font-bold px-5 py-2.5 rounded-xl text-xs cursor-pointer whitespace-nowrap"
                     >
-                      Desktop
+                      {isReviewing ? 'Analyzing...' : 'Run Code Review'}
                     </button>
+
                     <button
-                      onClick={() => setPreviewMode('mobile')}
-                      className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
-                        previewMode === 'mobile' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-900'
-                      }`}
+                      onClick={async () => {
+                        const testEmail = prompt('Enter recipient test email address:', 'shaka.ahmadd@gmail.com');
+                        if (!testEmail) return;
+                        try {
+                          console.log(`[Frontend] Sending test email request to /api/email/test for recipient: ${testEmail}`);
+                          const res = await fetch('/api/email/test', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                              sender: activeAccountEmail,
+                              recipient: testEmail,
+                              subject: studioSubject,
+                              message: resolvedStudioBody
+                            })
+                          });
+                          const data = await res.json();
+                          if (res.ok && data.success) {
+                            console.log(`[Frontend] Test email request status: success (${res.status})`);
+                            triggerToast(`Test email successfully sent to ${testEmail} from ${activeAccountEmail} and synced to Unibox!`, 'success');
+                          } else {
+                            const safeErr = data.error || 'Unknown server error';
+                            console.error(`[Frontend] Test email request failed status: ${res.status}, error: ${safeErr}`);
+                            triggerToast(`Failed to send test email: ${safeErr}`, 'error');
+                          }
+                        } catch (err: any) {
+                          const safeErr = err.message || 'Network error';
+                          console.error(`[Frontend] Test email network error: ${safeErr}`);
+                          triggerToast(`Failed to send test email: ${safeErr}`, 'error');
+                        }
+                      }}
+                      className="flex-1 sm:flex-initial min-h-[44px] bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-5 py-2.5 rounded-xl text-xs cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap"
                     >
-                      Mobile
+                      <Send className="w-3.5 h-3.5" /> Send Test
                     </button>
                   </div>
                 </div>
 
-                <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 min-h-[380px] flex items-center justify-center overflow-auto">
-                  <div className={`transition-all duration-300 ${previewMode === 'mobile' ? 'w-[375px] border-8 border-slate-800 rounded-3xl shadow-xl overflow-hidden bg-white my-auto' : 'w-full bg-white p-6 rounded-xl shadow-xs border border-slate-200'}`}>
-                    {previewMode === 'mobile' && (
-                      <div className="h-6 bg-slate-800 flex items-center justify-center">
-                        <div className="w-20 h-3 bg-slate-900 rounded-full"></div>
+                <div className={`${mobileCodeTab === 'preview' ? 'flex' : 'hidden lg:flex'} lg:col-span-6 bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-xs flex-col gap-4 sm:gap-5`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                      <Eye className="w-5 h-5 text-blue-600 shrink-0" /> Live Visual Preview
+                    </h3>
+                    <div className="flex items-center bg-slate-100 p-1 rounded-xl">
+                      <button
+                        onClick={() => setPreviewMode('desktop')}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                          previewMode === 'desktop' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-900'
+                        }`}
+                      >
+                        Desktop
+                      </button>
+                      <button
+                        onClick={() => setPreviewMode('mobile')}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                          previewMode === 'mobile' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-900'
+                        }`}
+                      >
+                        Mobile
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 sm:p-4 min-h-[360px] flex items-center justify-center overflow-auto">
+                    <div className={`transition-all duration-300 max-w-full ${previewMode === 'mobile' ? 'w-full sm:w-[375px] border-4 sm:border-8 border-slate-800 rounded-3xl shadow-xl overflow-hidden bg-white my-auto' : 'w-full bg-white p-4 sm:p-6 rounded-xl shadow-xs border border-slate-200'}`}>
+                      {previewMode === 'mobile' && (
+                        <div className="h-6 bg-slate-800 flex items-center justify-center">
+                          <div className="w-20 h-3 bg-slate-900 rounded-full"></div>
+                        </div>
+                      )}
+                      <div className="p-4 sm:p-5 overflow-x-auto">
+                        <div dangerouslySetInnerHTML={{ __html: resolvedStudioBody }}></div>
                       </div>
-                    )}
-                    <div className="p-5">
-                      <div dangerouslySetInnerHTML={{ __html: resolvedStudioBody }}></div>
                     </div>
                   </div>
                 </div>
@@ -4942,32 +5083,32 @@ export default function App() {
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
                   <button
                     type="button"
                     onClick={() => {
                       setUniboxFolder('sent');
                       navigateTo('/unibox');
                     }}
-                    className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    className="flex-1 sm:flex-initial min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                   >
-                    <InboxIcon className="w-3.5 h-3.5" /> View Unibox Sent
+                    <InboxIcon className="w-3.5 h-3.5" /> Unibox Sent
                   </button>
                   <button
                     type="button"
                     onClick={() => navigateTo('/sending-inboxes')}
-                    className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    className="flex-1 sm:flex-initial min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                   >
-                    <Server className="w-3.5 h-3.5" /> Manage Inboxes
+                    <Server className="w-3.5 h-3.5" /> Inboxes
                   </button>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 items-start">
                 {/* Main Composer Column */}
                 <form
                   onSubmit={handleSendSingleEmail}
-                  className="lg:col-span-8 bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-4"
+                  className="lg:col-span-8 bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-xs flex flex-col gap-4"
                 >
                   {composeError && (
                     <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-center gap-2">
@@ -5222,8 +5363,8 @@ export default function App() {
           {/* ROUTE: /sending-inboxes */}
           {/* ======================================================== */}
           {currentPath === '/sending-inboxes' && (
-            <div className="max-w-7xl mx-auto w-full flex flex-col gap-6 pb-12">
-              <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col gap-5">
+            <div className="max-w-7xl mx-auto w-full flex flex-col gap-5 sm:gap-6 pb-12">
+              <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-xs flex flex-col gap-5">
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                   <div>
                     <h3 className="text-lg font-bold text-slate-900 flex items-center gap-2">
@@ -5484,7 +5625,7 @@ export default function App() {
                               onChange={(e) => setNewInboxFolderName(e.target.value)}
                               placeholder="Folder name (e.g. National Uni - 15 Inboxes)"
                               maxLength={80}
-                              className="flex-1 min-w-[220px] px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-slate-900"
+                              className="w-full sm:flex-1 sm:min-w-[220px] min-h-[40px] sm:min-h-0 px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white text-slate-900"
                             />
                             <div className="flex items-center gap-1.5">
                               {(['blue', 'emerald', 'amber', 'rose', 'violet', 'slate'] as const).map((c) => (
@@ -6015,9 +6156,9 @@ export default function App() {
                 })()}
               </div>
 
-              {/* Sticky Floating Action Bar: Always visible the moment you tick any mailbox checkbox */}
+              {/* Sticky Floating Action Bar: lifted above mobile bottom navigation on phones */}
               {selectedInboxEmailsForBulk.length > 0 && (
-                <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 w-[94vw] max-w-3xl bg-slate-900 text-white rounded-2xl shadow-2xl border border-slate-700 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="fixed bottom-[72px] lg:bottom-5 left-1/2 -translate-x-1/2 z-40 w-[94vw] max-w-3xl bg-slate-900 text-white rounded-2xl shadow-2xl border border-slate-700 px-3.5 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
                   <div className="flex items-center gap-2.5 text-xs">
                     <span className="px-2.5 py-1 rounded-lg bg-blue-600 text-white font-bold tabular-nums">
                       {selectedInboxEmailsForBulk.length} selected
@@ -6085,7 +6226,7 @@ export default function App() {
                         <select
                           value={bulkAssignTargetFolderId}
                           onChange={(e) => setBulkAssignTargetFolderId(e.target.value)}
-                          className="px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-600 text-white text-xs font-semibold min-w-[170px]"
+                          className="w-full sm:w-auto sm:min-w-[170px] min-h-[40px] sm:min-h-0 px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-600 text-white text-xs font-semibold"
                         >
                           <option value="">Unassigned (Remove from folder)</option>
                           {inboxFolders.map((f) => (
@@ -6299,19 +6440,19 @@ export default function App() {
                 <div className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-5 shadow-2xs flex flex-col justify-between gap-4">
                   <form onSubmit={handleVerifySingleEmail} className="flex flex-col gap-2">
                     <label className="text-xs font-bold text-slate-800">Verify Single Email (Live MX + SMTP Probe)</label>
-                    <div className="flex gap-2">
+                    <div className="flex flex-col sm:flex-row gap-2">
                       <input
                         type="email"
                         required
                         value={singleVerifyEmail}
                         onChange={(e) => setSingleVerifyEmail(e.target.value)}
                         placeholder="Enter email address, e.g. name@university.edu"
-                        className="flex-1 px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:bg-white focus:border-blue-500"
+                        className="flex-1 min-h-[44px] sm:min-h-0 px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:bg-white focus:border-blue-500"
                       />
                       <button
                         type="submit"
                         disabled={isVerifyingBatch}
-                        className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs cursor-pointer disabled:opacity-60 shrink-0"
+                        className="w-full sm:w-auto min-h-[44px] sm:min-h-0 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs cursor-pointer disabled:opacity-60 shrink-0"
                       >
                         Verify Email
                       </button>
@@ -6767,18 +6908,21 @@ export default function App() {
             setShowAddLeadModal(false);
             setAddLeadMode('finder');
           }}
-          className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="bg-white rounded-3xl border border-slate-200/90 shadow-2xl max-w-[820px] w-full p-6 sm:p-8 relative animate-fade-in"
+            className="bg-white rounded-t-3xl sm:rounded-3xl border border-slate-200/90 shadow-2xl max-w-[820px] w-full max-h-[92dvh] sm:max-h-[90vh] overflow-y-auto p-5 sm:p-8 pb-safe sm:pb-8 relative animate-sheet-up sm:animate-fade-in"
           >
+            <div className="sm:hidden flex justify-center -mt-2 mb-3">
+              <div className="w-10 h-1 rounded-full bg-slate-300" />
+            </div>
             <button
               onClick={() => {
                 setShowAddLeadModal(false);
                 setAddLeadMode('finder');
               }}
-              className="absolute top-5 right-5 p-2 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
+              className="absolute top-4 sm:top-5 right-4 sm:right-5 h-9 w-9 flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
@@ -7124,8 +7268,8 @@ export default function App() {
               </div>
             </div>
 
-            <div className="bg-slate-50 rounded-2xl p-4 flex justify-center">
-              <div className={`bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden transition-all ${stepPreviewDevice === 'mobile' ? 'w-[340px]' : 'w-full'}`}>
+            <div className="bg-slate-50 rounded-2xl p-3 sm:p-4 flex justify-center">
+              <div className={`bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden transition-all max-w-full ${stepPreviewDevice === 'mobile' ? 'w-full sm:w-[340px]' : 'w-full'}`}>
                 <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/70 text-xs flex flex-col gap-1">
                   <div><span className="text-slate-400 font-semibold">From:</span> <span className="font-semibold text-slate-800">{campaignSettings.senderEmails[0] || activeAccountEmail}</span></div>
                   <div><span className="text-slate-400 font-semibold">To:</span> <span className="font-semibold text-slate-800">{previewContent.recipientEmail}</span></div>
@@ -7143,6 +7287,167 @@ export default function App() {
                   )}
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* MOBILE FIXED BOTTOM TAB BAR (< lg only, thumb-zone ergonomic nav)   */}
+      {/* =================================================================== */}
+      <nav
+        aria-label="Mobile navigation"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200/90 pb-safe shadow-[0_-4px_20px_rgba(15,23,42,0.06)]"
+      >
+        <div className="grid grid-cols-5 h-[60px] items-center px-1">
+          {[
+            { path: '/campaigns', label: 'Campaigns', icon: Layers, onClick: () => navigateTo('/campaigns') },
+            { path: '/unibox', label: 'Unibox', icon: InboxIcon, onClick: () => navigateTo('/unibox') },
+            { path: '/email-warmup', label: 'Warmup', icon: Flame, onClick: () => navigateTo('/email-warmup') },
+            { path: '/sending-inboxes', label: 'Inboxes', icon: Server, onClick: () => navigateTo('/sending-inboxes') }
+          ].map((item) => {
+            const Icon = item.icon;
+            const active = currentPath === item.path && !isMobileMoreOpen;
+            return (
+              <button
+                key={item.path}
+                type="button"
+                onClick={item.onClick}
+                className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl transition-colors cursor-pointer ${
+                  active ? 'text-blue-600' : 'text-slate-500 active:text-slate-900'
+                }`}
+              >
+                <Icon className={`w-5 h-5 ${active ? 'stroke-[2.3]' : 'stroke-[1.9]'}`} />
+                <span className={`text-[10px] tracking-tight leading-none ${active ? 'font-bold' : 'font-medium'}`}>
+                  {item.label}
+                </span>
+              </button>
+            );
+          })}
+
+          {(() => {
+            const isMoreRoute =
+              currentPath === '/send-email' ||
+              currentPath === '/code-composer' ||
+              currentPath === '/lead-validator';
+            const active = isMobileMoreOpen || isMoreRoute;
+            return (
+              <button
+                type="button"
+                onClick={() => setIsMobileMoreOpen((v) => !v)}
+                className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl transition-colors cursor-pointer ${
+                  active ? 'text-blue-600' : 'text-slate-500 active:text-slate-900'
+                }`}
+                aria-expanded={isMobileMoreOpen}
+                aria-label="More pages"
+              >
+                <Menu className={`w-5 h-5 ${active ? 'stroke-[2.3]' : 'stroke-[1.9]'}`} />
+                <span className={`text-[10px] tracking-tight leading-none ${active ? 'font-bold' : 'font-medium'}`}>
+                  More
+                </span>
+              </button>
+            );
+          })()}
+        </div>
+      </nav>
+
+      {/* =================================================================== */}
+      {/* MOBILE SLIDE-UP "MORE" BOTTOM SHEET                                 */}
+      {/* =================================================================== */}
+      {isMobileMoreOpen && (
+        <div
+          className="lg:hidden fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-xs flex items-end"
+          onClick={() => setIsMobileMoreOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full bg-white rounded-t-3xl shadow-2xl border-t border-slate-200 px-4 pt-2 pb-safe animate-sheet-up max-h-[85dvh] overflow-y-auto"
+          >
+            {/* Drag handle */}
+            <div className="w-10 h-1.5 bg-slate-300 rounded-full mx-auto my-2" />
+
+            <div className="flex items-center justify-between px-1 pb-3 border-b border-slate-100">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Outreach Studio</h3>
+                <p className="text-xs text-slate-500">University-Tutors · All tools</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsMobileMoreOpen(false)}
+                className="min-h-[40px] min-w-[40px] rounded-full bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer"
+                aria-label="Close menu"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="py-3 space-y-1.5">
+              {[
+                {
+                  path: '/send-email',
+                  title: 'Compose Email',
+                  subtitle: 'Send a one-off email from any inbox or alias',
+                  icon: PenSquare,
+                  tone: 'bg-blue-50 text-blue-600',
+                  onClick: () => {
+                    setIsMobileMoreOpen(false);
+                    openSendEmailPage();
+                  }
+                },
+                {
+                  path: '/code-composer',
+                  title: 'Code Composer',
+                  subtitle: 'Edit HTML email templates with mobile preview',
+                  icon: Code,
+                  tone: 'bg-indigo-50 text-indigo-600',
+                  onClick: () => navigateTo('/code-composer')
+                },
+                {
+                  path: '/lead-validator',
+                  title: 'Lead Validator',
+                  subtitle: 'Verify email syntax, DNS MX, and SMTP RCPT',
+                  icon: ShieldCheck,
+                  tone: 'bg-emerald-50 text-emerald-600',
+                  onClick: () => navigateTo('/lead-validator')
+                }
+              ].map((item) => {
+                const Icon = item.icon;
+                const active = currentPath === item.path;
+                return (
+                  <button
+                    key={item.path}
+                    type="button"
+                    onClick={item.onClick}
+                    className={`w-full min-h-[60px] px-3 py-2.5 rounded-2xl flex items-center gap-3 text-left transition cursor-pointer ${
+                      active ? 'bg-blue-50/90 border border-blue-200' : 'hover:bg-slate-50 active:bg-slate-100 border border-transparent'
+                    }`}
+                  >
+                    <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${item.tone}`}>
+                      <Icon className="w-5 h-5" />
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className={`text-sm font-semibold ${active ? 'text-blue-700' : 'text-slate-900'}`}>{item.title}</div>
+                      <div className="text-xs text-slate-500 truncate">{item.subtitle}</div>
+                    </div>
+                    <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="pt-2 pb-5 border-t border-slate-100">
+              <div className="text-[11px] font-semibold text-slate-500 px-1 mb-2">Active Sending Mailbox</div>
+              <select
+                value={activeAccountEmail}
+                onChange={(e) => setActiveAccountEmail(e.target.value)}
+                className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 font-semibold text-sm outline-none"
+              >
+                {inboxes.map((acc) => (
+                  <option key={acc.email} value={acc.email}>
+                    {acc.email}
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
         </div>

@@ -36,7 +36,9 @@ import {
   CornerUpLeft,
   CheckSquare,
   Square,
-  RotateCcw
+  RotateCcw,
+  Menu,
+  ArrowLeft
 } from 'lucide-react';
 
 export interface UniboxAttachmentMeta {
@@ -416,6 +418,10 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
   const [expandedAccounts, setExpandedAccounts] = useState<Record<string, boolean>>({});
   const [customFoldersOpen, setCustomFoldersOpen] = useState(true);
   const [collapsedDateGroups, setCollapsedDateGroups] = useState<Record<string, boolean>>({});
+
+  // Mobile phone-native navigation state (< 1024px)
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list');
 
   // Data state
   const [favoritesCounts, setFavoritesCounts] = useState({
@@ -1115,6 +1121,8 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
     setActiveAccount(email);
     setActiveFolder(folder);
     setCheckedIds(new Set());
+    setMobileSidebarOpen(false);
+    setMobilePane('list');
   };
 
   const selectFavoriteView = (view: FavoriteView) => {
@@ -1122,23 +1130,36 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
     setActiveAccount('All Mailboxes');
     setActiveFolder('inbox');
     setCheckedIds(new Set());
+    setMobileSidebarOpen(false);
+    setMobilePane('list');
   };
 
   const targetIds = getTargetIds();
   const hasSelection = targetIds.length > 0;
 
   return (
-    <div className={`${darkMode ? 'dark' : ''} flex-1 flex flex-col min-h-0 overflow-hidden rounded-xl border border-slate-200 dark:border-[#2c2c34] bg-white dark:bg-[#141417] text-slate-900 dark:text-[#e4e4e7] shadow-xs`}>
+    <div className={`${darkMode ? 'dark' : ''} flex-1 flex flex-col min-h-0 overflow-hidden rounded-none sm:rounded-xl border-y sm:border border-slate-200 dark:border-[#2c2c34] bg-white dark:bg-[#141417] text-slate-900 dark:text-[#e4e4e7] shadow-xs`}>
       {/* ============================================================ */}
-      {/* TOP COMMAND BAR (eM Client Desktop Ribbon)                   */}
+      {/* TOP COMMAND BAR (Desktop Ribbon + Mobile Compact Toolbar)    */}
       {/* ============================================================ */}
-      <div className="h-12 shrink-0 px-3 flex items-center justify-between gap-2 border-b border-slate-200 dark:border-[#2c2c34] bg-slate-50 dark:bg-[#1b1b1f] overflow-x-auto">
-        {/* Left: + New, Refresh, Sync Errors */}
+      <div className="shrink-0 border-b border-slate-200 dark:border-[#2c2c34] bg-slate-50 dark:bg-[#1b1b1f]">
+        <div className="h-12 px-2.5 sm:px-3 flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
+        {/* Left: Mobile Folders Menu + New + Refresh + Sync Errors + Desktop Actions */}
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
+            onClick={() => setMobileSidebarOpen(true)}
+            className="lg:hidden h-9 w-9 rounded-lg flex items-center justify-center text-slate-700 dark:text-zinc-200 hover:bg-slate-200/70 dark:hover:bg-[#2a2a32] transition cursor-pointer shrink-0"
+            aria-label="Open folders and mailboxes"
+            title="Folders & Mailboxes"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+
+          <button
+            type="button"
             onClick={() => openComposeModal()}
-            className="h-8 px-3 rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+            className="h-9 lg:h-8 px-3 rounded-lg lg:rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
             <span>New</span>
@@ -1149,10 +1170,10 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
             onClick={() => handleSync(!activeView && activeAccount !== 'All Mailboxes' && activeAccount !== 'Aliases Only' ? activeAccount : undefined)}
             disabled={isSyncing}
             title={!activeView && activeAccount !== 'All Mailboxes' ? `Refresh ${activeAccount}` : 'Refresh all connected mailboxes'}
-            className="h-8 px-2.5 rounded-md text-xs font-medium text-slate-700 dark:text-zinc-200 hover:bg-slate-200/70 dark:hover:bg-[#2a2a32] flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+            className="h-9 lg:h-8 px-2.5 rounded-lg lg:rounded-md text-xs font-medium text-slate-700 dark:text-zinc-200 hover:bg-slate-200/70 dark:hover:bg-[#2a2a32] flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin text-amber-500' : ''}`} />
-            <span>{isSyncing ? 'Syncing' : 'Refresh'}</span>
+            <span className="hidden sm:inline">{isSyncing ? 'Syncing' : 'Refresh'}</span>
           </button>
 
           {syncErrors.length > 0 && (
@@ -1160,18 +1181,18 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => setShowSyncErrorsPopover((v) => !v)}
-                className="h-8 px-2 rounded-md text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 flex items-center gap-1 cursor-pointer tabular-nums whitespace-nowrap shrink-0"
+                className="h-9 lg:h-8 px-2 rounded-lg lg:rounded-md text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 flex items-center gap-1 cursor-pointer tabular-nums whitespace-nowrap shrink-0"
                 title="View IMAP sync errors"
               >
                 <AlertTriangle className="w-3.5 h-3.5" />
                 <span>{syncErrors.length}</span>
               </button>
               {showSyncErrorsPopover && (
-                <div className="absolute left-0 top-9 z-40 w-80 rounded-lg border border-slate-200 dark:border-[#34343e] bg-white dark:bg-[#202026] shadow-xl p-3 space-y-2">
+                <div className="fixed sm:absolute left-3 right-3 sm:left-0 sm:right-auto top-24 sm:top-9 z-50 sm:w-80 rounded-xl sm:rounded-lg border border-slate-200 dark:border-[#34343e] bg-white dark:bg-[#202026] shadow-xl p-3 space-y-2">
                   <div className="flex items-center justify-between text-xs font-semibold">
                     <span>Mailbox Connection Warnings</span>
-                    <button type="button" onClick={() => setShowSyncErrorsPopover(false)} className="p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-zinc-200 cursor-pointer">
-                      <X className="w-3.5 h-3.5" />
+                    <button type="button" onClick={() => setShowSyncErrorsPopover(false)} className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-zinc-200 cursor-pointer">
+                      <X className="w-4 h-4" />
                     </button>
                   </div>
                   <div className="space-y-1.5 max-h-56 overflow-y-auto">
@@ -1197,6 +1218,8 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
             </div>
           )}
 
+          {/* Desktop Message Action Ribbon (on mobile these live inside the Reader Top Bar) */}
+          <div className="hidden lg:flex items-center gap-1">
           <div className="w-px h-5 bg-slate-200 dark:bg-[#2f2f38] mx-1" />
 
           {/* Message Actions */}
@@ -1382,10 +1405,11 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
             <Trash2 className="w-3.5 h-3.5" />
             <span className="hidden xl:inline">{isTrashView ? 'Delete Forever' : 'Delete'}</span>
           </button>
+          </div>
         </div>
 
-        {/* Center: Global Search */}
-        <div className="flex-1 max-w-md min-w-[160px] mx-2">
+        {/* Center: Global Search (Desktop/Tablet inline) */}
+        <div className="hidden md:block flex-1 max-w-md min-w-[160px] mx-2">
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -1413,7 +1437,7 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
           <button
             type="button"
             onClick={onToggleAliasManager}
-            className={`h-8 px-2.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0 ${
+            className={`h-9 lg:h-8 px-2.5 rounded-lg lg:rounded-md text-xs font-medium flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0 ${
               showAliasManager
                 ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/40'
                 : 'text-slate-600 dark:text-zinc-300 hover:bg-slate-200/70 dark:hover:bg-[#2a2a32]'
@@ -1421,39 +1445,88 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
             title="Manage & Test Email Aliases"
           >
             <Layers className="w-3.5 h-3.5" />
-            <span className="hidden lg:inline">Aliases</span>
+            <span className="hidden sm:inline">Aliases</span>
           </button>
 
           <button
             type="button"
             onClick={() => setDarkMode((v) => !v)}
-            className="h-8 w-8 rounded-md flex items-center justify-center text-slate-600 dark:text-zinc-300 hover:bg-slate-200/70 dark:hover:bg-[#2a2a32] transition cursor-pointer shrink-0"
+            className="h-9 w-9 lg:h-8 lg:w-8 rounded-lg lg:rounded-md flex items-center justify-center text-slate-600 dark:text-zinc-300 hover:bg-slate-200/70 dark:hover:bg-[#2a2a32] transition cursor-pointer shrink-0"
             title={darkMode ? 'Switch Unibox to Light Mode' : 'Switch Unibox to Dark Mode'}
             aria-label="Toggle Unibox theme"
           >
             {darkMode ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
           </button>
         </div>
+        </div>
+
+        {/* Mobile Search Bar (shown on phones when viewing Message List) */}
+        {mobilePane === 'list' && (
+          <div className="md:hidden px-2.5 pb-2.5">
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 dark:text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search mail, senders, subjects..."
+                className="w-full h-10 pl-9 pr-9 rounded-xl text-sm bg-white dark:bg-[#141417] border border-slate-200 dark:border-[#2f2f38] text-slate-800 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 outline-none focus:border-amber-500/80 transition"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-zinc-200 cursor-pointer"
+                  aria-label="Clear search"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Optional Alias Manager Drawer (preserved from existing app) */}
       {showAliasManager && aliasManagerDrawer}
 
       {/* ============================================================ */}
-      {/* 3-PANE DESKTOP EMAIL CLIENT BODY                             */}
+      {/* 3-PANE DESKTOP / MASTER-DETAIL MOBILE EMAIL CLIENT BODY      */}
       {/* ============================================================ */}
-      <div className="flex-1 flex min-h-0 overflow-hidden">
+      <div className="flex-1 flex min-h-0 overflow-hidden relative">
+        {/* Mobile Slide-Over Backdrop */}
+        {mobileSidebarOpen && (
+          <div
+            className="lg:hidden fixed inset-0 z-40 bg-slate-950/55 backdrop-blur-[2px]"
+            onClick={() => setMobileSidebarOpen(false)}
+          />
+        )}
+
         {/* ---------------------------------------------------------- */}
-        {/* PANE 1: LEFT SIDEBAR (Favorites + Accounts Tree + Folders) */}
+        {/* PANE 1: LEFT SIDEBAR (Desktop Fixed / Mobile Slide-Over)   */}
         {/* ---------------------------------------------------------- */}
-        <aside className="w-64 shrink-0 border-r border-slate-200 dark:border-[#2c2c34] bg-slate-50/70 dark:bg-[#19191d] flex flex-col min-h-0">
+        <aside
+          className={`fixed inset-y-0 left-0 z-50 w-[84vw] max-w-[300px] lg:static lg:z-auto lg:w-64 shrink-0 border-r border-slate-200 dark:border-[#2c2c34] bg-slate-50 dark:bg-[#19191d] flex flex-col min-h-0 transition-transform duration-200 ease-out ${
+            mobileSidebarOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full lg:translate-x-0'
+          }`}
+        >
           {/* Sidebar Header + Quick Account Filter */}
-          <div className="px-3 py-2.5 border-b border-slate-200 dark:border-[#2a2a32] space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold tracking-tight text-slate-900 dark:text-zinc-100">Mail</span>
-              <span className="text-[11px] text-slate-400 dark:text-zinc-500 tabular-nums">
-                {visibleAccounts.length} account{visibleAccounts.length === 1 ? '' : 's'}
-              </span>
+          <div className="px-3 py-3 lg:py-2.5 border-b border-slate-200 dark:border-[#2a2a32] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-sm font-semibold tracking-tight text-slate-900 dark:text-zinc-100">Mailboxes</span>
+                <span className="text-[11px] text-slate-400 dark:text-zinc-500 tabular-nums">
+                  {visibleAccounts.length}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileSidebarOpen(false)}
+                className="lg:hidden h-8 w-8 rounded-lg flex items-center justify-center text-slate-500 dark:text-zinc-400 hover:bg-slate-200/70 dark:hover:bg-[#2a2a32] cursor-pointer"
+                aria-label="Close folders drawer"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
             {accountSummaries.length > 5 && (
               <div className="relative">
@@ -1698,6 +1771,8 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
                     setActiveView(null);
                     setActiveAccount('All Mailboxes');
                     setActiveFolder('aliases');
+                    setMobileSidebarOpen(false);
+                    setMobilePane('list');
                   }}
                   className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-[12.5px] transition cursor-pointer ${
                     !activeView && activeFolder === 'aliases'
@@ -1793,6 +1868,8 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
                               setActiveView(null);
                               setActiveAccount('All Mailboxes');
                               setActiveFolder(cf.slug);
+                              setMobileSidebarOpen(false);
+                              setMobilePane('list');
                             }}
                             className="flex-1 min-w-0 flex items-center gap-2 text-left truncate cursor-pointer"
                           >
@@ -1838,7 +1915,11 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
         {/* ---------------------------------------------------------- */}
         {/* PANE 2: MIDDLE COLUMN — GROUPED UNIFIED MESSAGE LIST       */}
         {/* ---------------------------------------------------------- */}
-        <section className="w-[340px] lg:w-[375px] shrink-0 border-r border-slate-200 dark:border-[#2c2c34] bg-white dark:bg-[#17171b] flex flex-col min-h-0">
+        <section
+          className={`${
+            mobilePane === 'detail' ? 'hidden lg:flex' : 'flex'
+          } w-full lg:w-[340px] xl:w-[375px] shrink-0 lg:border-r border-slate-200 dark:border-[#2c2c34] bg-white dark:bg-[#17171b] flex-col min-h-0`}
+        >
           {/* Primary / Other Tabs + Bulk Check + Filter */}
           <div className="h-10 shrink-0 px-3 border-b border-slate-200 dark:border-[#2a2a32] flex items-center justify-between gap-2">
             {showCategoryTabs ? (
@@ -2071,22 +2152,25 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
                           return (
                             <div
                               key={msg.id}
-                              onClick={() => setSelectedMessage(msg)}
-                              className={`group relative px-2.5 py-2.5 flex items-start gap-2.5 cursor-pointer transition-colors ${
+                              onClick={() => {
+                                setSelectedMessage(msg);
+                                setMobilePane('detail');
+                              }}
+                              className={`group relative px-3 py-3 lg:px-2.5 lg:py-2.5 flex items-start gap-2.5 cursor-pointer transition-colors ${
                                 isSelected
                                   ? 'bg-sky-50 dark:bg-[#262934]'
-                                  : 'hover:bg-slate-50 dark:hover:bg-[#1f1f26]'
+                                  : 'hover:bg-slate-50 dark:hover:bg-[#1f1f26] active:bg-slate-100 dark:active:bg-[#23232c]'
                               }`}
                             >
                               {/* Flag / Checkbox Column */}
-                              <div className="flex flex-col items-center gap-1.5 pt-0.5 shrink-0 w-4">
+                              <div className="flex flex-col items-center gap-2 lg:gap-1.5 pt-0.5 shrink-0 w-5 lg:w-4">
                                 <button
                                   type="button"
                                   onClick={(e) => toggleOneChecked(msg.id, e)}
-                                  className={`${isChecked ? 'opacity-100 text-amber-500' : 'opacity-0 group-hover:opacity-100 text-slate-400 dark:text-zinc-500'} transition-opacity cursor-pointer`}
+                                  className={`${isChecked ? 'opacity-100 text-amber-500' : 'opacity-65 lg:opacity-0 lg:group-hover:opacity-100 text-slate-400 dark:text-zinc-500'} transition-opacity cursor-pointer`}
                                   aria-label="Select message"
                                 >
-                                  {isChecked ? <CheckSquare className="w-3.5 h-3.5" /> : <Square className="w-3.5 h-3.5" />}
+                                  {isChecked ? <CheckSquare className="w-4 h-4 lg:w-3.5 lg:h-3.5" /> : <Square className="w-4 h-4 lg:w-3.5 lg:h-3.5" />}
                                 </button>
                                 <button
                                   type="button"
@@ -2094,10 +2178,10 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
                                     e.stopPropagation();
                                     handleUpdateFlags([msg.id], { flagged: !msg.flagged });
                                   }}
-                                  className={`${msg.flagged ? 'opacity-100 text-rose-500' : 'opacity-0 group-hover:opacity-70 text-slate-400 dark:text-zinc-500'} hover:text-rose-500 transition-opacity cursor-pointer`}
+                                  className={`${msg.flagged ? 'opacity-100 text-rose-500' : 'opacity-50 lg:opacity-0 lg:group-hover:opacity-70 text-slate-400 dark:text-zinc-500'} hover:text-rose-500 transition-opacity cursor-pointer`}
                                   title={msg.flagged ? 'Remove flag' : 'Flag message'}
                                 >
-                                  <Flag className={`w-3 h-3 ${msg.flagged ? 'fill-rose-500' : ''}`} />
+                                  <Flag className={`w-3.5 h-3.5 lg:w-3 lg:h-3 ${msg.flagged ? 'fill-rose-500' : ''}`} />
                                 </button>
                               </div>
 
@@ -2165,16 +2249,78 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
         {/* ---------------------------------------------------------- */}
         {/* PANE 3: RIGHT READING PANE & THREADED COMPOSER             */}
         {/* ---------------------------------------------------------- */}
-        <section className="flex-1 flex flex-col min-w-0 min-h-0 bg-white dark:bg-[#1b1b1f]">
+        <section
+          className={`${
+            mobilePane === 'list' ? 'hidden lg:flex' : 'flex'
+          } flex-1 flex-col min-w-0 min-h-0 bg-white dark:bg-[#1b1b1f]`}
+        >
           {selectedMessage ? (
             <>
+              {/* Mobile Back & Quick Actions Bar (< 1024px) */}
+              <div className="lg:hidden h-11 shrink-0 px-2 border-b border-slate-200 dark:border-[#2a2a32] bg-slate-50/90 dark:bg-[#17171b] flex items-center justify-between gap-1">
+                <button
+                  type="button"
+                  onClick={() => setMobilePane('list')}
+                  className="h-9 px-2.5 rounded-lg flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-zinc-200 hover:bg-slate-200/70 dark:hover:bg-[#2a2a32] cursor-pointer"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Back</span>
+                </button>
+                <div className="flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    disabled={isMutating}
+                    onClick={() => handleUpdateFlags([selectedMessage.id], { flagged: !selectedMessage.flagged }, selectedMessage.flagged ? 'Flag removed.' : 'Message flagged.')}
+                    className={`h-9 w-9 rounded-lg flex items-center justify-center transition cursor-pointer ${
+                      selectedMessage.flagged ? 'text-rose-500' : 'text-slate-600 dark:text-zinc-300'
+                    }`}
+                    aria-label="Flag message"
+                  >
+                    <Flag className={`w-4 h-4 ${selectedMessage.flagged ? 'fill-rose-500' : ''}`} />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isMutating}
+                    onClick={() => handleUpdateFlags([selectedMessage.id], { unread: !selectedMessage.unread }, selectedMessage.unread ? 'Marked as read.' : 'Marked as unread.')}
+                    className="h-9 w-9 rounded-lg flex items-center justify-center text-slate-600 dark:text-zinc-300 cursor-pointer"
+                    aria-label={selectedMessage.unread ? 'Mark as read' : 'Mark as unread'}
+                  >
+                    {selectedMessage.unread ? <MailOpen className="w-4 h-4" /> : <Mail className="w-4 h-4" />}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isMutating}
+                    onClick={() => {
+                      handleMoveMessages([selectedMessage.id], 'archive');
+                      setMobilePane('list');
+                    }}
+                    className="h-9 w-9 rounded-lg flex items-center justify-center text-slate-600 dark:text-zinc-300 cursor-pointer"
+                    aria-label="Archive"
+                  >
+                    <Archive className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isMutating}
+                    onClick={() => {
+                      handleDeleteMessages([selectedMessage.id], isTrashView);
+                      setMobilePane('list');
+                    }}
+                    className="h-9 w-9 rounded-lg flex items-center justify-center text-rose-600 dark:text-rose-400 cursor-pointer"
+                    aria-label={isTrashView ? 'Delete forever' : 'Move to trash'}
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
               {/* Subject Header Strip */}
-              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-[#2a2a32] flex items-start justify-between gap-3 shrink-0">
+              <div className="px-3.5 sm:px-5 py-3 sm:py-3.5 border-b border-slate-200 dark:border-[#2a2a32] flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 sm:gap-3 shrink-0">
                 <div className="min-w-0">
-                  <h2 className="text-[16px] font-semibold text-slate-900 dark:text-zinc-100 leading-snug break-words">
+                  <h2 className="text-[15px] sm:text-[16px] font-semibold text-slate-900 dark:text-zinc-100 leading-snug break-words">
                     {selectedMessage.subject || 'No Subject'}
                   </h2>
-                  <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-slate-500 dark:text-zinc-400">
+                  <div className="mt-1 flex flex-wrap items-center gap-1.5 sm:gap-2 text-[11.5px] text-slate-500 dark:text-zinc-400">
                     <span className="inline-flex items-center gap-1.5">
                       <ProviderIcon provider={selectedMessage.provider} className="w-3.5 h-3.5" />
                       <span className="font-medium text-slate-700 dark:text-zinc-200">
@@ -2182,7 +2328,7 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
                       </span>
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span className="text-slate-400 dark:text-zinc-500">{selectedMessage.account_email}</span>
+                    <span className="text-slate-400 dark:text-zinc-500 truncate max-w-[200px] sm:max-w-none">{selectedMessage.account_email}</span>
                     {selectedMessage.alias_email && (
                       <>
                         <span aria-hidden="true">·</span>
@@ -2193,7 +2339,7 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
                 </div>
 
                 {/* Right Controls: Important toggle + Folder quick action + Dark/Light email content toggle */}
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     onClick={() => handleUpdateFlags([selectedMessage.id], { important: !selectedMessage.important })}
@@ -2265,7 +2411,7 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
               </div>
 
               {/* Conversation Thread Scroll Area */}
-              <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+              <div className="flex-1 overflow-y-auto px-3 sm:px-5 py-3 sm:py-4 space-y-3 sm:space-y-4">
                 {(threadMessages.length > 0 ? threadMessages : [selectedMessage]).map((tMsg, idx, arr) => {
                   const isLast = idx === arr.length - 1;
                   const isOpen = isLast || Boolean(expandedThreadIds[tMsg.id]);
@@ -2286,10 +2432,10 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
                         onClick={() => {
                           if (!isLast) setExpandedThreadIds((prev) => ({ ...prev, [tMsg.id]: !prev[tMsg.id] }));
                         }}
-                        className={`px-4 py-3 flex items-start justify-between gap-3 ${!isLast ? 'cursor-pointer' : ''}`}
+                        className={`px-3 sm:px-4 py-2.5 sm:py-3 flex flex-col sm:flex-row sm:items-start justify-between gap-2 sm:gap-3 ${!isLast ? 'cursor-pointer' : ''}`}
                       >
-                        <div className="flex items-start gap-3 min-w-0">
-                          <div className={`w-9 h-9 rounded-full shrink-0 flex items-center justify-center text-xs font-bold ${getAvatarTone(senderLabel)}`}>
+                        <div className="flex items-start gap-2.5 sm:gap-3 min-w-0">
+                          <div className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full shrink-0 flex items-center justify-center text-xs font-bold ${getAvatarTone(senderLabel)}`}>
                             {getInitials(senderLabel)}
                           </div>
                           <div className="min-w-0">
@@ -2390,7 +2536,7 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
               </div>
 
               {/* Inline Reply / Reply All / Forward Box */}
-              <div className="shrink-0 border-t border-slate-200 dark:border-[#2a2a32] bg-slate-50/70 dark:bg-[#17171b] px-5 py-3 space-y-2">
+              <div className="shrink-0 border-t border-slate-200 dark:border-[#2a2a32] bg-slate-50/70 dark:bg-[#17171b] px-3 sm:px-5 py-2.5 sm:py-3 space-y-2">
                 {/* Mode & Addressing Row */}
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-1">
@@ -2558,11 +2704,14 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
       {/* COMPOSE / EDIT DRAFT MODAL                                   */}
       {/* ============================================================ */}
       {showComposeModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[1px] flex items-center justify-center p-4">
-          <div className="w-full max-w-2xl rounded-xl border border-slate-200 dark:border-[#32323d] bg-white dark:bg-[#1c1c22] text-slate-900 dark:text-zinc-100 shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="w-full max-w-2xl rounded-t-3xl sm:rounded-xl border border-slate-200 dark:border-[#32323d] bg-white dark:bg-[#1c1c22] text-slate-900 dark:text-zinc-100 shadow-2xl overflow-hidden flex flex-col max-h-[92dvh] sm:max-h-[88vh] animate-sheet-up sm:animate-none pb-safe sm:pb-0">
+            <div className="sm:hidden flex justify-center pt-2.5 pb-1 bg-slate-50 dark:bg-[#17171c]">
+              <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-zinc-600" />
+            </div>
             <div className="px-4 py-3 border-b border-slate-200 dark:border-[#2c2c35] bg-slate-50 dark:bg-[#17171c] flex items-center justify-between">
               <span className="text-sm font-semibold">{composeDraftId ? 'Edit Draft' : 'New Message'}</span>
-              <button type="button" onClick={() => setShowComposeModal(false)} className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 cursor-pointer">
+              <button type="button" onClick={() => setShowComposeModal(false)} className="h-9 w-9 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -2661,8 +2810,8 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
               )}
             </div>
 
-            <div className="px-4 py-3 border-t border-slate-200 dark:border-[#2c2c35] bg-slate-50 dark:bg-[#17171c] flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+            <div className="px-4 py-3 border-t border-slate-200 dark:border-[#2c2c35] bg-slate-50 dark:bg-[#17171c] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2">
                 <input
                   ref={composeFileInputRef}
                   type="file"
@@ -2673,27 +2822,27 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={() => composeFileInputRef.current?.click()}
-                  className="px-2.5 py-1.5 rounded-md text-xs text-slate-600 dark:text-zinc-300 hover:bg-slate-200/70 dark:hover:bg-[#282832] flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[40px] sm:min-h-0 px-2.5 py-1.5 rounded-lg sm:rounded-md text-xs text-slate-600 dark:text-zinc-300 hover:bg-slate-200/70 dark:hover:bg-[#282832] flex items-center gap-1.5 cursor-pointer"
                 >
                   <Paperclip className="w-3.5 h-3.5" />
-                  <span>Attach File</span>
+                  <span>Attach</span>
                 </button>
                 <button
                   type="button"
                   disabled={isSavingDraft}
                   onClick={handleSaveDraft}
-                  className="px-2.5 py-1.5 rounded-md text-xs text-slate-600 dark:text-zinc-300 hover:bg-slate-200/70 dark:hover:bg-[#282832] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="min-h-[40px] sm:min-h-0 px-2.5 py-1.5 rounded-lg sm:rounded-md text-xs text-slate-600 dark:text-zinc-300 hover:bg-slate-200/70 dark:hover:bg-[#282832] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   <FileText className="w-3.5 h-3.5" />
-                  <span>{isSavingDraft ? 'Saving...' : 'Save Draft'}</span>
+                  <span>{isSavingDraft ? 'Saving...' : 'Draft'}</span>
                 </button>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 ml-auto">
                 <button
                   type="button"
                   onClick={() => setShowComposeModal(false)}
-                  className="px-3 py-1.5 rounded-md text-xs text-slate-600 dark:text-zinc-400 hover:bg-slate-200/70 dark:hover:bg-[#282832] cursor-pointer"
+                  className="min-h-[40px] sm:min-h-0 px-3 py-1.5 rounded-lg sm:rounded-md text-xs text-slate-600 dark:text-zinc-400 hover:bg-slate-200/70 dark:hover:bg-[#282832] cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -2701,7 +2850,7 @@ export const UniboxWorkspace: React.FC<UniboxWorkspaceProps> = ({
                   type="button"
                   disabled={isSendingCompose}
                   onClick={handleSendCompose}
-                  className="px-4 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="min-h-[40px] sm:min-h-0 px-4 py-1.5 rounded-lg sm:rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   <Send className="w-3.5 h-3.5" />
                   <span>{isSendingCompose ? 'Sending...' : 'Send Email'}</span>

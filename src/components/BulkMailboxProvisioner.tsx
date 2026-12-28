@@ -621,7 +621,7 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
       )}
 
       {/* Mode Switch Tabs */}
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
         {[
           { id: 'csv' as const, label: '1. Bulk CSV / Paste List', icon: Upload },
           { id: 'generate' as const, label: '2. Auto-Generate (up to 200)', icon: Sparkles },
@@ -634,7 +634,7 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id)}
-              className={`px-3.5 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
+              className={`min-h-[40px] sm:min-h-0 px-3.5 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition ${
                 active
                   ? 'bg-slate-900 text-white shadow-xs'
                   : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -753,7 +753,7 @@ export const BulkMailboxProvisioner: React.FC<BulkMailboxProvisionerProps> = ({
             <select
               value={targetFolderId}
               onChange={(e) => setTargetFolderId(e.target.value)}
-              className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-900 text-xs font-semibold min-w-[200px]"
+              className="w-full sm:w-auto sm:min-w-[200px] min-h-[40px] sm:min-h-0 px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-900 text-xs font-semibold"
             >
               <option value="">Unassigned (No folder yet)</option>
               {inboxFolders.map((f) => (

@@ -380,7 +380,7 @@ export const BatchPipelineTab: React.FC<BatchPipelineTabProps> = ({
             <Layers className="w-4 h-4 text-blue-600 shrink-0" />
             50-Mailbox Batch Warmup Queue
           </div>
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-slate-500 leading-relaxed">
             Active rule: <span className="font-medium text-slate-700">{pipelineSettings.min_warmup_days} days</span> · Gmail Inbox <span className="font-medium text-slate-700">&ge;{pipelineSettings.min_gmail_inbox_pct}%</span> · Max Spam <span className="font-medium text-slate-700">{pipelineSettings.max_gmail_spam_pct}%</span> · Keep-Warm <span className="font-medium text-slate-700">{pipelineSettings.keep_warm_daily_target}/day</span> · Auto-Folder <span className="font-medium text-slate-700">{pipelineSettings.folder_name_prefix} N</span>
             <button
               type="button"
@@ -392,11 +392,11 @@ export const BatchPipelineTab: React.FC<BatchPipelineTabProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2 shrink-0 w-full lg:w-auto">
           <select
             value={sourceFolderId}
             onChange={(e) => setSourceFolderId(e.target.value)}
-            className="px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 cursor-pointer"
+            className="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 cursor-pointer"
             aria-label="Source folder for batching"
           >
             <option value="all">All Mailboxes ({inboxes.length})</option>
@@ -407,7 +407,7 @@ export const BatchPipelineTab: React.FC<BatchPipelineTabProps> = ({
             ))}
           </select>
 
-          <div className="flex items-center border border-slate-200 rounded-lg bg-white px-2.5 py-1.5 gap-1.5">
+          <div className="flex items-center justify-between sm:justify-start border border-slate-200 rounded-lg bg-white px-3 py-1.5 min-h-[42px] sm:min-h-0 gap-1.5">
             <span className="text-xs text-slate-500">Batch size</span>
             <input
               type="number"
@@ -415,7 +415,7 @@ export const BatchPipelineTab: React.FC<BatchPipelineTabProps> = ({
               max={500}
               value={batchSizeInput}
               onChange={(e) => setBatchSizeInput(Math.max(1, Math.min(500, Number(e.target.value) || 50)))}
-              className="w-12 text-xs font-semibold text-slate-900 tabular-nums text-center focus:outline-none"
+              className="w-14 text-xs font-semibold text-slate-900 tabular-nums text-center focus:outline-none"
               aria-label="Mailboxes per batch"
             />
           </div>
@@ -424,7 +424,7 @@ export const BatchPipelineTab: React.FC<BatchPipelineTabProps> = ({
             type="button"
             disabled={creatingBatches || inboxes.length === 0}
             onClick={() => handleCreateClick(false)}
-            className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            className="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
             <FolderPlus className="w-3.5 h-3.5" />
             {creatingBatches
@@ -440,7 +440,7 @@ export const BatchPipelineTab: React.FC<BatchPipelineTabProps> = ({
             <button
               type="button"
               onClick={() => setConfirmRegroup(true)}
-              className="px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+              className="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
             >
               Re-batch All
             </button>
@@ -546,7 +546,7 @@ export const BatchPipelineTab: React.FC<BatchPipelineTabProps> = ({
                 className="bg-white border border-slate-200 rounded-xl overflow-hidden"
               >
                 {/* Batch Header + Metrics + Actions */}
-                <div className="p-5 flex flex-col gap-4">
+                <div className="p-4 sm:p-5 flex flex-col gap-3.5 sm:gap-4">
                   <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                     <div className="flex flex-col gap-1 min-w-0">
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -794,12 +794,12 @@ export const BatchPipelineTab: React.FC<BatchPipelineTabProps> = ({
                   )}
                 </div>
 
-                {/* Expanded 50-Mailbox Table */}
+                {/* Expanded 50-Mailbox Inspector */}
                 {isExpanded && (
                   <div className="border-t border-slate-200 bg-slate-50/50">
                     {/* Table Filter & Search Bar */}
-                    <div className="px-5 py-3 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white">
-                      <div className="flex items-center gap-4 text-xs">
+                    <div className="px-4 sm:px-5 py-3 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white">
+                      <div className="flex items-center gap-4 text-xs overflow-x-auto no-scrollbar pb-0.5">
                         {[
                           { id: 'all' as const, label: 'All', count: batch.totalCount },
                           { id: 'ready' as const, label: 'Campaign Ready', count: batch.readyCount },
@@ -810,7 +810,7 @@ export const BatchPipelineTab: React.FC<BatchPipelineTabProps> = ({
                             key={tab.id}
                             type="button"
                             onClick={() => setMemberFilter(tab.id)}
-                            className={`pb-1 border-b-2 font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                            className={`pb-1.5 border-b-2 font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                               memberFilter === tab.id
                                 ? 'border-blue-600 text-blue-700'
                                 : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -828,13 +828,121 @@ export const BatchPipelineTab: React.FC<BatchPipelineTabProps> = ({
                           value={memberSearch}
                           onChange={(e) => setMemberSearch(e.target.value)}
                           placeholder="Search mailbox or folder..."
-                          className="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                          className="w-full min-h-[38px] sm:min-h-0 pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
                         />
                       </div>
                     </div>
 
-                    {/* Mailboxes Table */}
-                    <div className="overflow-x-auto max-h-[460px] overflow-y-auto">
+                    {/* Mobile Stacked Card List (< 768px) */}
+                    <div className="md:hidden divide-y divide-slate-200 bg-white max-h-[460px] overflow-y-auto">
+                      {filteredMembers.length === 0 ? (
+                        <div className="py-8 text-center text-xs text-slate-500">
+                          No mailboxes match the current filter.
+                        </div>
+                      ) : (
+                        filteredMembers.map((ib) => {
+                          const cl = ib.ready_checklist;
+                          const gChecked = ib.gmail_checked ?? ib.total_checked ?? 0;
+                          const gPrimary = ib.gmail_primary_pct ?? ib.placement_score ?? null;
+                          const gSpam = ib.gmail_spam_pct ?? null;
+                          return (
+                            <div key={ib.email} className="p-3.5 flex flex-col gap-2.5 text-xs">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-slate-900 truncate">{ib.email}</div>
+                                  <div className="text-[11px] text-slate-500 mt-0.5">
+                                    {ib.folder_name || 'Unassigned'} · Limit {ib.send_daily_limit || 30}/day
+                                  </div>
+                                </div>
+                                <div className="shrink-0">{renderInboxReadiness(ib)}</div>
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-2 bg-slate-50 rounded-lg p-2.5 tabular-nums text-[11px]">
+                                <div>
+                                  <span className="text-slate-400 block">Progress</span>
+                                  <span className="font-semibold text-slate-800">
+                                    Day {ib.warmup_day}/{pipelineSettings.min_warmup_days} · {ib.sent_today}/{ib.current_daily_target}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-slate-400 block">Gmail Proof</span>
+                                  {gChecked > 0 ? (
+                                    <span className="font-semibold text-slate-800">
+                                      <span className={gPrimary != null && gPrimary >= pipelineSettings.min_gmail_inbox_pct ? 'text-emerald-700' : 'text-amber-700'}>
+                                        {gPrimary != null ? `${gPrimary}%` : '—'}
+                                      </span>
+                                      {' · '}
+                                      <span className={gSpam != null && gSpam > pipelineSettings.max_gmail_spam_pct ? 'text-rose-700' : 'text-emerald-700'}>
+                                        {gSpam != null ? `${gSpam}% spam` : '0%'}
+                                      </span>
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-400">Awaiting check</span>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
+                                  <span className={cl?.daysOk ? 'text-emerald-700 font-medium' : 'text-slate-400'}>
+                                    {cl?.daysOk ? '✓' : '○'} {pipelineSettings.min_warmup_days}d
+                                  </span>
+                                  <span className={cl?.checksOk ? 'text-emerald-700 font-medium' : 'text-slate-400'}>
+                                    {cl?.checksOk ? '✓' : '○'} {pipelineSettings.min_gmail_checks}chk
+                                  </span>
+                                  <span className={cl?.gmailInboxOk ? 'text-emerald-700 font-medium' : 'text-slate-400'}>
+                                    {cl?.gmailInboxOk ? '✓' : '○'} Inb
+                                  </span>
+                                  <span className={cl?.zeroSpamOk ? 'text-emerald-700 font-medium' : 'text-rose-600 font-medium'}>
+                                    {cl?.zeroSpamOk ? '✓' : '✕'} Spam
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  {ib.readiness_status === 'needs_recovery' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onClearAutoShield(ib)}
+                                      className="h-8 px-2 rounded-lg border border-blue-200 text-[11px] font-semibold text-blue-600 cursor-pointer"
+                                    >
+                                      Clear
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={runningInboxEmail === ib.email}
+                                    onClick={() => onRunSingleInbox(ib.email)}
+                                    className="h-8 w-8 rounded-lg border border-slate-200 text-slate-600 flex items-center justify-center cursor-pointer disabled:opacity-40"
+                                    aria-label={`Send warmup email from ${ib.email}`}
+                                  >
+                                    <Send className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onEditInbox(ib)}
+                                    className="h-8 w-8 rounded-lg border border-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+                                    aria-label={`Edit ${ib.email}`}
+                                  >
+                                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onToggleInbox(ib)}
+                                    className={`h-8 px-2.5 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                                      ib.enabled ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'
+                                    }`}
+                                  >
+                                    {ib.enabled ? 'On' : 'Paused'}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    {/* Desktop Mailboxes Table (>= 768px) */}
+                    <div className="hidden md:block overflow-x-auto max-h-[460px] overflow-y-auto">
                       <table className="w-full text-left border-collapse">
                         <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 z-10">
                           <tr className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
@@ -1157,7 +1265,7 @@ export const ReadyForCampaignsTab: React.FC<ReadyForCampaignsTabProps> = ({
   return (
     <div className="flex flex-col gap-5">
       {/* Top Ready-for-Campaigns Banner */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
             <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
@@ -1168,7 +1276,7 @@ export const ReadyForCampaignsTab: React.FC<ReadyForCampaignsTabProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-6 shrink-0 tabular-nums">
+        <div className="flex flex-wrap items-center gap-4 sm:gap-6 shrink-0 tabular-nums">
           <div>
             <div className="text-[11px] text-slate-500 font-medium">Ready Mailboxes</div>
             <div className="text-xl font-bold text-emerald-700">{readyMailboxes.length}</div>
@@ -1188,7 +1296,7 @@ export const ReadyForCampaignsTab: React.FC<ReadyForCampaignsTabProps> = ({
                   null
                 )
               }
-              className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
               Use All Ready
               <ArrowRight className="w-3.5 h-3.5" />
@@ -1313,7 +1421,41 @@ export const ReadyForCampaignsTab: React.FC<ReadyForCampaignsTabProps> = ({
             </div>
           </div>
 
-          <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
+          {/* Mobile Ready Mailboxes Card List (< 768px) */}
+          <div className="md:hidden divide-y divide-slate-200 max-h-[420px] overflow-y-auto">
+            {filteredReadyMailboxes.map((m) => (
+              <div key={m.email} className="p-3.5 flex flex-col gap-1.5 text-xs">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-slate-900 truncate">{m.email}</div>
+                    <div className="text-[11px] text-slate-500">
+                      {m.folder_name || 'Ready Pool'} · Day {m.warmup_day}
+                    </div>
+                  </div>
+                  <span className="font-semibold text-slate-900 tabular-nums shrink-0">
+                    {m.send_daily_limit || 30}/day
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                  <span>
+                    <span className="font-semibold text-emerald-700">
+                      {m.gmail_primary_pct != null ? `${m.gmail_primary_pct}% Primary` : 'Inbox Verified'}
+                    </span>
+                    {' · '}
+                    <span className="text-emerald-700 font-medium">
+                      {m.gmail_spam_pct != null ? `${m.gmail_spam_pct}% Spam` : '0% Spam'}
+                    </span>
+                  </span>
+                  <span className="text-slate-500">
+                    {m.enabled ? `Keep-Warm ${m.current_daily_target}/d` : 'Paused'}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Desktop Ready Mailboxes Table (>= 768px) */}
+          <div className="hidden md:block overflow-x-auto max-h-[420px] overflow-y-auto">
             <table className="w-full text-left border-collapse">
               <thead className="sticky top-0 bg-slate-50 border-b border-slate-200">
                 <tr className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
